@@ -1,0 +1,19 @@
+# Build output
+/target/
+engine-src/target/
+launcher-src/launcher/dist/
+launcher-src/launcher/node_modules/
+launcher-src/launcher/src-tauri/target/
+
+# Local files and binaries: never upload
+*.log
+*.zip
+*.exe
+*.dll
+*.pdb
+*.dmp
+*.mdmp
+/data/
+/cache/
+/logs/
+/saves/

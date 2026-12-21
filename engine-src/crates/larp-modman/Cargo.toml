@@ -1,0 +1,19 @@
+[package]
+name = "larp-modman"
+description = "Tequila's mods folder: list, enable, disable, add, remove and order mods (engine, launcher and tequila-mods)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# std only, on purpose: the launcher links this crate and must not pick up
+# engine dependencies through it.
+[dependencies]
+
+[[bin]]
+name = "tequila-mods"
+path = "src/main.rs"
+
+[lints]
+workspace = true

@@ -1,0 +1,81 @@
+/* ============================================================================
+ * Water Launcher — Design Token System
+ * ----------------------------------------------------------------------------
+ * Edit any block below (or use the in-app Palette Studio) to re-skin the
+ * entire desktop launcher. Every surface, border, ink, control, and status
+ * indicator inherits directly from these 14 tokens.
+ *
+ * Each palette also reaches the in-game overlays (F9 performance HUD, F10
+ * menu, pipeline compile banner) through LARP_OVERLAY_THEME.
+ *
+ * Tokens:
+ *   --bg             Primary window canvas
+ *   --bg-elevated    Cards, side rail, top bar, slide-over panels
+ *   --surface        Inputs, buttons, segmented tracks, badges
+ *   --surface-hover  Hover state for interactive surfaces
+ *   --border         Hairline 1px structural dividers
+ *   --border-strong  Emphasized borders, active outlines, focus frames
+ *   --fg             Primary typography & high-emphasis icons
+ *   --fg-muted       Secondary labels, descriptions, metadata
+ *   --fg-subtle      Tertiary captions, placeholders, inactive glyphs
+ *   --accent         Primary interactive fill (Play button, active ticks)
+ *   --accent-fg      Foreground ink on top of --accent
+ *   --ok             Configured / verified readiness indicator
+ *   --warn           Missing / caution / stderr indicator
+ *   --danger         Error / destructive indicator
+ * ============================================================================ */
+
+:root,
+:root[data-theme="abyss"] {
+  color-scheme: dark;
+  --bg: #04121f;
+  --bg-elevated: #071c2e;
+  --surface: #0b2740;
+  --surface-hover: #11344f;
+  --border: #16405f;
+  --border-strong: #2a6585;
+  --fg: #e6f7ff;
+  --fg-muted: #8fc0d9;
+  --fg-subtle: #5a8fa9;
+  --accent: #3fd0ff;
+  --accent-fg: #04121f;
+  --ok: #4ade80;
+  --warn: #fbbf24;
+  --danger: #f87171;
+}
+
+:root[data-theme="lagoon"] {
+  color-scheme: dark;
+  --bg: #03171a;
+  --bg-elevated: #052226;
+  --surface: #082f35;
+  --surface-hover: #0c3e46;
+  --border: #104a54;
+  --border-strong: #1f7180;
+  --fg: #e4fbf7;
+  --fg-muted: #86c9c0;
+  --fg-subtle: #549a93;
+  --accent: #34e0c4;
+  --accent-fg: #03171a;
+  --ok: #6ee7a8;
+  --warn: #fbbf24;
+  --danger: #f87171;
+}
+
+:root[data-theme="twilight"] {
+  color-scheme: dark;
+  --bg: #0c0a1c;
+  --bg-elevated: #12102b;
+  --surface: #19163c;
+  --surface-hover: #221e4e;
+  --border: #2a2559;
+  --border-strong: #443c85;
+  --fg: #ece9ff;
+  --fg-muted: #a9a1d6;
+  --fg-subtle: #7a72ad;
+  --accent: #8f7bff;
+  --accent-fg: #0c0a1c;
+  --ok: #6ee7a8;
+  --warn: #fbbf24;
+  --danger: #fb7185;
+}
