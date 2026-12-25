@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*", "apps/*"]
 
 [workspace.package]
-version = "0.4.3"
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 license = "GPL-3.0-or-later"
@@ -24,8 +24,6 @@ larp-tracy = { path = "crates/larp-tracy" }
 larp-ultrawide = { path = "crates/larp-ultrawide" }
 larp-deflate = { path = "crates/larp-deflate" }
 larp-opus = { path = "crates/larp-opus" }
-larp-modman = { path = "crates/larp-modman" }
-larp-recomp = { path = "crates/larp-recomp" }
 
 # External crates
 # BCPack, AVX2 with scalar fallback (MIT OR Apache-2.0). Verify cache parity before updating.

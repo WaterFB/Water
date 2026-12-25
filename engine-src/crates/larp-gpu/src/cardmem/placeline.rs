@@ -67,26 +67,17 @@ impl Mark {
 
 static SPILLS: Mutex<Vec<Weak<Shadow>>> = Mutex::new(Vec::new());
 
-/// No promotion before this frame: set [`HOLD_OFF_FRAMES`] past each frame
-/// whose card sample says copies would be demoted again ([`hold_off`]).
-static COOLDOWN_UNTIL: AtomicU64 = AtomicU64::new(0);
-/// Frames promotion waits after the card was last over its budget, or over
-/// its target two frames in a row.
-const HOLD_OFF_FRAMES: u64 = 600;
-/// Consecutive calm frames (no streaming pressure, room for copies, past
-/// the hold-off) before promotion resumes.
-const CALM_FRAMES: u64 = 60;
-
-/// Holds promotion off for [`HOLD_OFF_FRAMES`] after `frame`, so copies
-/// moved to the PC's memory under pressure are not promoted back and
-/// demoted again in turn (VODKA v0.8.0 `note_demotion`, GPL-3.0-or-later).
-pub(super) fn hold_off(frame: u64) {
-    COOLDOWN_UNTIL.fetch_max(frame.saturating_add(HOLD_OFF_FRAMES), Relaxed);
+/// Called after a shadow is stored, with neither shadow table locked.
+pub(crate) fn note(copy: &Arc<Shadow>) {
+    // A recording thread may already have bound the copy after the table
+    // was unlocked. Its frame stamp still identifies an eligible spill.
+    if copy.place.eligible() {
+        SPILLS.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(copy));
+    }
 }
 
-/// The calm streak promotion waits for (VODKA v0.8.0 `cardmem/placeline.rs`,
-/// GPL-3.0-or-later): the room once [`CALM_FRAMES`] consecutive frames had
-/// no streaming pressure and room for copies, past the hold-off; none before.
+pub(super) static COOLDOWN_UNTIL: AtomicU64 = AtomicU64::new(0);
+
 #[derive(Default)]
 struct Calm {
     last: u64,
@@ -105,16 +96,7 @@ impl Calm {
             };
         }
         self.last = frame;
-        if self.streak >= CALM_FRAMES { room } else { 0 }
-    }
-}
-
-/// Called after a shadow is stored, with neither shadow table locked.
-pub(crate) fn note(copy: &Arc<Shadow>) {
-    // A recording thread may already have bound the copy after the table
-    // was unlocked. Its frame stamp still identifies an eligible spill.
-    if copy.place.eligible() {
-        SPILLS.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(copy));
+        if self.streak >= 60 { room } else { 0 }
     }
 }
 
@@ -130,13 +112,12 @@ pub(crate) fn mover() {
     }
 
     // Sample even without candidates, once per frame. Still prune expired
-    // spills during pressure and the hold-off so their weak references drain.
+    // spills during pressure and cooldown so their weak references drain.
     static CALM: Mutex<Calm> = Mutex::new(Calm { last: 0, streak: 0 });
     let until = COOLDOWN_UNTIL.load(Relaxed);
     let available = if frame < until { 0 } else { super::placement_room() };
-    let headroom =
-        CALM.lock().unwrap_or_else(|e| e.into_inner()).room(frame, until, super::pressure_level(), available);
-
+    let headroom = CALM.lock().unwrap_or_else(|e| e.into_inner())
+        .room(frame, until, super::pressure_level(), available);
     let candidates: Vec<_> = {
         let mut spills = SPILLS.lock().unwrap_or_else(|e| e.into_inner());
         let mut candidates = Vec::new();
@@ -417,23 +398,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_recent_read_only_bindings_are_candidates() {
-        let frame = crate::frame::current();
-        let mark = Mark(AtomicU64::new(SPILLED));
-        mark.asked(Who::CopySource);
-        assert!(!mark.recent(frame));
-        mark.asked(Who::Vertex);
-        assert!(mark.eligible());
-        assert!(mark.recent(frame));
-        assert!(mark.recent(frame + 1));
-        assert!(!mark.recent(frame + 2));
-        mark.wrote();
-        mark.asked(Who::Index);
-        assert!(!mark.recent(frame));
-        assert!(!mark.eligible());
-    }
-
-    #[test]
     fn promotion_requires_cooldown_then_consecutive_calm_frames() {
         let mut calm = Calm::default();
         for frame in 1..60 {
@@ -457,5 +421,22 @@ mod tests {
         }
         assert_eq!(calm.room(784, 661, 0, 50), 0);
         assert_eq!(calm.streak, 1);
+    }
+
+    #[test]
+    fn only_recent_read_only_bindings_are_candidates() {
+        let frame = crate::frame::current();
+        let mark = Mark(AtomicU64::new(SPILLED));
+        mark.asked(Who::CopySource);
+        assert!(!mark.recent(frame));
+        mark.asked(Who::Vertex);
+        assert!(mark.eligible());
+        assert!(mark.recent(frame));
+        assert!(mark.recent(frame + 1));
+        assert!(!mark.recent(frame + 2));
+        mark.wrote();
+        mark.asked(Who::Index);
+        assert!(!mark.recent(frame));
+        assert!(!mark.eligible());
     }
 }

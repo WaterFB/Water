@@ -54,51 +54,6 @@ use smallvec::SmallVec;
 
 use crate::finals::{Class, Ended};
 
-pub use crate::untile_sw4kb::Batch as UntileBatch;
-
-/// One streamed read's destination, using the same tuple as mips::detile:
-/// level, slice, subresource, footprint, rows, row bytes, footprint bytes.
-pub type UntilePart = (
-    u32, u32, u32, windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64, u64,
-);
-
-/// Plan before CPU detiling, while the storage read and layout are live.
-/// The pager's later `placed` event only knows physical ranges. Leave CPU
-/// images, kept-texture hashes and loaded-texture readback on their CPU path.
-/// Only the subresources returned by `copies` may be skipped by the CPU.
-pub fn prepare_untile(
-    layout: &larp_formats::texture::Layout,
-    shift: u32,
-    offset: u64,
-    bytes: &[u8],
-    parts: &[UntilePart],
-    cpu_read: bool,
-    hashes: bool,
-) -> Option<UntileBatch> {
-    if cpu_read || hashes || !crate::untile_sw4kb::enabled() {
-        return None;
-    }
-    let plans = untile_plans(layout, shift, offset, bytes.len(), parts);
-    let batch = UntileBatch::prepare(bytes, plans);
-    let ready = batch.as_ref().map_or(0, |b| b.copies().len());
-    crate::untile_sw4kb::cpu_mips((parts.len() - ready) as u64);
-    batch
-}
-
-fn untile_plans(
-    layout: &larp_formats::texture::Layout,
-    shift: u32,
-    offset: u64,
-    len: usize,
-    parts: &[UntilePart],
-) -> Vec<crate::untile_sw4kb::Mip> {
-    parts.iter()
-        .filter_map(|&(level, slice, sub, f, rows, row_bytes, _)| {
-            crate::untile_sw4kb::Mip::new(layout, level.checked_sub(shift)?, slice, offset, len, sub, f, rows, row_bytes)
-        })
-        .collect()
-}
-
 // Avoid heap allocation for up to 16 placement chunks; larger batches spill.
 type PlacementChunks = SmallVec<[(usize, usize); 16]>;
 
@@ -294,9 +249,6 @@ pub fn released(windows: Windows, title: usize, size: usize, how: Release) {
 pub(crate) fn report(frames: f64) {
     use crate::finals::Reader;
     use crate::finals::counts::*;
-    if crate::untile_sw4kb::enabled() {
-        crate::untile_sw4kb::log_counts();
-    }
     let c = take(Class::Streamed);
     let told: [u64; 2] = std::array::from_fn(|i| TOLD[i].swap(0, Relaxed));
     let per = |i: usize| c[i] as f64 / frames;
@@ -365,30 +317,6 @@ pub(crate) fn report(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::{PlacementChunks, placement_chunks};
-
-    #[test]
-    fn untile_keeps_original_subresources_and_skips_short_or_small_mips() {
-        use larp_formats::texture::{Desc, Dimension, Layout, Swizzle};
-        use windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT;
-        let layout = Layout::new(&Desc {
-            dimension: Dimension::Tex2d, width: 256, height: 256, depth: 2, mips: 2,
-            element_bytes: 4, block: 1, samples: 1, swizzle: Swizzle::SW_4KB_S,
-        }).unwrap();
-        let mut f = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
-        f.Footprint.Depth = 1;
-        f.Footprint.RowPitch = 1024;
-        let parts = [
-            (1, 1, 5, f, 256, 1024, 256 << 10), // before layout origin
-            (2, 0, 2, f, 256, 1024, 256 << 10), // missing slice
-            (2, 1, 6, f, 256, 1024, 256 << 10),
-            (3, 1, 7, f, 128, 512, 64 << 10),   // below threshold
-        ];
-        let start = layout.slice_size;
-        let plans = super::untile_plans(&layout, 2, start, start as usize, &parts);
-        assert_eq!(plans.len(), 1);
-        assert_eq!(plans[0].subresource, 6);
-        assert!(super::untile_plans(&layout, 2, start, start as usize - 1, &parts).is_empty());
-    }
 
     #[test]
     fn placement_chunks_filter_zero_ranges_without_spilling() {

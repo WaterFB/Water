@@ -1,12 +1,11 @@
-//! Native compute Frame Warp with optional NVIDIA Reflex 2 (`nvngx_latewarp.dll`, NGX Feature ID 15).
+//! Experimental NVIDIA Reflex 2 Frame Warp (`nvngx_latewarp.dll`, NGX Feature ID 15).
 //!
 //! The look latch and pad polls publish coherent watermarks. At presentation,
 //! estimate only the motion newer than the rendered view, with a radial angle
 //! budget and an orbit inferred from recent camera positions. Keep UI unwarped.
 //!
 //! Attribution:
-//! - Native compute, pose fixes and Ada support adapted from larp-more-better
-//!   v0.6.3 (GPL-3.0-or-later).
+//! - Disabled texture retirement is adapted from @NebulaeTUT (PR #3741).
 //! - The online axis calibrator and trust gate are ported from
 //!   `chasmlol/reflex2-framewarp-reshade`.
 //! - The camera tuning controls, mirrored margins and field experiment adapt
@@ -21,6 +20,7 @@
 //!   clears every predictor state on resets and missed presents.
 
 use std::collections::VecDeque;
+use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -28,18 +28,16 @@ use std::time::Instant;
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
-use windows::core::s;
+use windows::core::Interface;
 
 use crate::dlssfg::View;
 use crate::host::Host;
 
 pub(crate) mod field;
 mod margin;
-pub(crate) mod mfg;
-mod ngx;
-mod pose;
 
-use ngx::{NgxLatewarpState, to_f32_16};
+/// NVIDIA NGX Feature ID 15 (`NVSDK_NGX_Feature_Reserved15` = Reflex 2 Latewarp).
+const NGX_FEATURE_LATEWARP: i32 = 15;
 
 /// Selection mode (`settings.ini` `frame_warp`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,7 +45,7 @@ use ngx::{NgxLatewarpState, to_f32_16};
 pub enum Mode {
     /// Disabled (default): zero overhead.
     Off = 0,
-    /// Native by default. LARP_FRAME_WARP_BACKEND=ngx requests NGX with native fallback.
+    /// Enabled: NVIDIA Reflex 2 Frame Warp (`nvngx_latewarp.dll`, NGX Feature 15).
     On = 1,
 }
 
@@ -60,7 +58,7 @@ impl Mode {
         match s.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" | "disabled" | "default" => Some(Self::Off),
             "1" | "on" | "true" | "yes" | "enabled" | "auto" | "nvidia" | "reflex2" | "reflex 2"
-            | "native" | "latewarp" | "ngx" => Some(Self::On),
+            | "latewarp" | "ngx" => Some(Self::On),
             _ => None,
         }
     }
@@ -117,19 +115,8 @@ fn switch(value: Option<&str>, default: bool) -> bool {
 /// off, no warp is ever recorded.
 static WITH_FG: AtomicBool = AtomicBool::new(true);
 /// Default 1.9 deg keeps `nvngx_latewarp.dll` on its clean single-pass gather kernel (<2.0 deg).
-/// A larger reach is the user's choice (F10 `frame_warp_reach` or
-/// `LARP_FRAME_WARP_MAX_DEG`), within [`REACH_RANGE`] like every other path.
 const DEFAULT_REACH_DEG: f32 = 1.9;
-/// The reach any source may ask for, in degrees.
-const REACH_RANGE: std::ops::RangeInclusive<f32> = 0.5..=15.0;
 static MAX_DEG_BITS: AtomicU32 = AtomicU32::new(DEFAULT_REACH_DEG.to_bits());
-
-/// F10 status line and menu text when `nvngx_latewarp.dll` is not found
-/// (it is not shipped with Tequila): one message for both, at most the
-/// status row's 74 columns.
-const MISSING_DLL: &str = "nvngx_latewarp.dll missing: Launcher -> Get Runtimes (dlss/, streamline/)";
-
-static LAST_NGX: AtomicBool = AtomicBool::new(false);
 static INPUT_DELAY_MS_BITS: AtomicU32 = AtomicU32::new(0.0f32.to_bits());
 
 /// Parses `LARP_FRAME_WARP_MAX_DEG` using the same finite-and-clamped policy
@@ -139,7 +126,7 @@ pub fn parse_reach_env(text: &str) -> Option<f32> {
         .parse::<f32>()
         .ok()
         .filter(|d| d.is_finite())
-        .map(|d| d.clamp(*REACH_RANGE.start(), *REACH_RANGE.end()))
+        .map(|d| d.clamp(0.5, 15.0))
 }
 
 /// The most the warp turns a frame (degrees, before the camera's, frame rate's
@@ -149,7 +136,7 @@ fn resolve_reach(env: Option<&str>, setting: Option<f32>) -> f32 {
     env.and_then(parse_reach_env)
         .or(setting.filter(|d| d.is_finite()))
         .unwrap_or(DEFAULT_REACH_DEG)
-        .clamp(*REACH_RANGE.start(), *REACH_RANGE.end())
+        .clamp(0.5, 15.0)
 }
 
 /// `frame_warp_reach` from settings.ini or F10 (`None`: default 1.9 degrees).
@@ -183,6 +170,8 @@ pub(crate) enum WarpState {
     Stretched = 6,
     /// Mouse input is in use and its scale is not yet known.
     CalibratingMouse = 7,
+    /// Single-plane present (HUD baked into the scene buffer): warp skipped to keep HUD still.
+    NoUiPlane = 8,
 }
 
 impl WarpState {
@@ -195,6 +184,7 @@ impl WarpState {
             5 => Self::FieldRefused,
             6 => Self::Stretched,
             7 => Self::CalibratingMouse,
+            8 => Self::NoUiPlane,
             _ => Self::Ready,
         }
     }
@@ -209,6 +199,11 @@ impl WarpState {
 static STATE: AtomicU8 = AtomicU8::new(WarpState::Ready as u8);
 /// NGX allocation failed, or feature creation/evaluation failed on the main path.
 static NGX_FAILED: AtomicBool = AtomicBool::new(false);
+static WARP_INITIALIZED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn reserve_active() -> bool {
+    active() && WARP_INITIALIZED.load(Ordering::Relaxed) && !NGX_FAILED.load(Ordering::Relaxed)
+}
 
 /// Records why the last frame was (not) warped. Ignored while Frame Warp is off.
 pub(crate) fn note(state: WarpState) {
@@ -217,33 +212,34 @@ pub(crate) fn note(state: WarpState) {
     }
 }
 
-/// A resize clears a refused field; the next frame states its own reason.
-pub(crate) fn clear_field_refused() {
+fn clear_state(state: WarpState) {
     let _ = STATE.compare_exchange(
-        WarpState::FieldRefused as u8,
+        state as u8,
         WarpState::Ready as u8,
         Ordering::Relaxed,
         Ordering::Relaxed,
     );
 }
 
-fn select_ngx(backend: Option<&str>, blocker: Option<WarpState>) -> bool {
-    backend.is_some_and(|s| s.trim().eq_ignore_ascii_case("ngx")) && blocker.is_none()
+/// A resize clears a refused field; the next frame states its own reason.
+pub(crate) fn clear_field_refused() {
+    clear_state(WarpState::FieldRefused);
 }
 
-fn ngx_requested() -> bool {
-    static REQUESTED: OnceLock<bool> = OnceLock::new();
-    *REQUESTED.get_or_init(|| {
-        select_ngx(
-            std::env::var("LARP_FRAME_WARP_BACKEND").ok().as_deref(),
-            None,
-        )
-    })
-}
-
-fn ngx_available() -> bool {
-    ngx_requested()
-        && backend_blocker(latewarp_dll().is_some(), NGX_FAILED.load(Ordering::Relaxed)).is_none()
+/// The presenter has already drained this frame's inputs. Frame generation
+/// may have consumed them and supplied its own reason for skipping a warp.
+pub(crate) fn direct_inputs<T>(has_ui_plane: bool, inputs: Option<T>) -> Option<T> {
+    if !has_ui_plane {
+        if inputs.is_some() {
+            note(WarpState::NoUiPlane);
+        }
+        return None;
+    }
+    // A menu can restore the UI plane before a new camera arrives.
+    if inputs.is_none() && STATE.load(Ordering::Relaxed) == WarpState::NoUiPlane as u8 {
+        clear_state(WarpState::NoUiPlane);
+    }
+    inputs
 }
 
 fn backend_blocker(dll_present: bool, failed: bool) -> Option<WarpState> {
@@ -258,6 +254,9 @@ fn backend_blocker(dll_present: bool, failed: bool) -> Option<WarpState> {
 
 /// The reason with the conditions that hold regardless of the last frame.
 fn current_state() -> WarpState {
+    if let Some(reason) = backend_blocker(latewarp_dll().is_some(), NGX_FAILED.load(Ordering::Relaxed)) {
+        return reason;
+    }
     if crate::xefg::presents() {
         return WarpState::BlockedByFg;
     }
@@ -301,18 +300,11 @@ fn camera_tuning() -> &'static CameraTuning {
         TRACE.store(std::env::var("LARP_FRAME_WARP_TRACE").as_deref() == Ok("1"), Ordering::Relaxed);
         let with_fg = std::env::var("LARP_FRAME_WARP_WITH_FG").ok();
         WITH_FG.store(switch(with_fg.as_deref(), true), Ordering::Relaxed);
-        // The same parse and range as `set_reach` (F10 and settings.ini), so
-        // an environment value of 2.5, 3 or 4 deg is the reach used.
         if let Ok(v) = std::env::var("LARP_FRAME_WARP_MAX_DEG")
-            && let Some(limit) = parse_reach_env(&v)
+            && let Ok(deg) = v.trim().parse::<f32>()
+            && deg.is_finite()
         {
-            if limit >= 2.0 && ngx_requested() {
-                tracing::info!(
-                    max_deg = limit,
-                    "frame warp: LARP_FRAME_WARP_MAX_DEG at 2.0 deg or more; the latewarp DLL leaves its single-pass gather there"
-                );
-            }
-            MAX_DEG_BITS.store(limit.to_bits(), Ordering::Relaxed);
+            MAX_DEG_BITS.store(deg.clamp(0.5, 15.0).to_bits(), Ordering::Relaxed);
         }
         if let Ok(v) = std::env::var("LARP_FRAME_WARP_INPUT_DELAY_MS")
             && let Ok(ms) = v.trim().parse::<f32>()
@@ -339,12 +331,7 @@ fn camera_tuning() -> &'static CameraTuning {
 
 /// Selected only by the manual frame_warp entry in settings.ini.
 pub fn set_mode(mode: Mode) {
-    if mode != Mode::Off {
-        init_from_env();
-        if ngx_requested() && latewarp_dll().is_none() {
-            tracing::info!(searched = %latewarp_search_description(), "NGX Latewarp unavailable, using native frame warp");
-        }
-    }
+    init_from_env();
     let _publication = TIMING_PUBLICATION.lock().unwrap_or_else(|e| e.into_inner());
     let prev = MODE.swap(mode as u8, Ordering::AcqRel);
     if prev != mode as u8 {
@@ -353,11 +340,13 @@ pub fn set_mode(mode: Mode) {
         // Each frame states its own reason again; sticky failures stay.
         STATE.store(WarpState::Ready as u8, Ordering::Relaxed);
         if mode == Mode::Off {
+            WARP_INITIALIZED.store(false, Ordering::Relaxed);
             WARPED_FRAMES.store(0, Ordering::Relaxed);
             SKIPPED_FRAMES.store(0, Ordering::Relaxed);
             LAST_GPU_US.store(0, Ordering::Relaxed);
             LAST_AGE_MS_X10.store(0, Ordering::Relaxed);
             LAST_WARP_DEG_X100.store(0, Ordering::Relaxed);
+            TRIM_DISABLED.store(true, Ordering::Release);
         }
     }
 }
@@ -365,6 +354,7 @@ pub fn set_mode(mode: Mode) {
 /// Current Frame Warp mode.
 #[inline]
 pub fn mode() -> Mode {
+    init_from_env();
     Mode::from_u8(MODE.load(Ordering::Relaxed))
 }
 
@@ -377,7 +367,7 @@ pub fn active() -> bool {
 /// Whether `dlssfg::dispatched` should capture depth + camera inputs for Frame Warp.
 #[inline]
 pub(crate) fn wants_inputs() -> bool {
-    active()
+    active() && backend_blocker(latewarp_dll().is_some(), NGX_FAILED.load(Ordering::Relaxed)).is_none()
 }
 
 /// Whether Frame Warp should also warp the HUDless frame when DLSS FG / MFG is on.
@@ -396,7 +386,10 @@ pub(crate) enum WarpPath {
 }
 
 impl WarpPath {
-    pub(crate) fn for_generation(field: bool, refused: bool) -> Option<Self> {
+    pub(crate) fn for_generation(has_ui_plane: bool, field: bool, refused: bool) -> Option<Self> {
+        if !has_ui_plane {
+            return None;
+        }
         match (field, refused) {
             (false, _) => Some(Self::FrameGeneration),
             (true, false) => Some(Self::RotationField),
@@ -409,12 +402,11 @@ impl WarpPath {
     }
 }
 
-pub(crate) fn generation_path(refused: bool) -> Option<WarpPath> {
-    mfg::on_dlss_present();
+pub(crate) fn generation_path(has_ui_plane: bool, refused: bool) -> Option<WarpPath> {
     if !with_fg_active() {
         return None;
     }
-    WarpPath::for_generation(fg_field(), refused)
+    WarpPath::for_generation(has_ui_plane, fg_field(), refused)
 }
 
 /// DLSS-G bidirectional distortion field (`LARP_FRAME_WARP_FG_FIELD`, on unless
@@ -469,9 +461,8 @@ impl OverlayStats {
 
     /// The F10 status line.
     fn status(&self) -> String {
-        let backend = if LAST_NGX.load(Ordering::Relaxed) { "NGX" } else { "native" };
         match self.state {
-            WarpState::MissingDll => MISSING_DLL.to_owned(),
+            WarpState::MissingDll => "nvngx_latewarp.dll missing (Launcher -> Get Runtimes or copy to dlss/)".to_owned(),
             WarpState::NgxFailed => "NVIDIA Reflex 2 unavailable: NGX feature 15 failed (see log)".to_owned(),
             WarpState::BlockedByFg if !self.with_fg => {
                 "Paused: frame generation is on and LARP_FRAME_WARP_WITH_FG=0".to_owned()
@@ -479,13 +470,14 @@ impl OverlayStats {
             WarpState::BlockedByFg => "Paused: FSR/XeSS frame generation (use DLSS or turn it off)".to_owned(),
             WarpState::FieldRefused => "Paused: DLSS-G refused the distortion field (until resize)".to_owned(),
             WarpState::Stretched => "Paused: picture stretched to the window".to_owned(),
-            WarpState::CalibratingMouse => "Frame Warp (calibrating mouse...)".to_owned(),
-            WarpState::Ready => "Frame Warp ready (warps while the camera turns)".to_owned(),
+            WarpState::NoUiPlane => "Paused: no separate UI plane (HUD is part of the scene)".to_owned(),
+            WarpState::CalibratingMouse => "NVIDIA Reflex 2 (calibrating mouse...)".to_owned(),
+            WarpState::Ready => "NVIDIA Reflex 2 ready (warps while the camera turns)".to_owned(),
             WarpState::Active if self.gpu_us > 0 => format!(
-                "Frame Warp ({backend}) | {} us GPU | input age {:.1} ms | {:.2} deg",
+                "NVIDIA Reflex 2 (NGX) | {} us GPU | input age {:.1} ms | {:.2} deg",
                 self.gpu_us, self.age_ms, self.warp_deg
             ),
-            WarpState::Active => format!("Frame Warp ({backend})"),
+            WarpState::Active => "NVIDIA Reflex 2 (NGX)".to_owned(),
         }
     }
 }
@@ -493,10 +485,7 @@ impl OverlayStats {
 /// Lock-free live snapshot for the expanded overlay (`None` when Frame Warp is Off).
 #[inline]
 pub(crate) fn overlay_stats() -> Option<OverlayStats> {
-    if !active() {
-        return None;
-    }
-    Some(OverlayStats::now())
+    active().then(OverlayStats::now)
 }
 
 /// Live status string for the in-game F10 menu.
@@ -1111,15 +1100,7 @@ impl PoseTracker {
             even = (self.span / span).clamp(0.6, 1.6);
         }
         let mut raw = [lx, ly];
-        let valid = if use_mouse {
-            // A stationary camera with an unchanged mouse tick needs only
-            // the current anchor for the first post-capture flick.
-            let start = if p.mouse_ts == b.mouse_ts && observed == [0.0; 2] { b } else { p };
-            pose::anchors_valid(start, b, self.consumed.mouse_ts.max(b.mouse_ts), now)
-        } else {
-            ts > 0 && now.saturating_sub(ts) < 100_000_000
-        };
-        if valid {
+        if ts > 0 && now.saturating_sub(ts) < 100_000_000 {
             // The even time from the input this is predicted from (this frame's
             // or a newer frame's) to the warp.
             let whole = if self.span > 0.0 { self.span } else { span.min(0.1) };
@@ -1132,13 +1113,11 @@ impl PoseTracker {
                 // Many counts are the turn itself. A few are one count more or
                 // less from frame to frame, a large part of a slow pan's step:
                 // there the turn is the mouse's rate over the even time.
-                let cutoff = now.saturating_sub(delay);
-                let rate = self.mouse_rate(cutoff).unwrap_or([0.0; 2]);
-                let phase = pose::phase(&self.mouse_history, cutoff);
+                let rate = self.mouse_rate(now.saturating_sub(delay)).unwrap_or([0.0; 2]);
+                let exact = ((remaining[0].hypot(remaining[1]) - 2.0) / 6.0).clamp(0.0, 1.0);
                 let scale = [self.mouse_yaw.weighted_scale(), self.mouse_pitch.weighted_scale()];
                 let turn: [f64; 2] = std::array::from_fn(|i| {
-                    let late = pose::mouse_lead(remaining[i], scale[i], even, rate[i] * reach, phase[i]);
-                    pose::residual(late, observed[i], b.mouse_ts == p.mouse_ts && mouse == [0.0; 2])
+                    exact * scale[i] * remaining[i] * even + (1.0 - exact) * rate[i] * reach
                 });
                 let part = if reach > 0.0 { slow_fade(turn[0].hypot(turn[1]) / reach) } else { 1.0 };
                 turn.map(|t| t * part)
@@ -1175,15 +1154,8 @@ impl PoseTracker {
         // known and held.
         let trusted = newer.is_some() || !use_mouse
             || [&self.mouse_yaw, &self.mouse_pitch].iter().any(|a| a.known && a.eased > 0.05);
-        // First-person motion uses positional lead instead of an orbit pivot.
-        let translation = if c.first && !c.vehicle {
-            pose::translation(&v, view, now.saturating_sub(c.frame_ns), dt)
-        } else {
-            [0.0; 3]
-        };
-        Prediction {
-            translation, previous_stamp: p.frame_ns, turn: self.correction,
-            radius: self.orbit.effective() * self.tuning.orbit, trusted,
+        // At zero, rotate in place. orbit_view still limits the resulting shift to 5 cm.
+        Prediction { turn: self.correction, radius: self.orbit.effective() * self.tuning.orbit, trusted,
             // Only a mouse that has ever moved can be calibrating.
             calibrating: !trusted && !self.mouse_history.is_empty(),
             age_ms: if ts == 0 { 0.0 } else { (now.saturating_sub(ts) as f64 * 1e-6).min(100.0) },
@@ -1198,9 +1170,7 @@ impl ConsumedInput {
 }
 
 pub(crate) fn clear_view() {
-    if let Some(tracker) = POSE.0.get() {
-        tracker.lock().unwrap_or_else(|e| e.into_inner()).latest = None;
-    }
+    POSE.lock().unwrap_or_else(|e| e.into_inner()).latest = None;
 }
 
 pub(crate) fn publish_view(view: Option<View>, c: ConsumedInput) {
@@ -1216,8 +1186,6 @@ pub(crate) fn missed_present() {
 
 #[derive(Default)]
 struct Prediction {
-    translation: [f64; 3],
-    previous_stamp: u64,
     turn: [f64; 2],
     radius: f64,
     age_ms: f64,
@@ -1241,8 +1209,7 @@ fn slow_fade(speed: f64) -> f64 {
 fn radial_clamp(turn: [f64; 2], limit: f64) -> [f64; 2] {
     let mag = turn[0].hypot(turn[1]);
     if !mag.is_finite() || mag < 1e-10 { return [0.0; 2]; }
-    let angle = if ngx_available() { soft_clamp(mag, limit) } else { pose::smooth_angle(mag, limit) };
-    turn.map(|x| x * angle / mag)
+    turn.map(|x| x * soft_clamp(mag, limit) / mag)
 }
 
 fn axis(v: &View, row: usize) -> [f64; 3] {
@@ -1430,63 +1397,22 @@ fn orbit_view(rendered: &View, yaw_right_rad: f64, pitch_up_rad: f64, radius: f6
     }
 }
 
+#[inline]
+fn to_f32_16(m: &[[f64; 4]; 4]) -> [f32; 16] {
+    let mut out = [0.0f32; 16];
+    for r in 0..4 {
+        for c in 0..4 {
+            out[r * 4 + c] = m[r][c] as f32;
+        }
+    }
+    out
+}
+
 // ============================================================================
 // 3. NVIDIA Reflex 2 (`nvngx_latewarp.dll`) Discovery & Direct NGX Backend
 // ============================================================================
 
-/// NVIDIA's over-the-air NGX models folder, searched last, with up to 3 subfolders below it.
-const LATEWARP_OTA_ROOT: &str = r"C:\ProgramData\NVIDIA\NGX\models\latewarp";
-
-/// Folders searched for `nvngx_latewarp.dll`, in order, before the OTA folder:
-/// `LARP_LATEWARP_PATH`, `LARP_DLSS_PATH`, `LARP_STREAMLINE_DIR`, then the
-/// executable's folder and its `dlss/` and `streamline/` subfolders.
-fn latewarp_candidate_dirs() -> Vec<PathBuf> {
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    for var in ["LARP_LATEWARP_PATH", "LARP_DLSS_PATH", "LARP_STREAMLINE_DIR"] {
-        if let Ok(val) = std::env::var(var) {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                candidates.push(PathBuf::from(trimmed));
-            }
-        }
-    }
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        candidates.push(dir.to_path_buf());
-        candidates.push(dir.join("reflex2"));
-        candidates.push(dir.join("dlss"));
-        candidates.push(dir.join("streamline"));
-    }
-    candidates
-}
-
-/// Every location searched, for the native fallback message.
-fn latewarp_search_description() -> String {
-    search_description_for(&latewarp_candidate_dirs())
-}
-
-fn search_description_for(candidates: &[PathBuf]) -> String {
-    let mut parts: Vec<String> = candidates.iter().map(|d| d.display().to_string()).collect();
-    parts.push(format!("{LATEWARP_OTA_ROOT} (and up to 3 subfolders)"));
-    parts.join("; ")
-}
-
-/// A candidate may name the folder holding the DLL or, for the env vars, the DLL itself.
-fn dll_in(candidate: &Path) -> Option<PathBuf> {
-    if candidate.is_file()
-        && candidate
-            .file_name()
-            .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("nvngx_latewarp.dll"))
-    {
-        return Some(candidate.to_path_buf());
-    }
-    let dll = candidate.join("nvngx_latewarp.dll");
-    dll.is_file().then_some(dll)
-}
-
 /// Searches standard VODKA and NVIDIA NGX folders for `nvngx_latewarp.dll`.
-/// Only looks; never downloads or copies the DLL (it is not redistributable).
 pub fn latewarp_dll_path() -> Option<PathBuf> {
     latewarp_dll().map(Path::to_path_buf)
 }
@@ -1495,12 +1421,30 @@ fn latewarp_dll() -> Option<&'static Path> {
     static FOUND: OnceLock<Option<PathBuf>> = OnceLock::new();
     FOUND
         .get_or_init(|| {
-            for candidate in &latewarp_candidate_dirs() {
-                if let Some(dll) = dll_in(candidate) {
+            let mut candidates: Vec<PathBuf> = Vec::new();
+            for var in ["LARP_LATEWARP_PATH", "LARP_DLSS_PATH", "LARP_STREAMLINE_DIR"] {
+                if let Ok(val) = std::env::var(var) {
+                    let trimmed = val.trim();
+                    if !trimmed.is_empty() {
+                        candidates.push(PathBuf::from(trimmed));
+                    }
+                }
+            }
+            if let Ok(exe) = std::env::current_exe()
+                && let Some(dir) = exe.parent()
+            {
+                candidates.push(dir.to_path_buf());
+                candidates.push(dir.join("dlss"));
+                candidates.push(dir.join("streamline"));
+            }
+            for dir in &candidates {
+                let dll = dir.join("nvngx_latewarp.dll");
+                if dll.is_file() {
                     return Some(dll);
                 }
             }
-            if let Some(found) = find_file_recursive(Path::new(LATEWARP_OTA_ROOT), "nvngx_latewarp.dll", 4) {
+            let ota_root = Path::new(r"C:\ProgramData\NVIDIA\NGX\models\latewarp");
+            if let Some(found) = find_file_recursive(ota_root, "nvngx_latewarp.dll", 4) {
                 return Some(found);
             }
             None
@@ -1533,9 +1477,22 @@ fn find_file_recursive(dir: &Path, target: &str, max_depth: usize) -> Option<Pat
 /// Directory containing `nvngx_latewarp.dll`, used by `dlss::prepare` to add it
 /// to NGX's `CommonInfo.PathListInfo`.
 pub(crate) fn latewarp_search_dir() -> Option<String> {
-    if !active() || !ngx_requested() { return None; }
     latewarp_dll_path().and_then(|p| p.parent().map(|d| d.to_string_lossy().into_owned()))
 }
+
+struct NgxLatewarpState {
+    params: *mut crate::dlss::Params,
+    handle: *mut c_void,
+    width: u32,
+    height: u32,
+    frame_id: u32,
+    /// Stable storage for the 4 camera matrices passed by pointer to NGX Evaluate.
+    mats: [[f32; 16]; 4],
+    failed: bool,
+}
+
+// SAFETY: Accessed strictly under `ENGINE` mutex and `dlss::lock()`.
+unsafe impl Send for NgxLatewarpState {}
 
 // Both paths allocate the same NGX parameters. Distinguish allocation
 // failure from unsupported margin layouts before considering a fallback.
@@ -1549,6 +1506,210 @@ fn init_backend<T>(
         failed.store(true, Ordering::Relaxed);
     }
     state
+}
+
+impl NgxLatewarpState {
+    fn new() -> Option<Self> {
+        init_backend(latewarp_dll(), &NGX_FAILED, Self::allocate)
+    }
+
+    fn allocate(dll: &Path) -> Option<Self> {
+        let ngx = crate::dlss::ngx()?;
+        let _guard = crate::dlss::lock();
+        let mut params = std::ptr::null_mut();
+        // SAFETY: NGX core export, writes valid parameter block pointer.
+        let r = unsafe { (ngx.allocate)(&mut params) };
+        if !crate::dlss::succeeded(r) || params.is_null() {
+            tracing::warn!(
+                result = format_args!("{r:#x}"),
+                "frame warp (Reflex 2): AllocateParameters failed"
+            );
+            return None;
+        }
+        tracing::info!(
+            dll = %dll.display(),
+            "frame warp: NVIDIA Reflex 2 NGX backend initialized (feature 15, 4-matrix gather path)"
+        );
+        Some(Self {
+            params,
+            handle: std::ptr::null_mut(),
+            width: 0,
+            height: 0,
+            frame_id: 0,
+            mats: [[0.0; 16]; 4],
+            failed: false,
+        })
+    }
+
+    fn release_feature(&mut self) {
+        if !self.handle.is_null()
+            && let Some(ngx) = crate::dlss::ngx()
+        {
+            let _guard = crate::dlss::lock();
+            // SAFETY: handle created by `ngx.create`.
+            unsafe { (ngx.release)(self.handle) };
+        }
+        self.handle = std::ptr::null_mut();
+        self.width = 0;
+        self.height = 0;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate(
+        &mut self,
+        list: &ID3D12GraphicsCommandList,
+        hudless: &ID3D12Resource,
+        depth: &ID3D12Resource,
+        output: &ID3D12Resource,
+        out_size: [u32; 2],
+        depth_size: [u32; 2],
+        depth_inverted: bool,
+        target: &View,
+        rendered: &View,
+    ) -> bool {
+        if self.failed {
+            return false;
+        }
+        let Some(ngx) = crate::dlss::ngx() else {
+            self.failed = true;
+            return false;
+        };
+        let _guard = crate::dlss::lock();
+        let map = crate::dlss::Map {
+            params: self.params,
+            layout: ngx.layout,
+        };
+
+        if self.handle.is_null() || self.width != out_size[0] || self.height != out_size[1] {
+            if !self.handle.is_null() {
+                // SAFETY: caller ensures GPU idle on resize.
+                unsafe { (ngx.release)(self.handle) };
+                self.handle = std::ptr::null_mut();
+            }
+            map.set_u32(c"Latewarp.Output.Width", out_size[0]);
+            map.set_u32(c"Latewarp.Output.Height", out_size[1]);
+            let mut handle = std::ptr::null_mut();
+            // SAFETY: valid command list, feature ID 15, live params.
+            let r = unsafe {
+                (ngx.create)(list.as_raw(), NGX_FEATURE_LATEWARP, self.params, &mut handle)
+            };
+            if !crate::dlss::succeeded(r) || handle.is_null() {
+                tracing::warn!(
+                    result = format_args!("{r:#x}"),
+                    width = out_size[0],
+                    height = out_size[1],
+                    "frame warp (Reflex 2): CreateFeature(15) failed"
+                );
+                self.failed = true;
+                return false;
+            }
+            self.handle = handle;
+            self.width = out_size[0];
+            self.height = out_size[1];
+            tracing::info!(
+                width = out_size[0],
+                height = out_size[1],
+                "frame warp (Reflex 2): NGX feature 15 created"
+            );
+        }
+
+        // Populate the 4 row-major camera matrices and leave `Latewarp.MatrixBuffer`
+        // null so `nvngx_latewarp.dll` selects Kernel D (clean single-pass gather,
+        // no scatter holes or blue-noise dither) whenever rotation < 2.0 deg.
+        self.mats[0] = to_f32_16(&target.from_world);
+        self.mats[1] = to_f32_16(&target.to_clip);
+        self.mats[2] = to_f32_16(&rendered.from_world);
+        self.mats[3] = to_f32_16(&rendered.to_clip);
+
+        map.set_resource(c"Latewarp.HudlessColor", hudless.as_raw());
+        map.set_resource(c"Depth", depth.as_raw());
+        map.set_resource(c"Output", output.as_raw());
+        map.set_resource(c"Latewarp.Backbuffer", std::ptr::null_mut());
+        map.set_resource(c"Latewarp.UIColorAlpha", std::ptr::null_mut());
+        map.set_resource(c"MotionVectors", std::ptr::null_mut());
+        map.set_resource(c"Latewarp.NoWarpMask", std::ptr::null_mut());
+        map.set_resource(c"Latewarp.MatrixBuffer", std::ptr::null_mut());
+
+        map.set_pointer(c"Latewarp.WorldToViewMatrix", self.mats[0].as_ptr().cast());
+        map.set_pointer(c"Latewarp.ViewToClipMatrix", self.mats[1].as_ptr().cast());
+        map.set_pointer(
+            c"Latewarp.PrevRenderedWorldToViewMatrix",
+            self.mats[2].as_ptr().cast(),
+        );
+        map.set_pointer(
+            c"Latewarp.PrevRenderedViewToClipMatrix",
+            self.mats[3].as_ptr().cast(),
+        );
+
+        let set_rect = |bx: &std::ffi::CStr,
+                        by: &std::ffi::CStr,
+                        bw: &std::ffi::CStr,
+                        bh: &std::ffi::CStr,
+                        w: u32,
+                        h: u32| {
+            map.set_u32(bx, 0);
+            map.set_u32(by, 0);
+            map.set_u32(bw, w);
+            map.set_u32(bh, h);
+        };
+        set_rect(
+            c"Latewarp.HudlessColor.Subrect.Base.X",
+            c"Latewarp.HudlessColor.Subrect.Base.Y",
+            c"Latewarp.HudlessColor.Subrect.Width",
+            c"Latewarp.HudlessColor.Subrect.Height",
+            out_size[0],
+            out_size[1],
+        );
+        set_rect(
+            c"Latewarp.Output.Subrect.Base.X",
+            c"Latewarp.Output.Subrect.Base.Y",
+            c"Latewarp.Output.Subrect.Width",
+            c"Latewarp.Output.Subrect.Height",
+            out_size[0],
+            out_size[1],
+        );
+        set_rect(
+            c"Latewarp.Depth.Subrect.Base.X",
+            c"Latewarp.Depth.Subrect.Base.Y",
+            c"Latewarp.Depth.Subrect.Width",
+            c"Latewarp.Depth.Subrect.Height",
+            depth_size[0],
+            depth_size[1],
+        );
+
+        map.set_i32(c"Latewarp.DepthInverted", i32::from(depth_inverted));
+        map.set_i32(c"Latewarp.IsRenderedFrame", 0);
+        map.set_u32(c"Latewarp.EvalFlags", 0);
+        map.set_u32(c"Latewarp.UsePremultiplyUIAlpha", 0);
+        self.frame_id = self.frame_id.wrapping_add(1);
+        map.set_u32(c"Latewarp.FrameID", self.frame_id);
+
+        // SAFETY: inputs in NON_PIXEL_SHADER_RESOURCE, output in UNORDERED_ACCESS,
+        // `self.mats` lives throughout the evaluate call.
+        let r = unsafe { (ngx.evaluate)(list.as_raw(), self.handle, self.params, std::ptr::null()) };
+        if !crate::dlss::succeeded(r) {
+            tracing::warn!(
+                result = format_args!("{r:#x}"),
+                "frame warp (Reflex 2): EvaluateFeature failed"
+            );
+            self.failed = true;
+            return false;
+        }
+        true
+    }
+}
+
+impl Drop for NgxLatewarpState {
+    fn drop(&mut self) {
+        self.release_feature();
+        if !self.params.is_null()
+            && let Some(ngx) = crate::dlss::ngx()
+        {
+            let _guard = crate::dlss::lock();
+            // SAFETY: params allocated by `ngx.allocate`.
+            unsafe { (ngx.destroy)(self.params) };
+        }
+    }
 }
 
 // ============================================================================
@@ -1646,7 +1807,7 @@ impl GpuTimer {
         // SAFETY: valid device & query heap desc.
         unsafe { host.device.CreateQueryHeap(&qdesc, &mut heap) }.ok()?;
         let heap = heap?;
-        let readback = host.read_back_buffer(crate::hostmem::Pool::FrameGen, 16)?;
+        let readback = host.read_back_buffer(crate::hostmem::Pool::ReadBack, 16)?;
         Some(Self { heap, readback, freq, pending: None })
     }
 
@@ -1740,20 +1901,11 @@ pub(crate) struct WarpFrameInputs {
 pub(crate) struct WarpWork {
     pub(crate) output: Option<ID3D12Resource>,
     margin: Option<margin::Hold>,
-    native: Option<native::Hold>,
-    matrix: Option<Arc<ID3D12Resource>>,
-    /// Optional shader-readable picture after HUD composition. With separate
-    /// planes the host supplies only the scene and draws UI after the warp.
-    pub(crate) real_shown: Option<ID3D12Resource>,
     ticket: Option<Arc<Ticket>>,
 }
 
 impl WarpWork {
     pub(crate) fn bind_private(&self, fence: &ID3D12Fence, sent: u64, ran: bool) {
-        if !ran && self.native.is_some() && let Some(engine) = ENGINE.get() {
-            // An unsubmitted list never wrote the history it reserved.
-            engine.lock().unwrap_or_else(|e| e.into_inner()).native = None;
-        }
         let Some(ticket) = &self.ticket else { return };
         with_timer(|timer| {
             let Some(sample) = timer.pending.as_mut() else { return };
@@ -1804,9 +1956,7 @@ pub(crate) fn discard_timing() {
 
 struct FrameWarpEngine {
     margin: margin::Margin,
-    native: Option<native::Context>,
     ngx: Option<NgxLatewarpState>,
-    matrices: ngx::MatrixPool,
     output: Option<ID3D12Resource>,
     out_size: [u32; 2],
     out_fmt: DXGI_FORMAT,
@@ -1830,9 +1980,7 @@ impl FrameWarpEngine {
     fn new() -> Self {
         Self {
             margin: margin::Margin::default(),
-            native: None,
             ngx: None,
-            matrices: ngx::MatrixPool::default(),
             output: None,
             out_size: [0, 0],
             out_fmt: DXGI_FORMAT_UNKNOWN,
@@ -1894,8 +2042,8 @@ impl FrameWarpEngine {
     }
 
     fn before_resize(&mut self) {
+        WARP_INITIALIZED.store(false, Ordering::Relaxed);
         self.margin.before_resize();
-        self.native = None;
         if let Some(ref mut ngx) = self.ngx {
             ngx.release_feature();
         }
@@ -1905,6 +2053,27 @@ impl FrameWarpEngine {
 }
 
 static ENGINE: OnceLock<Mutex<FrameWarpEngine>> = OnceLock::new();
+static TRIM_DISABLED: AtomicBool = AtomicBool::new(false);
+
+/// WarpWork owns the output for each recorded list. Keep busy margin slots
+/// visible across rapid toggles and retry until their fence holds drain.
+pub(crate) fn trim_disabled() {
+    if !TRIM_DISABLED.load(Ordering::Acquire) || active() {
+        return;
+    }
+    let Some(engine) = ENGINE.get() else { return };
+    let output = {
+        let mut engine = engine.lock().unwrap_or_else(|e| e.into_inner());
+        if active() {
+            return;
+        }
+        let busy = engine.margin.trim_idle_targets();
+        TRIM_DISABLED.store(busy, Ordering::Release);
+        engine.out_size = [0, 0];
+        engine.output.take()
+    };
+    drop(output);
+}
 
 /// Releases resolution-dependent Frame Warp textures before swapchain resize.
 pub(crate) fn before_resize() {
@@ -1970,7 +2139,7 @@ fn evaluate_with_fallback<T>(
     ok
 }
 
-/// Records native compute or NGX Frame Warp on `list`, warping the HUDless 3D scene
+/// Records NVIDIA Reflex 2 Frame Warp on `list`, warping the HUDless 3D scene
 /// (original layouts restored on exit) into a UAV output
 /// texture left in `COPY_SOURCE` for the caller to copy to the swapchain back
 /// buffer before HUD/UI compositing. Only a returned target view authorizes
@@ -1986,7 +2155,7 @@ pub(crate) fn record_warp(
     path: WarpPath,
     work: &mut WarpWork,
 ) -> Option<View> {
-    if !active() {
+    if mode() == Mode::Off {
         return None;
     }
     if path != WarpPath::Direct && !WITH_FG.load(Ordering::Relaxed) {
@@ -2002,14 +2171,15 @@ pub(crate) fn record_warp(
     let c = inputs.consumed;
     let pred = {
         let mut tracker = POSE.lock().unwrap_or_else(|e| e.into_inner());
-        let reset = inputs.reset
-            || look_locked()
-            || c.generation != GENERATION.load(Ordering::Acquire)
-            || c.first != FIRST_PERSON.load(Ordering::Relaxed)
-            || c.vehicle != VEHICLE.load(Ordering::Relaxed);
+        let reset = inputs.reset || look_locked() || c.generation != GENERATION.load(Ordering::Acquire)
+            || c.first != FIRST_PERSON.load(Ordering::Relaxed) || c.vehicle != VEHICLE.load(Ordering::Relaxed);
         tracker.predict(&inputs.view, c, now, delay_ns, reset)
     };
-    note(if pred.calibrating {
+    // Until this frame is warped: a sticky failure, a mouse being learned, or
+    // armed and waiting for a turn.
+    note(if NGX_FAILED.load(Ordering::Relaxed) {
+        WarpState::NgxFailed
+    } else if pred.calibrating {
         WarpState::CalibratingMouse
     } else {
         WarpState::Ready
@@ -2026,26 +2196,25 @@ pub(crate) fn record_warp(
             newer = pred.newer, trusted = pred.trusted, age_ms, "frame warp: camera trace (radians)");
     }
 
-    let translate = path != WarpPath::RotationField
-        && pose::visible_translation(pred.translation, &inputs.view, out_size);
-    if turn_deg < 0.02 && !translate {
+    if turn_deg < 0.02 {
         return None;
     }
 
-    let mut eng = ENGINE
-        .get_or_init(|| Mutex::new(FrameWarpEngine::new()))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut eng = ENGINE.get_or_init(|| Mutex::new(FrameWarpEngine::new())).lock().unwrap_or_else(|e| e.into_inner());
+    // Off may have trimmed the engine while this frame was predicting motion.
+    if !active() {
+        return None;
+    }
+    if let Some(reason) = backend_blocker(latewarp_dll().is_some(), NGX_FAILED.load(Ordering::Relaxed)) {
+        note(reason);
+        return None;
+    }
     if !eng.ensure_output(&host.device, out_size, color_fmt) {
         return None;
     }
     let output = eng.output.as_ref()?.clone();
 
-    let radius = path.radius(pred.radius);
-    let mut target_view = orbit_view(&inputs.view, dyaw, dpitch, radius);
-    if translate {
-        pose::translate(&mut target_view, pred.translation);
-    }
+    let target_view = orbit_view(&inputs.view, dyaw, dpitch, path.radius(pred.radius));
     work.output = Some(output.clone());
 
     eng.frame_counter = eng.frame_counter.wrapping_add(1);
@@ -2053,21 +2222,13 @@ pub(crate) fn record_warp(
         eng.timer = GpuTimer::new(host);
     }
     let serial = eng.frame_counter;
-    if serial % 8 == 1
-        && let Some(timer) = &mut eng.timer
-    {
+    if serial % 8 == 1 && let Some(timer) = &mut eng.timer {
         work.ticket = timer.reserve(serial, path, c.generation);
     }
     let time_this = work.ticket.is_some();
 
     let hudless_tex = &shown.texture;
-    let use_ngx = !c.first && work.real_shown.is_none() && ngx_available();
-    let access = if use_ngx {
-        crate::barriers::ACCESS_SHADER_RESOURCE
-    } else {
-        crate::barriers::ACCESS_COPY_SOURCE
-    };
-    let (read, unread) = crate::barriers::bracket(shown, access);
+    let (read, unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_SHADER_RESOURCE);
     crate::barriers::record_textures(list, &read);
     // SAFETY: valid open graphics command list, live resources, states restored before return.
     unsafe {
@@ -2082,58 +2243,35 @@ pub(crate) fn record_warp(
         }
     }
 
-    let ok = if use_ngx {
-        let pad = edge_pad();
-        let padded = if pad == 0 {
-            None
-        } else {
-            eng.margin
-                .record(host, list, hudless_tex, &output, inputs, &target_view, pad)
-        };
-        let padded = padded.map(|(ok, hold)| {
-            work.margin = Some(hold);
-            ok
-        });
-        if pad == 0 && radius == 0.0 {
-            let matrices = pose::matrices(&inputs.view, &target_view, &inputs.view);
-            work.matrix = eng.matrices.lease(&host.device, &matrices);
-        }
-        evaluate_with_fallback(
-            padded,
-            &mut eng.ngx,
-            &NGX_FAILED,
-            NgxLatewarpState::new,
-            |ngx| {
-                ngx.evaluate(
-                    list,
-                    hudless_tex,
-                    &inputs.depth,
-                    &output,
-                    out_size,
-                    inputs.depth_size,
-                    inputs.depth_inverted,
-                    &target_view,
-                    &inputs.view,
-                    work.matrix.as_deref(),
-                )
-            },
-        )
+    let pad = edge_pad();
+    let padded = if pad == 0 {
+        None
     } else {
-        work.native = native::record(
-            &mut eng.native,
-            &host.device,
+        eng.margin.record(host, list, hudless_tex, &output, inputs, &target_view, pad)
+    };
+    let padded = padded.map(|(ok, hold)| {
+        work.margin = Some(hold);
+        ok
+    });
+    let ok = evaluate_with_fallback(
+        padded,
+        &mut eng.ngx,
+        &NGX_FAILED,
+        NgxLatewarpState::new,
+        |ngx| ngx.evaluate(
             list,
             hudless_tex,
-            work.real_shown.as_ref(),
+            &inputs.depth,
             &output,
-            inputs,
+            out_size,
+            inputs.depth_size,
+            inputs.depth_inverted,
             &target_view,
-            pred.previous_stamp,
-            c.first || radius != 0.0,
-        );
-        work.native.is_some()
-    };
+            &inputs.view,
+        ),
+    );
 
+    WARP_INITIALIZED.store(ok, Ordering::Relaxed);
     // SAFETY: restore the output to its resting copy state on either result.
     unsafe {
         if time_this && let Some(ref mut timer) = eng.timer {
@@ -2152,15 +2290,12 @@ pub(crate) fn record_warp(
 
     if !ok {
         SKIPPED_FRAMES.fetch_add(1, Ordering::Relaxed);
-        // An NGX call may already have written commands. Restore its
-        // states, retain its resources and switch to native on the next list.
-        if use_ngx {
-            note(WarpState::Ready);
+        if NGX_FAILED.load(Ordering::Relaxed) {
+            note(WarpState::NgxFailed);
         }
         return None;
     }
 
-    LAST_NGX.store(use_ngx, Ordering::Relaxed);
     note(WarpState::Active);
     let warped = WARPED_FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     let should_log = eng
@@ -2182,1046 +2317,6 @@ pub(crate) fn record_warp(
 }
 
 #[cfg(test)]
-fn test_device() -> ID3D12Device {
-    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
-    let mut device: Option<ID3D12Device> = None;
-    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4};
-    // SAFETY: a private software adapter and a live typed out-parameter.
-    unsafe {
-        let factory = CreateDXGIFactory1::<IDXGIFactory4>().unwrap();
-        let adapter = factory.EnumWarpAdapter::<IDXGIAdapter>().unwrap();
-        D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).unwrap();
-    }
-    device.unwrap()
-}
-
-// Native compute passes adapted from larp-more-better v0.6.3 (GPL-3.0-or-later).
-mod native {
-    use super::*;
-
-    const HLSL: &str = include_str!("framewarp.hlsl");
-    const PASSES: [windows::core::PCSTR; 6] = [
-        s!("CS_ExtractHudDelta"),
-        s!("CS_WarpPureRotationAndComposite"),
-        s!("CS_ClearAndUpdateReservoir"),
-        s!("CS_ForwardSplat"),
-        s!("CS_SelectSplatSource"),
-        s!("CS_ResolveInpaintComposite"),
-    ];
-
-    // Two descriptor tables per submitted list. WarpWork owns a lease
-    // through the direct or private fence, even on a rejected field.
-    const SLOTS: usize = 8;
-    const SRVS: usize = 8;
-    const UAVS: usize = 5;
-    const TABLE: usize = SRVS + UAVS;
-    const READ: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-    const UAV: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-    const COPY_DEST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_COPY_DEST;
-    #[cfg(test)]
-    const COPY_SOURCE: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_COPY_SOURCE;
-
-    const INVERTED: u32 = 1;
-    const HISTORY: u32 = 2;
-    const ROTATE: u32 = 4;
-    const RESERVOIR: u32 = 8;
-    const SCRGB: u32 = 16;
-    const UPDATE_RESERVOIR: u32 = 32;
-    const CLEAR_SPLAT: u32 = 128;
-    const HUD_PLANES: u32 = 256;
-
-    type Resources<'a, const N: usize> = [Option<(&'a ID3D12Resource, DXGI_FORMAT)>; N];
-
-    struct Pipelines {
-        root: ID3D12RootSignature,
-        passes: Vec<ID3D12PipelineState>,
-    }
-
-    fn pipelines(device: &ID3D12Device) -> Result<&'static Pipelines, String> {
-        static PIPELINES: OnceLock<Result<Pipelines, String>> = OnceLock::new();
-        PIPELINES
-            .get_or_init(|| Pipelines::new(device))
-            .as_ref()
-            .map_err(Clone::clone)
-    }
-
-    impl Pipelines {
-        fn new(device: &ID3D12Device) -> Result<Self, String> {
-            let ranges = [
-                D3D12_DESCRIPTOR_RANGE {
-                    RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-                    NumDescriptors: SRVS as u32,
-                    ..Default::default()
-                },
-                D3D12_DESCRIPTOR_RANGE {
-                    RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
-                    NumDescriptors: UAVS as u32,
-                    OffsetInDescriptorsFromTableStart: SRVS as u32,
-                    ..Default::default()
-                },
-            ];
-            let parameters = [
-                // 48 matrix DWORDs + 8 options + one table fit in the 64 DWORD
-                // root budget. The command list snapshots both constant blocks.
-                crate::host::root_param_constants(0, 48),
-                crate::host::root_param_constants(1, 8),
-                D3D12_ROOT_PARAMETER {
-                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
-                    Anonymous: D3D12_ROOT_PARAMETER_0 {
-                        DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
-                            NumDescriptorRanges: 2,
-                            pDescriptorRanges: ranges.as_ptr(),
-                        },
-                    },
-                    ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
-                },
-            ];
-            let sampler = D3D12_STATIC_SAMPLER_DESC {
-                Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
-                AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
-                AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
-                AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
-                ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
-                MaxLOD: f32::MAX,
-                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
-                ..Default::default()
-            };
-            // SAFETY: these descriptions and compiled bytecode live through each call.
-            unsafe {
-                let desc = D3D12_ROOT_SIGNATURE_DESC {
-                    NumParameters: parameters.len() as u32,
-                    pParameters: parameters.as_ptr(),
-                    NumStaticSamplers: 1,
-                    pStaticSamplers: &sampler,
-                    ..Default::default()
-                };
-                let mut blob = None;
-                D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None)
-                    .map_err(|e| e.to_string())?;
-                let blob = blob.ok_or("missing frame warp root signature blob")?;
-                let bytes = std::slice::from_raw_parts(
-                    blob.GetBufferPointer().cast::<u8>(),
-                    blob.GetBufferSize(),
-                );
-                let root: ID3D12RootSignature = device
-                    .CreateRootSignature(0, bytes)
-                    .map_err(|e| e.to_string())?;
-                let mut passes = Vec::with_capacity(PASSES.len());
-                for entry in PASSES {
-                    let code = crate::host::compile(HLSL, entry, s!("cs_5_1"))
-                        .map_err(|e| e.to_string())?;
-                    let pso = device
-                        .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                            pRootSignature: std::mem::transmute_copy(&root),
-                            CS: D3D12_SHADER_BYTECODE {
-                                pShaderBytecode: code.as_ptr().cast(),
-                                BytecodeLength: code.len(),
-                            },
-                            ..Default::default()
-                        })
-                        .map_err(|e| e.to_string())?;
-                    passes.push(pso);
-                }
-                Ok(Self { root, passes })
-            }
-        }
-    }
-
-    fn texture(
-        device: &ID3D12Device,
-        size: [u32; 2],
-        format: DXGI_FORMAT,
-        uav: bool,
-        state: D3D12_RESOURCE_STATES,
-    ) -> Option<ID3D12Resource> {
-        let desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-            Width: u64::from(size[0]),
-            Height: size[1],
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            Format: format,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            Flags: if uav {
-                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
-            } else {
-                D3D12_RESOURCE_FLAG_NONE
-            },
-            ..Default::default()
-        };
-        let heap = D3D12_HEAP_PROPERTIES {
-            Type: D3D12_HEAP_TYPE_DEFAULT,
-            ..Default::default()
-        };
-        let mut out = None;
-        // SAFETY: the device creates a single-mip 2D texture in its resting state.
-        unsafe {
-            device.CreateCommittedResource(
-                &heap,
-                D3D12_HEAP_FLAG_NONE,
-                &desc,
-                state,
-                None,
-                &mut out,
-            )
-        }
-        .ok()?;
-        // Unit tests use a standalone device without creating the gameplay host.
-        #[cfg(not(test))]
-        if let Some(resource) = &out {
-            crate::hostmem::committed(crate::hostmem::Pool::FrameGen, &heap, resource);
-        }
-        out
-    }
-
-    fn order_uavs(list: &ID3D12GraphicsCommandList) {
-        // SAFETY: a global UAV barrier on the open list orders the splat targets.
-        unsafe {
-            list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                    UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                        pResource: std::mem::ManuallyDrop::new(None),
-                    }),
-                },
-            }]);
-        };
-    }
-
-    fn typed_store(device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
-        let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
-            Format: format,
-            ..Default::default()
-        };
-        // SAFETY: the feature query writes one properly sized support structure.
-        unsafe {
-            device
-                .CheckFeatureSupport(
-                    D3D12_FEATURE_FORMAT_SUPPORT,
-                    std::ptr::from_mut(&mut support).cast(),
-                    size_of_val(&support) as u32,
-                )
-                .is_ok()
-                && support
-                    .Support2
-                    .contains(D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE)
-        }
-    }
-
-    struct Parallax {
-        keys: ID3D12Resource,
-        scatter: ID3D12Resource,
-        background: [ID3D12Resource; 2],
-    }
-
-    #[derive(Clone, Copy, PartialEq)]
-    struct Layout {
-        size: [u32; 2],
-        format: DXGI_FORMAT,
-        render: [u32; 2],
-        depth: DXGI_FORMAT,
-        parallax: bool,
-        hud: bool,
-    }
-
-    fn depth_srv(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
-        Some(match format {
-            DXGI_FORMAT_R32_TYPELESS | DXGI_FORMAT_R32_FLOAT => DXGI_FORMAT_R32_FLOAT,
-            DXGI_FORMAT_R16_TYPELESS | DXGI_FORMAT_R16_UNORM => DXGI_FORMAT_R16_UNORM,
-            DXGI_FORMAT_R24G8_TYPELESS => DXGI_FORMAT_R24_UNORM_X8_TYPELESS,
-            DXGI_FORMAT_R32G8X24_TYPELESS => DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS,
-            _ => return None,
-        })
-    }
-
-    fn plain(desc: D3D12_RESOURCE_DESC, size: [u32; 2]) -> bool {
-        desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
-            && desc.DepthOrArraySize == 1
-            && desc.MipLevels == 1
-            && desc.SampleDesc.Count == 1
-            && desc.Width == u64::from(size[0])
-            && desc.Height == size[1]
-    }
-
-    struct Buffers {
-        layout: Layout,
-        heap: ID3D12DescriptorHeap,
-        step: usize,
-        slots: [Arc<()>; SLOTS],
-        bare: [ID3D12Resource; 2],
-        alpha: Option<ID3D12Resource>,
-        parallax: Option<Parallax>,
-    }
-
-    pub(super) struct Hold {
-        _slot: Arc<()>,
-        _buffers: Arc<Buffers>,
-        _scene: ID3D12Resource,
-    }
-
-    pub(super) struct Context {
-        buffers: Arc<Buffers>,
-        previous: Option<(usize, View, ConsumedInput, bool)>,
-    }
-
-    impl Buffers {
-        fn new(device: &ID3D12Device, layout: Layout) -> Option<Self> {
-            let Layout {
-                size,
-                format,
-                render,
-                ..
-            } = layout;
-            if !typed_store(device, format) {
-                return None;
-            }
-            let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-            // SAFETY: the heap holds two non-overlapping tables for each lease.
-            let (heap, step) = unsafe {
-                let heap = device
-                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-                        Type: kind,
-                        NumDescriptors: (2 * TABLE * SLOTS) as u32,
-                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-                        NodeMask: 0,
-                    })
-                    .ok()?;
-                (heap, device.GetDescriptorHandleIncrementSize(kind) as usize)
-            };
-            let bare = || texture(device, size, format, false, READ);
-            let parallax = if layout.parallax {
-                let half = render.map(|n| n.div_ceil(2));
-                let bg = || texture(device, half, DXGI_FORMAT_R16G16B16A16_FLOAT, true, READ);
-                Some(Parallax {
-                    keys: texture(device, render, DXGI_FORMAT_R32_UINT, true, UAV)?,
-                    scatter: texture(device, render, DXGI_FORMAT_R32_UINT, true, UAV)?,
-                    background: [bg()?, bg()?],
-                })
-            } else {
-                None
-            };
-            let alpha = if layout.hud {
-                Some(texture(device, size, DXGI_FORMAT_R32_FLOAT, true, READ)?)
-            } else {
-                None
-            };
-            Some(Self {
-                layout,
-                heap,
-                step,
-                slots: std::array::from_fn(|_| Arc::new(())),
-                bare: [bare()?, bare()?],
-                alpha,
-                parallax,
-            })
-        }
-
-        fn constants(&self, flags: u32, view: View) -> [u32; 8] {
-            [
-                self.layout.size[0],
-                self.layout.size[1],
-                self.layout.render[0],
-                self.layout.render[1],
-                flags
-                    | if self.layout.format == DXGI_FORMAT_R16G16B16A16_FLOAT {
-                        SCRGB
-                    } else {
-                        0
-                    },
-                (-view.to_clip[2][2] as f32).to_bits(),
-                (view.to_clip[3][2] as f32).to_bits(),
-                0,
-            ]
-        }
-
-        fn bind(
-            &self,
-            device: &ID3D12Device,
-            pipelines: &Pipelines,
-            matrices: &pose::Matrices,
-            list: &ID3D12GraphicsCommandList,
-            slot: usize,
-            srvs: Resources<'_, SRVS>,
-            uavs: Resources<'_, UAVS>,
-        ) {
-            // SAFETY: descriptors occupy only this fence-protected table. Descriptions
-            // for absent bindings create typed null descriptors.
-            unsafe {
-                let start = slot * self.step * TABLE;
-                let base = self.heap.GetCPUDescriptorHandleForHeapStart().ptr + start;
-                for (i, binding) in srvs.into_iter().enumerate() {
-                    let null_format = if i == 4 || i == 5 {
-                        DXGI_FORMAT_R32_FLOAT
-                    } else {
-                        DXGI_FORMAT_R16G16B16A16_FLOAT
-                    };
-                    let (resource, format) =
-                        binding.map_or((None, null_format), |(r, f)| (Some(r), f));
-                    let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                        Format: format,
-                        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-                        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                            Texture2D: D3D12_TEX2D_SRV {
-                                MipLevels: 1,
-                                ..Default::default()
-                            },
-                        },
-                    };
-                    device.CreateShaderResourceView(
-                        resource,
-                        Some(&desc),
-                        D3D12_CPU_DESCRIPTOR_HANDLE {
-                            ptr: base + i * self.step,
-                        },
-                    );
-                }
-                for (i, binding) in uavs.into_iter().enumerate() {
-                    let null_format = match i {
-                        1 => DXGI_FORMAT_R32_FLOAT,
-                        2 | 3 => DXGI_FORMAT_R32_UINT,
-                        _ => DXGI_FORMAT_R16G16B16A16_FLOAT,
-                    };
-                    let (resource, format) =
-                        binding.map_or((None, null_format), |(r, f)| (Some(r), f));
-                    let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-                        Format: format,
-                        ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
-                        ..Default::default()
-                    };
-                    device.CreateUnorderedAccessView(
-                        resource,
-                        None,
-                        Some(&desc),
-                        D3D12_CPU_DESCRIPTOR_HANDLE {
-                            ptr: base + (SRVS + i) * self.step,
-                        },
-                    );
-                }
-                list.SetDescriptorHeaps(&[Some(self.heap.clone())]);
-                list.SetComputeRootSignature(&pipelines.root);
-                list.SetComputeRoot32BitConstants(0, 48, matrices.as_ptr().cast(), 0);
-                let gpu = self.heap.GetGPUDescriptorHandleForHeapStart().ptr + start as u64;
-                list.SetComputeRootDescriptorTable(2, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu });
-            }
-        }
-
-        fn dispatch(
-            &self,
-            pipelines: &Pipelines,
-            list: &ID3D12GraphicsCommandList,
-            pass: usize,
-            constants: [u32; 8],
-            size: [u32; 2],
-        ) {
-            // SAFETY: this list is open, and bind installed this pipeline's root and descriptors.
-            unsafe {
-                list.SetPipelineState(&pipelines.passes[pass]);
-                list.SetComputeRoot32BitConstants(
-                    1,
-                    constants.len() as u32,
-                    constants.as_ptr().cast(),
-                    0,
-                );
-                list.Dispatch(size[0].div_ceil(16), size[1].div_ceil(16), 1);
-            }
-        }
-    }
-
-    /// The caller brackets scene for COPY_SOURCE. Depth and an optional
-    /// already-composited picture are shader-readable. Output is in UAV.
-    /// Tequila normally draws the HUD planes after this pass, so it has no
-    /// HUD delta to extract and needs no coverage allocation.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn record(
-        state: &mut Option<Context>,
-        device: &ID3D12Device,
-        list: &ID3D12GraphicsCommandList,
-        scene: &ID3D12Resource,
-        shown: Option<&ID3D12Resource>,
-        output: &ID3D12Resource,
-        inputs: &WarpFrameInputs,
-        target: &View,
-        previous_stamp: u64,
-        parallax: bool,
-    ) -> Option<Hold> {
-        // SAFETY: callers hold live references for the entire recording.
-        let (src, dst, depth) =
-            unsafe { (scene.GetDesc(), output.GetDesc(), inputs.depth.GetDesc()) };
-        let size = [u32::try_from(dst.Width).ok()?, dst.Height];
-        let render = inputs.depth_size;
-        if !plain(src, size)
-            || !plain(dst, size)
-            || render.contains(&0)
-            || !plain(depth, [u32::try_from(depth.Width).ok()?, depth.Height])
-            || u64::from(render[0]) > depth.Width
-            || render[1] > depth.Height
-            || (parallax
-                && depth
-                    .Flags
-                    .contains(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE))
-        {
-            return None;
-        }
-        let format = match src.Format {
-            DXGI_FORMAT_R8G8B8A8_TYPELESS | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => {
-                DXGI_FORMAT_R8G8B8A8_UNORM
-            }
-            DXGI_FORMAT_B8G8R8A8_TYPELESS | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => {
-                DXGI_FORMAT_B8G8R8A8_UNORM
-            }
-            DXGI_FORMAT_R10G10B10A2_TYPELESS => DXGI_FORMAT_R10G10B10A2_UNORM,
-            DXGI_FORMAT_R16G16B16A16_TYPELESS => DXGI_FORMAT_R16G16B16A16_FLOAT,
-            other => other,
-        };
-        if format != dst.Format
-            || !matches!(
-                format,
-                DXGI_FORMAT_R8G8B8A8_UNORM
-                    | DXGI_FORMAT_B8G8R8A8_UNORM
-                    | DXGI_FORMAT_R10G10B10A2_UNORM
-                    | DXGI_FORMAT_R16G16B16A16_FLOAT
-            )
-        {
-            return None;
-        }
-        if let Some(full) = shown {
-            // SAFETY: the optional SRV must be a distinct, same-size picture.
-            let desc = unsafe { full.GetDesc() };
-            if full == scene
-                || full == output
-                || !plain(desc, size)
-                || desc.Format != format
-                || desc
-                    .Flags
-                    .contains(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)
-            {
-                return None;
-            }
-        }
-        // Rotation never samples depth. Do not require an SRV-compatible
-        // depth format on that path (fully typed DSV copies are common).
-        let depth_fmt = if parallax {
-            depth_srv(depth.Format)?
-        } else {
-            DXGI_FORMAT_UNKNOWN
-        };
-        let layout = Layout {
-            size,
-            format,
-            render,
-            depth: depth_fmt,
-            parallax,
-            hud: shown.is_some(),
-        };
-        let pipelines = pipelines(device)
-            .map_err(|error| {
-                static ONCE: std::sync::Once = std::sync::Once::new();
-                ONCE.call_once(|| tracing::warn!(%error, "native frame warp shaders unavailable"));
-            })
-            .ok()?;
-        if state
-            .as_ref()
-            .is_none_or(|ctx| ctx.buffers.layout != layout)
-        {
-            *state = None;
-            *state = Some(Context {
-                buffers: Arc::new(Buffers::new(device, layout)?),
-                previous: None,
-            });
-        }
-        let ctx = state.as_mut()?;
-        let b = &ctx.buffers;
-        let slot = b.slots.iter().position(|s| Arc::strong_count(s) == 1)?;
-        let hold = Hold {
-            _slot: b.slots[slot].clone(),
-            _buffers: b.clone(),
-            _scene: scene.clone(),
-        };
-        let previous = ctx.previous.filter(|(_, _, stamp, inverted)| {
-            !inputs.reset
-                && stamp.compatible(inputs.consumed)
-                && stamp.frame_ns == previous_stamp
-                && *inverted == inputs.depth_inverted
-        });
-        let current = previous.map_or(0, |(i, ..)| 1 - i);
-        let old = 1 - current;
-        let prev_view = previous.map_or(inputs.view, |(_, view, ..)| view);
-        let bare = &b.bare[current];
-        let p = b.parallax.as_ref();
-        let bg_fmt = DXGI_FORMAT_R16G16B16A16_FLOAT;
-        let full = shown.unwrap_or(bare);
-        let mut flags = if inputs.depth_inverted { INVERTED } else { 0 };
-        if shown.is_none() {
-            flags |= HUD_PLANES;
-        }
-        if previous.is_some() {
-            flags |= HISTORY;
-        }
-        // SAFETY: the same graphics queue orders frame-to-frame use of both
-        // ping-pong pairs. Only the descriptors need a separate fence lease.
-        unsafe {
-            list.ResourceBarrier(&[transition(bare, READ, COPY_DEST)]);
-            list.CopyResource(bare, scene);
-            list.ResourceBarrier(&[transition(bare, COPY_DEST, READ)]);
-            if let Some(alpha) = &b.alpha {
-                list.ResourceBarrier(&[transition(alpha, READ, UAV)]);
-            }
-            if let Some(p) = p {
-                list.ResourceBarrier(&[transition(&p.background[current], READ, UAV)]);
-            }
-        }
-        let source = Some((bare, format));
-        let depth = parallax.then_some((&inputs.depth, depth_fmt));
-        let background = p.map(|p| (&p.background[old], bg_fmt));
-        let dispatch = |pass, flags, extent| {
-            b.dispatch(
-                pipelines,
-                list,
-                pass,
-                b.constants(flags, inputs.view),
-                extent,
-            )
-        };
-        if b.alpha.is_some() || p.is_some() {
-            b.bind(
-                device,
-                pipelines,
-                &pose::matrices(&inputs.view, &inputs.view, &prev_view),
-                list,
-                2 * slot,
-                [
-                    None,
-                    source,
-                    Some((full, format)),
-                    None,
-                    depth,
-                    None,
-                    background,
-                    None,
-                ],
-                [
-                    None,
-                    b.alpha.as_ref().map(|a| (a, DXGI_FORMAT_R32_FLOAT)),
-                    None,
-                    None,
-                    p.map(|p| (&p.background[current], bg_fmt)),
-                ],
-            );
-            if let Some(alpha) = &b.alpha {
-                dispatch(0, flags, size);
-                // SAFETY: the final composite reads coverage on this list.
-                unsafe { list.ResourceBarrier(&[transition(alpha, UAV, READ)]) };
-            }
-            if let Some(p) = p {
-                dispatch(2, flags | UPDATE_RESERVOIR, render.map(|n| n.div_ceil(2)));
-                // SAFETY: this frame's background becomes the next frame's history.
-                unsafe { list.ResourceBarrier(&[transition(&p.background[current], UAV, READ)]) };
-            }
-        }
-        b.bind(
-            device,
-            pipelines,
-            &pose::matrices(&inputs.view, target, &prev_view),
-            list,
-            2 * slot + 1,
-            [
-                source,
-                source,
-                Some((full, format)),
-                Some((&b.bare[old], format)),
-                depth,
-                b.alpha.as_ref().map(|a| (a, DXGI_FORMAT_R32_FLOAT)),
-                background,
-                None,
-            ],
-            [
-                Some((output, format)),
-                None,
-                p.map(|p| (&p.keys, DXGI_FORMAT_R32_UINT)),
-                p.map(|p| (&p.scatter, DXGI_FORMAT_R32_UINT)),
-                None,
-            ],
-        );
-        if p.is_some() {
-            if previous.is_some() {
-                flags |= RESERVOIR;
-            }
-            order_uavs(list);
-            dispatch(2, flags | CLEAR_SPLAT, render);
-            for pass in [3, 4, 5] {
-                order_uavs(list);
-                dispatch(pass, flags, if pass == 5 { size } else { render });
-            }
-        } else {
-            dispatch(1, flags | ROTATE, size);
-        }
-        ctx.previous = Some((current, inputs.view, inputs.consumed, inputs.depth_inverted));
-        Some(hold)
-    }
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-
-        #[test]
-        fn depth_views_reject_typed_dsv_and_accept_plane_zero() {
-            assert_eq!(depth_srv(DXGI_FORMAT_D32_FLOAT), None);
-            assert_eq!(
-                depth_srv(DXGI_FORMAT_R24G8_TYPELESS),
-                Some(DXGI_FORMAT_R24_UNORM_X8_TYPELESS)
-            );
-            assert_eq!(
-                depth_srv(DXGI_FORMAT_R32_TYPELESS),
-                Some(DXGI_FORMAT_R32_FLOAT)
-            );
-        }
-
-        #[test]
-        fn hud_delta_preserves_identity_and_premultiplication() {
-            let composite = |b, h, w, a| b + (1.0_f32 - a) * (w - h);
-            let h = 0.25;
-            let w = 0.75;
-            let color = 0.5;
-            for alpha in [0.0, 0.25, 0.5, 1.0] {
-                let b = color * alpha + h * (1.0 - alpha);
-                assert_eq!(composite(b, h, h, alpha).to_bits(), b.to_bits());
-                assert_eq!(composite(b, h, w, alpha), color * alpha + w * (1.0 - alpha));
-            }
-        }
-
-        #[test]
-        fn d3d12_accepts_all_frame_warp_pipelines() {
-            let pipelines = Pipelines::new(&test_device()).unwrap();
-            assert_eq!(pipelines.passes.len(), PASSES.len());
-        }
-
-        #[test]
-        fn d3d12_scene_moves_but_hud_stays_fixed_on_both_paths() -> windows::core::Result<()> {
-            use super::super::tests::test_view;
-            use windows::Win32::Foundation::RECT;
-            use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
-            use windows::Win32::Graphics::Dxgi::{
-                CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory4,
-            };
-            use windows::core::Interface;
-            // SAFETY: try an independent hardware device. Software WARP
-            // remains available for headless test runners.
-            let device = unsafe {
-                let factory = CreateDXGIFactory1::<IDXGIFactory4>()?;
-                let mut hardware: Option<ID3D12Device> = None;
-                if D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut hardware).is_err() {
-                    hardware = None;
-                }
-                let device = hardware.unwrap_or_else(test_device);
-                if let Ok(adapter) =
-                    factory.EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid())
-                {
-                    let name = String::from_utf16_lossy(&adapter.GetDesc1()?.Description);
-                    eprintln!("frame warp readback on {}", name.trim_end_matches('\0'));
-                }
-                device
-            };
-            let size = [65, 37];
-            let format = DXGI_FORMAT_R8G8B8A8_UNORM;
-            // SAFETY: the resources, descriptor leases and readbacks live until
-            // the private direct queue has completed this command list.
-            unsafe {
-                let rt = D3D12_RESOURCE_STATE_RENDER_TARGET;
-                let make = |fmt| {
-                    let mut resource: Option<ID3D12Resource> = None;
-                    let desc = D3D12_RESOURCE_DESC {
-                        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-                        Width: size[0] as u64,
-                        Height: size[1],
-                        DepthOrArraySize: 1,
-                        MipLevels: 1,
-                        Format: fmt,
-                        SampleDesc: DXGI_SAMPLE_DESC {
-                            Count: 1,
-                            Quality: 0,
-                        },
-                        Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
-                        ..Default::default()
-                    };
-                    let heap = D3D12_HEAP_PROPERTIES {
-                        Type: D3D12_HEAP_TYPE_DEFAULT,
-                        ..Default::default()
-                    };
-                    device
-                        .CreateCommittedResource(
-                            &heap,
-                            D3D12_HEAP_FLAG_NONE,
-                            &desc,
-                            rt,
-                            None,
-                            &mut resource,
-                        )
-                        .unwrap();
-                    resource.unwrap()
-                };
-                let scene = make(format);
-                let shown = make(format);
-                let depth = make(DXGI_FORMAT_R32_FLOAT);
-                let output = texture(&device, size, format, true, UAV).unwrap();
-                let queue: ID3D12CommandQueue =
-                    device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default())?;
-                let kind = D3D12_COMMAND_LIST_TYPE_DIRECT;
-                let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(kind)?;
-                let list: ID3D12GraphicsCommandList =
-                    device.CreateCommandList(0, kind, &allocator, None)?;
-                let heap: ID3D12DescriptorHeap =
-                    device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
-                        NumDescriptors: 3,
-                        ..Default::default()
-                    })?;
-                let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV)
-                    as usize;
-                for (i, tex) in [&scene, &shown, &depth].into_iter().enumerate() {
-                    let rtv = D3D12_CPU_DESCRIPTOR_HANDLE {
-                        ptr: heap.GetCPUDescriptorHandleForHeapStart().ptr + i * step,
-                    };
-                    device.CreateRenderTargetView(tex, None, rtv);
-                    // Blue scene, red right half, and an opaque green one-pixel HUD.
-                    if i == 2 {
-                        list.ClearRenderTargetView(rtv, &[0.01; 4], None);
-                    } else {
-                        list.ClearRenderTargetView(rtv, &[0.0, 0.0, 1.0, 1.0], None);
-                        list.ClearRenderTargetView(
-                            rtv,
-                            &[1.0, 0.0, 0.0, 1.0],
-                            Some(&[RECT {
-                                left: 32,
-                                top: 0,
-                                right: 65,
-                                bottom: 37,
-                            }]),
-                        );
-                        if i == 1 {
-                            list.ClearRenderTargetView(
-                                rtv,
-                                &[0.0, 1.0, 0.0, 1.0],
-                                Some(&[RECT {
-                                    left: 30,
-                                    top: 18,
-                                    right: 31,
-                                    bottom: 19,
-                                }]),
-                            );
-                        }
-                    }
-                    list.ResourceBarrier(&[transition(
-                        tex,
-                        rt,
-                        if i == 0 { COPY_SOURCE } else { READ },
-                    )]);
-                }
-                let mut inputs = WarpFrameInputs {
-                    depth,
-                    depth_size: size,
-                    depth_inverted: true,
-                    reset: false,
-                    view: test_view([0.0; 3], 0.0, 0.0),
-                    consumed: ConsumedInput::default(),
-                };
-                let mut state = None;
-                let mut holds = Vec::new();
-                let mut copies = Vec::new();
-                for (i, parallax) in [false, true, true, false].into_iter().enumerate() {
-                    let mut target = test_view([0.0; 3], 0.1, 0.0);
-                    if parallax {
-                        pose::translate(&mut target, [0.05, 0.0, 0.0]);
-                    }
-                    inputs.consumed.frame_ns = i as u64 + 1;
-                    let full = (i != 3).then_some(&shown);
-                    holds.push(
-                        record(
-                            &mut state, &device, &list, &scene, full, &output, &inputs, &target,
-                            i as u64, parallax,
-                        )
-                        .unwrap(),
-                    );
-                    list.ResourceBarrier(&[transition(&output, UAV, COPY_SOURCE)]);
-                    copies.push(crate::capture::read_back(&device, &list, &output).unwrap());
-                    list.ResourceBarrier(&[transition(&output, COPY_SOURCE, UAV)]);
-                }
-                list.Close()?;
-                queue.ExecuteCommandLists(&[Some(list.cast()?)]);
-                let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
-                queue.Signal(&fence, 1)?;
-                fence.SetEventOnCompletion(1, Default::default())?;
-                assert_eq!(fence.GetCompletedValue(), 1);
-                for (i, (buffer, footprint)) in copies.iter().enumerate() {
-                    let mut data = std::ptr::null_mut();
-                    buffer.Map(0, None, Some(&mut data))?;
-                    let pixel = |x: usize, y: usize| {
-                        let offset = y * footprint.Footprint.RowPitch as usize + x * 4;
-                        data.cast::<u8>().add(offset).cast::<[u8; 4]>().read()
-                    };
-                    let red = [255, 0, 0, 255];
-                    assert_eq!(pixel(30, 17), red, "scene did not move on pass {i}");
-                    assert_eq!(
-                        pixel(30, 18),
-                        if i == 3 { red } else { [0, 255, 0, 255] },
-                        "HUD on pass {i}"
-                    );
-                    assert_eq!(pixel(27, 18), [0, 0, 255, 255], "HUD ghost on pass {i}");
-                    buffer.Unmap(0, Some(&D3D12_RANGE::default()));
-                }
-            }
-            Ok(())
-        }
-
-        #[test]
-        fn d3d12_splat_preserves_rounded_sky_depth_and_subpixel_motion() {
-            use windows::core::Interface;
-
-            let shader = format!(
-                r#"{HLSL}
-RWByteAddressBuffer Results : register(u0, space1);
-[numthreads(1, 1, 1)]
-void TestSplat() {{
-    uint offset = (Flags & INVERTED) != 0 ? 16 : 0;
-    Results.Store4(offset, uint4(SplatKey(-1e-6), SplatKey(0), SplatKey(1.000001),
-        uint(SubpixelSplat(float2(0.49, 0))) + 2 * uint(SubpixelSplat(float2(0.5, 0)))));
-}}
-"#
-            );
-            let code = crate::host::compile(&shader, s!("TestSplat"), s!("cs_5_1")).unwrap();
-            // SAFETY: a private D3D12 device and queue with a bounded fence wait before readback.
-            unsafe {
-                let device = test_device();
-                let mut uav = crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0);
-                uav.Anonymous.Descriptor.RegisterSpace = 1;
-                let parameters = [crate::host::root_param_constants(1, 8), uav];
-                let desc = D3D12_ROOT_SIGNATURE_DESC {
-                    NumParameters: parameters.len() as u32,
-                    pParameters: parameters.as_ptr(),
-                    ..Default::default()
-                };
-                let mut blob = None;
-                D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None)
-                    .unwrap();
-                let blob = blob.unwrap();
-                let bytes = std::slice::from_raw_parts(
-                    blob.GetBufferPointer().cast::<u8>(),
-                    blob.GetBufferSize(),
-                );
-                let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes).unwrap();
-                let pipeline: ID3D12PipelineState = device
-                    .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                        pRootSignature: std::mem::transmute_copy(&root),
-                        CS: D3D12_SHADER_BYTECODE {
-                            pShaderBytecode: code.as_ptr().cast(),
-                            BytecodeLength: code.len(),
-                        },
-                        ..Default::default()
-                    })
-                    .unwrap();
-                let buffer = |heap, flags, state| {
-                    let heap = D3D12_HEAP_PROPERTIES {
-                        Type: heap,
-                        ..Default::default()
-                    };
-                    let desc = D3D12_RESOURCE_DESC {
-                        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-                        Width: 32,
-                        Height: 1,
-                        DepthOrArraySize: 1,
-                        MipLevels: 1,
-                        SampleDesc: DXGI_SAMPLE_DESC {
-                            Count: 1,
-                            Quality: 0,
-                        },
-                        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-                        Flags: flags,
-                        ..Default::default()
-                    };
-                    let mut out: Option<ID3D12Resource> = None;
-                    device
-                        .CreateCommittedResource(
-                            &heap,
-                            D3D12_HEAP_FLAG_NONE,
-                            &desc,
-                            state,
-                            None,
-                            &mut out,
-                        )
-                        .unwrap();
-                    out.unwrap()
-                };
-                let gpu = buffer(
-                    D3D12_HEAP_TYPE_DEFAULT,
-                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-                    UAV,
-                );
-                let cpu = buffer(
-                    D3D12_HEAP_TYPE_READBACK,
-                    D3D12_RESOURCE_FLAG_NONE,
-                    COPY_DEST,
-                );
-                let queue: ID3D12CommandQueue = device
-                    .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default())
-                    .unwrap();
-                let allocator: ID3D12CommandAllocator = device
-                    .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
-                    .unwrap();
-                let list: ID3D12GraphicsCommandList = device
-                    .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, &pipeline)
-                    .unwrap();
-                list.SetComputeRootSignature(&root);
-                list.SetComputeRootUnorderedAccessView(1, gpu.GetGPUVirtualAddress());
-                for flags in [0, INVERTED] {
-                    let constants = [0, 0, 0, 0, flags, 0, 0, 0];
-                    list.SetComputeRoot32BitConstants(0, 8, constants.as_ptr().cast(), 0);
-                    list.Dispatch(1, 1, 1);
-                }
-                list.ResourceBarrier(&[transition(&gpu, UAV, COPY_SOURCE)]);
-                list.CopyBufferRegion(&cpu, 0, &gpu, 0, 32);
-                list.Close().unwrap();
-                queue.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>().unwrap())]);
-                let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
-                queue.Signal(&fence, 1).unwrap();
-                let start = std::time::Instant::now();
-                while fence.GetCompletedValue() < 1 {
-                    assert!(
-                        start.elapsed() < std::time::Duration::from_secs(5),
-                        "splat shader did not finish"
-                    );
-                    std::thread::yield_now();
-                }
-                let mut mapped = std::ptr::null_mut();
-                cpu.Map(
-                    0,
-                    Some(&D3D12_RANGE { Begin: 0, End: 32 }),
-                    Some(&mut mapped),
-                )
-                .unwrap();
-                let result = mapped.cast::<[u32; 8]>().read();
-                cpu.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
-                let near = 1.0_f32.to_bits() + 1;
-                assert_eq!(result, [near, near, 1, 1, 1, 1, near, 1]);
-            }
-        }
-
-        #[test]
-        #[cfg(windows)]
-        fn d3dcompile_accepts_every_frame_warp_entry_point() {
-            for entry in PASSES {
-                assert!(
-                    crate::host::compile(HLSL, entry, s!("cs_5_1")).is_ok(),
-                    "{entry:?}"
-                );
-            }
-        }
-    }
-}
-
-#[cfg(test)]
 mod camera_tests;
 
 #[cfg(test)]
@@ -3229,67 +2324,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn environment_reach_shares_the_settings_range_with_no_lower_ceiling() {
-        assert_eq!(DEFAULT_REACH_DEG, 1.9);
-        assert!(REACH_RANGE.contains(&f32::from_bits(MAX_DEG_BITS.load(Ordering::Relaxed))));
-        assert_eq!(parse_reach_env("1.0"), Some(1.0));
-        assert_eq!(parse_reach_env("1.9"), Some(1.9));
-        // Above the old 1.9 deg cap: used as asked, by env and F10 alike.
-        for (text, deg) in [("2.5", 2.5), (" 3.0 ", 3.0), ("4", 4.0), ("15", 15.0)] {
-            assert_eq!(parse_reach_env(text), Some(deg));
-            assert_eq!(resolve_reach(Some(text), None), deg);
-            assert_eq!(resolve_reach(None, Some(deg)), deg);
-        }
-        assert_eq!(parse_reach_env("0.1"), Some(0.5));
-        assert_eq!(parse_reach_env("99"), Some(15.0));
-        assert_eq!(parse_reach_env("NaN"), None);
-        assert_eq!(parse_reach_env("inf"), None);
-        assert_eq!(parse_reach_env("wide"), None);
-    }
-
-    #[test]
-    fn off_does_not_request_capture_or_a_latewarp_search_path() {
-        assert_eq!(mode(), Mode::Off);
-        assert!(!wants_inputs());
-        assert!(!with_fg_active());
-        assert_eq!(latewarp_search_dir(), None);
-        assert!(overlay_stats().is_none());
-    }
-
-    #[test]
-    fn both_missing_dll_messages_point_to_get_runtimes() {
-        // Keep the legacy NGX diagnostic within the overlay column width.
-        let menu = MISSING_DLL.to_owned();
-        let overlay = OverlayStats { state: WarpState::MissingDll, with_fg: true, gpu_us: 0, age_ms: 0.0, warp_deg: 0.0 }
-            .status();
-        assert_eq!(menu, overlay);
-        for needle in ["nvngx_latewarp.dll", "Launcher -> Get Runtimes", "dlss/", "streamline/"] {
-            assert!(menu.contains(needle), "{menu}");
-        }
-        assert!(menu.chars().count() <= 74, "{menu}");
-    }
-
-    #[test]
-    fn refusal_lists_every_searched_location() {
-        let text = latewarp_search_description();
-        assert!(text.contains("dlss"), "{text}");
-        assert!(text.contains("streamline"), "{text}");
-        assert!(text.contains(r"NGX\models\latewarp"), "{text}");
-        let custom = PathBuf::from(r"Z:\custom\latewarp-dir");
-        let text = search_description_for(&[custom.clone()]);
-        assert!(text.starts_with(&custom.display().to_string()), "{text}");
-    }
-
-    #[test]
-    fn dll_lookup_accepts_a_folder_or_the_dll_itself() {
-        let dir = std::env::temp_dir().join(format!("larp-latewarp-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let dll = dir.join("nvngx_latewarp.dll");
-        std::fs::write(&dll, b"").unwrap();
-        assert_eq!(dll_in(&dir), Some(dll.clone()));
-        assert_eq!(dll_in(&dll), Some(dll.clone()));
-        assert_eq!(dll_in(&dir.join("missing")), None);
-        let _ = std::fs::remove_dir_all(&dir);
+    fn disabling_before_the_first_warp_does_not_initialize_the_engine() {
+        // As in the telemetry tests, leave the process-wide mode off.
+        TRIM_DISABLED.store(true, Ordering::Release);
+        trim_disabled();
+        TRIM_DISABLED.store(false, Ordering::Release);
+        assert!(ENGINE.get().is_none());
     }
 
     #[test]
@@ -3319,6 +2359,18 @@ mod tests {
             }
         }
         assert_eq!(reads, 1);
+    }
+
+    #[test]
+    fn warp_allocations_are_tagged_at_creation_once() {
+        let source = include_str!("framewarp.rs").split("#[cfg(test)]\nmod tests").next().unwrap();
+        let field = include_str!("framewarp/field.rs");
+        for code in [source, field] {
+            assert_eq!(code.matches(".CreateCommittedResource(").count(), 1);
+            assert_eq!(code.matches("hostmem::committed(crate::hostmem::Pool::FrameGen").count(), 1);
+        }
+        assert!(source.contains("read_back_buffer(crate::hostmem::Pool::ReadBack, 16)"));
+        assert!(!include_str!("dlssfg.rs").contains("framewarp::tag_new("));
     }
 
     #[test]
@@ -3382,9 +2434,11 @@ mod tests {
 
     #[test]
     fn experimental_paths_preserve_default_and_reject_failed_fields() {
-        assert_eq!(WarpPath::for_generation(false, false), Some(WarpPath::FrameGeneration));
-        assert_eq!(WarpPath::for_generation(true, false), Some(WarpPath::RotationField));
-        assert_eq!(WarpPath::for_generation(true, true), None);
+        assert_eq!(WarpPath::for_generation(true, false, false), Some(WarpPath::FrameGeneration));
+        assert_eq!(WarpPath::for_generation(true, true, false), Some(WarpPath::RotationField));
+        assert_eq!(WarpPath::for_generation(true, true, true), None);
+        assert_eq!(WarpPath::for_generation(false, false, false), None);
+        assert_eq!(WarpPath::for_generation(false, true, false), None);
         assert_eq!(WarpPath::Direct.radius(2.0), 2.0);
         assert_eq!(WarpPath::FrameGeneration.radius(2.0), 2.0);
         assert_eq!(WarpPath::RotationField.radius(2.0), 0.0);
@@ -3486,7 +2540,7 @@ mod tests {
         };
         for state in [
             WarpState::MissingDll, WarpState::NgxFailed, WarpState::BlockedByFg, WarpState::FieldRefused,
-            WarpState::Stretched, WarpState::Ready, WarpState::Active,
+            WarpState::Stretched, WarpState::NoUiPlane, WarpState::Ready, WarpState::Active,
         ] {
             let text = stats(state).status();
             assert!(!text.contains("calibrating"), "{state:?}: {text}");
@@ -3496,6 +2550,7 @@ mod tests {
         assert!(stats(WarpState::MissingDll).status().contains("nvngx_latewarp.dll"));
         assert!(stats(WarpState::NgxFailed).status().contains("NGX feature 15 failed"));
         assert!(stats(WarpState::BlockedByFg).status().contains("FSR/XeSS"));
+        assert_eq!(stats(WarpState::NoUiPlane).status(), "Paused: no separate UI plane (HUD is part of the scene)");
         let env_off = OverlayStats { with_fg: false, ..stats(WarpState::BlockedByFg) };
         assert!(env_off.status().contains("LARP_FRAME_WARP_WITH_FG=0"));
         let ready_after_warp = OverlayStats { gpu_us: 120, age_ms: 9.5, warp_deg: 0.4, ..stats(WarpState::Ready) };
@@ -3504,14 +2559,45 @@ mod tests {
         assert!(warped.status().contains("120 us GPU"));
         // The F10 status row is 74 columns wide.
         let widest = OverlayStats { gpu_us: 50_000, age_ms: 100.0, warp_deg: 15.0, ..warped };
-        for s in (0..8).map(|v| OverlayStats { state: WarpState::from_u8(v), ..widest }).chain([env_off]) {
+        for s in (0..9).map(|v| OverlayStats { state: WarpState::from_u8(v), ..widest }).chain([env_off]) {
             assert!(s.status().chars().count() <= 74, "{}", s.status());
         }
-        for v in 0..=8 {
+        for v in 0..=9 {
             let state = WarpState::from_u8(v);
-            assert_eq!(state as u8, if v == 8 { 0 } else { v });
+            assert_eq!(state as u8, if v == 9 { 0 } else { v });
             assert_eq!(state.working(), matches!(state, WarpState::Ready | WarpState::Active));
         }
+    }
+
+    #[test]
+    fn direct_warp_reports_only_a_missing_plane_that_blocked_inputs() {
+        // Keep the process-wide mode and telemetry private to this test.
+        const CHILD: &str = "LARP_TEST_WARP_UI";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "framewarp::tests::direct_warp_reports_only_a_missing_plane_that_blocked_inputs",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output().unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success() && stdout.contains("1 passed;"), "{stdout}{}", String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+        set_mode(Mode::On);
+        let state = || WarpState::from_u8(STATE.load(Ordering::Relaxed));
+        note(WarpState::BlockedByFg);
+        for has_ui in [false, true] {
+            assert_eq!(direct_inputs(has_ui, None::<()>), None);
+            assert_eq!(state(), WarpState::BlockedByFg);
+        }
+        assert_eq!(direct_inputs(false, Some(())), None);
+        assert_eq!(state(), WarpState::NoUiPlane);
+        assert_eq!(direct_inputs(true, None::<()>), None);
+        assert_eq!(state(), WarpState::Ready);
+        assert_eq!(direct_inputs(true, Some(())), Some(()));
     }
 
     #[test]
@@ -3573,7 +2659,6 @@ mod tests {
         assert_eq!(Mode::parse("0"), Some(Mode::Off));
         assert_eq!(Mode::parse("default"), Some(Mode::Off));
         assert_eq!(Mode::parse("on"), Some(Mode::On));
-        assert_eq!(Mode::parse("native"), Some(Mode::On));
         assert_eq!(Mode::parse("1"), Some(Mode::On));
         assert_eq!(Mode::parse("auto"), Some(Mode::On));
         assert_eq!(Mode::parse("nvidia"), Some(Mode::On));

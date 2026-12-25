@@ -23,9 +23,8 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::mem::offset_of;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, PIPELINE, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
@@ -61,6 +60,53 @@ pub(crate) struct ComputeHead {
     stage: Bytecode,
 }
 
+/// Read only when initializing a cache, never on a cache hit.
+pub(crate) fn hot_flags_cache() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var_os("LARP_HOT_FLAGS_CACHE").is_some_and(|v| v == "0"))
+}
+
+/// Non-owning shortcut to an immutable OnceLock result, including a terminal
+/// failure. Only the append-only maps can opt in. Standalone values (including
+/// synthetic quad stages) can move and always use the owning cell directly.
+struct Published<T> {
+    ptr: AtomicPtr<Option<T>>,
+    enabled: bool,
+}
+
+impl<T> Published<T> {
+    fn new(enabled: bool) -> Self {
+        Self { ptr: AtomicPtr::new(std::ptr::null_mut()), enabled }
+    }
+
+    #[inline(always)]
+    fn get(&self) -> Option<&Option<T>> {
+        // SAFETY: publish requires a permanent cell. Acquire pairs with its
+        // Release store, and a null pointer means there is no shortcut yet.
+        unsafe { self.ptr.load(Ordering::Acquire).as_ref() }
+    }
+
+    /// SAFETY: when enabled, the initialized cell must never move or be
+    /// cleared, and must remain alive and safe to share across all readers.
+    unsafe fn publish(&self, result: &Option<T>) {
+        if self.enabled {
+            self.ptr.store(std::ptr::from_ref(result).cast_mut(), Ordering::Release);
+        }
+    }
+}
+
+#[derive(Default)]
+struct CompileState {
+    bits: AtomicU8,
+    translation: Published<Translated>,
+}
+
+impl<T> Default for Published<T> {
+    fn default() -> Self {
+        Self::new(false)
+    }
+}
+
 /// A shader container a title passed, shared by every pipeline with the
 /// same bytes.
 pub(crate) struct Shader {
@@ -72,22 +118,15 @@ pub(crate) struct Shader {
     container: Vec<u8>,
     /// Cached [`Shader::is_builder_spilled`] result (#1700).
     builder_spilled: OnceLock<bool>,
-    /// First use by the pipeline workers, one bit each for the regular
-    /// program and the pixel program with a quad mask. Updated under QUEUE.
-    compile_started: std::sync::atomic::AtomicU8,
+    /// Worker first-use bits (regular and quad, updated under QUEUE) and
+    /// the independently published regular translation.
+    compile_started: CompileState,
     translated: OnceLock<Option<Translated>>,
     /// Pure translation without `shader_replace`, made only if D3D12 refuses a
     /// pipeline that used a shader replacement.
     unreplaced: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
-    /// The unpromoted (`lean`) translation ([`Shader::unpromoted_translated`]),
-    /// made only for a pipeline over the 64-DWORD root budget. Its DXIL is
-    /// shed with the others' ([`shed_dxil`]) and reloaded from the shader
-    /// cache on demand ([`Shader::dxil_bytes_for`]).
-    unpromoted: OnceLock<Option<Translated>>,
-    /// The unpromoted quad mask variant, as `unpromoted`.
-    quad_unpromoted: OnceLock<Option<Translated>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -102,8 +141,7 @@ static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None)
 /// For the memory lines: containers kept and their bytes, translations
 /// kept and the bytes of their host code. None of them is ever let go.
 static KEPT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
-// Under memory pressure, translated DXIL can be shed after warmup and
-// during play ([`shed_dxil`], [`maybe_shed_dxil`]).
+// Containers are never let go; translated DXIL may be shed after warmup (shed_dxil).
 
 /// What the shader table keeps in memory: containers and their bytes,
 /// translations and their bytes.
@@ -118,7 +156,7 @@ pub(crate) fn kept() -> [u64; 4] {
     ]
 }
 
-/// Whether translated DXIL blobs may be shed under memory pressure (default on;
+/// Whether translated DXIL blobs are shed once warmup finishes (default on;
 /// `LARP_SHED_DXIL=0` disables). Ported from DarlingLucia `03ad2d8`.
 fn shed_dxil_enabled_from(val: Option<&str>) -> bool {
     !val.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
@@ -129,105 +167,27 @@ fn shed_dxil_enabled() -> bool {
 }
 /// Late pipelines can translate again if the entry disappeared after shedding.
 fn reload_dxil(container: &[u8], quad: bool) -> Option<Arc<[u8]>> {
-    reload_dxil_variant(container, quad, false)
-}
-/// [`reload_dxil`] for the promoted (`unpromoted == false`) or the unpromoted
-/// (`lean`, [`Shader::unpromoted_translated`]) translation.
-fn reload_dxil_variant(container: &[u8], quad: bool, unpromoted: bool) -> Option<Arc<[u8]>> {
-    let reloaded = match (quad, unpromoted) {
-        (false, false) => crate::shader_cache::host_shader(container),
-        (true, false) => crate::shader_cache::host_shader_quad_masked(container),
-        (false, true) => crate::shader_cache::host_shader_unpromoted(container),
-        (true, true) => crate::shader_cache::host_shader_quad_unpromoted(container),
+    let reloaded = if quad {
+        crate::shader_cache::host_shader_quad_masked(container)
+    } else {
+        crate::shader_cache::host_shader(container)
     };
     match reloaded {
         Ok(host) => Some(Arc::from(host.dxil)),
         Err(e) => {
-            tracing::warn!(error = %e, quad, unpromoted, "shader: shed DXIL could not be reloaded from shader cache");
+            tracing::warn!(error = %e, quad, "shader: shed DXIL could not be reloaded from shader cache");
             None
         }
     }
-}
-
-/// Translations stored since the last pressure check, plus one if that
-/// check deferred shedding. This keeps the timed recheck armed.
-static HELD_SINCE_SHED: AtomicU64 = AtomicU64::new(0);
-/// When shedding last ran or was deferred, in ms since [`epoch_ms`]'s start.
-static LAST_SHED_MS: AtomicU64 = AtomicU64::new(0);
-/// A periodic or batch shed is running: the others pass.
-static SHEDDING: AtomicBool = AtomicBool::new(false);
-
-/// A periodic shed runs once this many translations hold DXIL since the last one...
-const PERIODIC_SHED_TRANSLATIONS: u64 = 128;
-/// ...or once any does and this long has passed since the last.
-const PERIODIC_SHED_INTERVAL: Duration = Duration::from_secs(30);
-
-fn epoch_ms() -> u64 {
-    static EPOCH: OnceLock<Instant> = OnceLock::new();
-    u64::try_from(EPOCH.get_or_init(Instant::now).elapsed().as_millis()).unwrap_or(u64::MAX)
-}
-
-/// Whether a periodic shed is due: `held` translations kept their DXIL since
-/// the last shed, `since_last` ago.
-fn periodic_shed_due(held: u64, since_last: Duration) -> bool {
-    held >= PERIODIC_SHED_TRANSLATIONS || (held != 0 && since_last >= PERIODIC_SHED_INTERVAL)
-}
-
-/// Whether a periodic shed may run now at all: shedding on (`LARP_SHED_DXIL`)
-/// and no bulk build (startup or the render phases' batch, which shed once
-/// at their end and whose many pipelines per shader would only reload what
-/// was just shed).
-fn periodic_shed_allowed(enabled: bool, bulk: bool) -> bool {
-    enabled && !bulk
-}
-
-/// The periodic gameplay shed: called by the pipeline workers after each
-/// pipeline they make (never by a draw thread). Every shader translated while
-/// the world streams in (a new area, a new effect) used to keep its DXIL
-/// until the next drained batch of 10 or more, which trickling in-world
-/// compiles rarely make, so it stayed in RAM for the rest of the run. Sheds
-/// only what the disk cache holds byte for byte ([`shed_slot`]); draws never
-/// read DXIL (their pipelines are made), and a later pipeline reloads it.
-pub(crate) fn maybe_shed_dxil() -> bool {
-    let held = HELD_SINCE_SHED.load(Ordering::Relaxed);
-    if held == 0 || !periodic_shed_allowed(shed_dxil_enabled(), make::bulk_building()) {
-        return false;
-    }
-    let since = Duration::from_millis(epoch_ms().saturating_sub(LAST_SHED_MS.load(Ordering::Relaxed)));
-    if !periodic_shed_due(held, since) {
-        return false;
-    }
-    shed_dxil_as(true)
 }
 /// Drops translated DXIL bytecodes from non-replaced shaders once warmup has
 /// finished, keeping `Shader::container` and binding metadata resident. Late
 /// pipelines reload DXIL on demand via `Shader::dxil_bytes` without re-pinning.
 /// Only sheds a slot when the disk entry contains the held bytes.
 pub(crate) fn shed_dxil() {
-    shed_dxil_as(false);
-}
-/// [`shed_dxil`]; `periodic` ([`maybe_shed_dxil`]) logs at debug, not info.
-fn shed_dxil_as(periodic: bool) -> bool {
-    // The render-phase fence and the last worker can drain the same batch.
-    if !shed_dxil_enabled() || SHEDDING.swap(true, Ordering::Acquire) {
-        return false;
+    if !shed_dxil_enabled() {
+        return;
     }
-    struct Shedding;
-    impl Drop for Shedding {
-        fn drop(&mut self) {
-            SHEDDING.store(false, Ordering::Release);
-        }
-    }
-    let _guard = Shedding;
-    if crate::drivercache::ample_memory(make::avail_memory_headroom()) {
-        // Keep one outstanding translation for the time-based recheck.
-        // Avoid polling Windows on every PSO after crossing the count limit.
-        HELD_SINCE_SHED.fetch_min(1, Ordering::Relaxed);
-        LAST_SHED_MS.store(epoch_ms(), Ordering::Relaxed);
-        return false;
-    }
-    // Before the snapshot: a translation stored meanwhile counts toward the next.
-    HELD_SINCE_SHED.store(0, Ordering::Relaxed);
     let snapshot: Vec<Arc<Shader>> = {
         let guard = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
         guard.as_ref().map(|m| m.values().cloned().collect()).unwrap_or_default()
@@ -245,21 +205,10 @@ fn shed_dxil_as(periodic: bool) -> bool {
             count += 1;
             freed += bytes;
         }
-        for quad in [false, true] {
-            if let Some(bytes) = s.shed_unpromoted_if_safe(quad) {
-                count += 1;
-                freed += bytes;
-            }
-        }
     }
-    LAST_SHED_MS.store(epoch_ms(), Ordering::Relaxed);
-    let freed_mb = format_args!("{:.1}", freed as f64 / (1024.0 * 1024.0));
-    if count > 0 && periodic {
-        tracing::debug!(count, freed_mb, "shader translations: shed DXIL blobs made during play (reloaded from shader cache on demand)");
-    } else if count > 0 {
-        tracing::info!(count, freed_mb, "shader translations: shed DXIL blobs after warmup (reloaded from shader cache on demand)");
+    if count > 0 {
+        tracing::info!(count, freed_mb = format_args!("{:.1}", freed as f64 / (1024.0 * 1024.0)), "shader translations: shed DXIL blobs after warmup (reloaded from shader cache on demand)");
     }
-    true
 }
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
@@ -282,11 +231,12 @@ fn shared_shader(stage: &'static str, full: blake3::Hash, bytes: Cow<'_, [u8]>) 
                 container: bytes.into_owned(),
                 builder_spilled: OnceLock::new(),
                 translated: OnceLock::new(),
-                compile_started: Default::default(),
+                compile_started: CompileState {
+                    translation: Published::new(hot_flags_cache()),
+                    ..Default::default()
+                },
                 unreplaced: OnceLock::new(),
                 quad: OnceLock::new(),
-                unpromoted: OnceLock::new(),
-                quad_unpromoted: OnceLock::new(),
             });
             entry.insert(Arc::clone(&shader));
             shader
@@ -294,6 +244,7 @@ fn shared_shader(stage: &'static str, full: blake3::Hash, bytes: Cow<'_, [u8]>) 
     }
 }
 
+pub(crate) mod rr_raw;
 /// A translated shader and the console resources its code reads.
 pub(crate) struct Translated {
     pub(crate) host: larp_shader::emit::HostShader,
@@ -325,7 +276,6 @@ impl Translated {
         *self.dxil.lock().unwrap_or_else(|e| e.into_inner()) = Some(bytes);
         KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         KEPT[3].fetch_add(len, std::sync::atomic::Ordering::Relaxed);
-        HELD_SINCE_SHED.fetch_add(1, Ordering::Relaxed);
     }
     /// Returns the shared binding plan computed once for this translation.
     pub(crate) fn plan(&self) -> Arc<host::Plan> {
@@ -359,25 +309,10 @@ impl Shader {
     /// requested by the 64-DWORD root-signature budget guard.
     pub(crate) fn dxil_bytes_for(&self, quad: bool, fallback: bool, lean: bool) -> Option<Arc<[u8]>> {
         if lean {
-            return self.unpromoted_dxil_bytes_with(quad, &reload_dxil_variant);
+            let t = self.unpromoted_translated(quad)?;
+            return t.dxil.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(Arc::clone);
         }
         self.dxil_bytes(quad, fallback)
-    }
-    /// The unpromoted translation's DXIL: held, or reloaded (without re-pinning)
-    /// from the shader cache's unpromoted entry once shed.
-    fn unpromoted_dxil_bytes_with(
-        &self,
-        quad: bool,
-        reload: &dyn Fn(&[u8], bool, bool) -> Option<Arc<[u8]>>,
-    ) -> Option<Arc<[u8]>> {
-        let t = self.unpromoted_translated(quad)?;
-        if let Some(bytes) = t.dxil.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-            return Some(Arc::clone(bytes));
-        }
-        if t.replaced || self.container.is_empty() {
-            return None;
-        }
-        reload(&self.container, quad, true)
     }
     fn dxil_bytes_with(&self, quad: bool, fallback: bool, reload: &dyn Fn(&[u8], bool) -> Option<Arc<[u8]>>) -> Option<Arc<[u8]>> {
         let t = if quad { self.quad_translated()? } else if fallback && self.translated().is_some_and(|t| t.replaced) { self.unreplaced_translated()? } else { self.translated()? };
@@ -418,43 +353,31 @@ impl Shader {
         }
         shed_slot(&self.unreplaced, &self.container, false, probe)
     }
-    /// Sheds the unpromoted translation's (or its quad variant's) held DXIL
-    /// when the shader cache's unpromoted entry holds the same bytes.
-    pub(crate) fn shed_unpromoted_if_safe(&self, quad: bool) -> Option<u64> {
-        self.shed_unpromoted_if_safe_with(quad, shed_dxil_enabled(), &|c, q| {
-            crate::shader_cache::cached_dxil_variant(c, q, true)
-        })
-    }
-    fn shed_unpromoted_if_safe_with(
-        &self,
-        quad: bool,
-        enabled: bool,
-        probe: &dyn Fn(&[u8], bool) -> Option<Vec<u8>>,
-    ) -> Option<u64> {
-        if !enabled || self.container.is_empty() {
-            return None;
-        }
-        let slot = if quad { &self.quad_unpromoted } else { &self.unpromoted };
-        shed_slot(slot, &self.container, quad, probe)
-    }
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
     #[inline(always)]
     pub(crate) fn translated(&self) -> Option<&Translated> {
-        if let Some(t) = self.translated.get() {
+        if let Some(t) = self.compile_started.translation.get() {
             return t.as_ref();
         }
-        self.translated_slow()
+        let result = self.translated.get().unwrap_or_else(|| self.translated_slow());
+        // SAFETY: only shared_shader enables publication. SHADERS owns an
+        // Arc permanently, and shedding only takes the inner DXIL bytes.
+        unsafe { self.compile_started.translation.publish(result) };
+        result.as_ref()
     }
 
     #[cold]
     #[inline(never)]
-    fn translated_slow(&self) -> Option<&Translated> {
-        timed(
+    fn translated_slow(&self) -> &Option<Translated> {
+        timed_result(
             &self.translated,
             || {
                 let spill_cell = (self.stage == "compute").then_some(&self.builder_spilled);
                 let zone = larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
+                // Its replacement's bindings depend on the view heap's limits: they are settled first, and a
+                // second thread waits here while the first one probes.
+                crate::descriptor::host::probe_view_limit();
                 let unpromoted = crate::shader_cache::replacement_abi(&self.container, &self.hash, Some(self.stage));
                 let mut done = translate(&self.container, false, unpromoted, spill_cell);
                 drop(zone);
@@ -603,25 +526,34 @@ impl Shader {
 
     /// The translation with no binding promoted out of its tables
     /// (`larp_shader::emit::with_promote_cbvs_disabled`) and no replacement:
-    /// the stage's smallest set of root parameters. Kept with the shader (no
-    /// leaked side table keyed by a copied hash); its DXIL is sheddable like
-    /// the other translations' ([`Shader::shed_unpromoted_if_safe`]).
+    /// the stage's smallest set of root parameters. Stored in a side table so
+    /// `struct Shader`'s layout stays unchanged across parallel workers.
     #[inline(always)]
     pub(crate) fn unpromoted_translated(&self, quad: bool) -> Option<&Translated> {
         if self.container.is_empty() {
             return self.translated();
         }
-        let slot = if quad { &self.quad_unpromoted } else { &self.unpromoted };
+        static UNPROMOTED: std::sync::LazyLock<
+            Mutex<HashMap<(String, &'static str, bool), &'static OnceLock<Option<Translated>>>>,
+        > = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+        let slot: &'static OnceLock<Option<Translated>> = {
+            let mut map = UNPROMOTED.lock().unwrap_or_else(|e| e.into_inner());
+            let key = (self.hash.clone(), self.stage, quad);
+            *map.entry(key).or_insert_with(|| Box::leak(Box::new(OnceLock::new())))
+        };
         if let Some(t) = slot.get() {
             return t.as_ref();
         }
-        self.unpromoted_translated_slow(quad)
+        self.unpromoted_translated_slow(slot, quad)
     }
 
     #[cold]
     #[inline(never)]
-    fn unpromoted_translated_slow(&self, quad: bool) -> Option<&Translated> {
-        let slot = if quad { &self.quad_unpromoted } else { &self.unpromoted };
+    fn unpromoted_translated_slow(
+        &self,
+        slot: &'static OnceLock<Option<Translated>>,
+        quad: bool,
+    ) -> Option<&'static Translated> {
         timed(slot, || {
             let spill_cell = (self.stage == "compute").then_some(&self.builder_spilled);
             let zone = larp_tracy::zone!(
@@ -653,10 +585,10 @@ impl Shader {
     /// A pixel program's quad mask variant, made on first use: its translation
     /// that begins by killing the pixels the draw's quad sample mask leaves out
     /// and is depth-tested after it runs
-    /// (`larp_shader::emit::translate_quad_masked`). None for other stages, for
-    /// a program that does not translate, and for one whose code is a
-    /// replacement's (a replacement has no variant): its draws with a quad
-    /// sample mask are drawn whole. Each is said once.
+    /// (`larp_shader::emit::translate_quad_masked`). A replacement has none of
+    /// its own: draws of its program with a quad sample mask (one detail level
+    /// fading into the next) run the translation's. None for other stages and
+    /// for a program that does not translate: drawn whole. Each is said once.
     #[inline(always)]
     pub(crate) fn quad_translated(&self) -> Option<&Translated> {
         if let Some(t) = self.quad.get() {
@@ -671,14 +603,7 @@ impl Shader {
         timed(
             &self.quad,
             || {
-                if self.stage != "pixel" || self.translated()?.replaced {
-                    if self.stage == "pixel" {
-                        tracing::warn!(
-                            hash = %self.hash,
-                            "quad mask variant: none for a replaced pixel program, its draws with a quad sample \
-                             mask are drawn whole"
-                        );
-                    }
+                if self.stage != "pixel" || self.translated().is_none() {
                     return None;
                 }
                 let zone = larp_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
@@ -744,8 +669,12 @@ pub(crate) static TRANSLATION_NS: [std::sync::atomic::AtomicU64; 2] =
 /// `cell`'s translation, made by `init` on first use, its time counted in
 /// [`TRANSLATION_NS`] unless it was there already.
 fn timed(cell: &OnceLock<Option<Translated>>, init: impl FnOnce() -> Option<Translated>) -> Option<&Translated> {
+    timed_result(cell, init).as_ref()
+}
+
+fn timed_result(cell: &OnceLock<Option<Translated>>, init: impl FnOnce() -> Option<Translated>) -> &Option<Translated> {
     if let Some(t) = cell.get() {
-        return t.as_ref();
+        return t;
     }
     let began = std::time::Instant::now();
     let mut made_here = false;
@@ -755,7 +684,7 @@ fn timed(cell: &OnceLock<Option<Translated>>, init: impl FnOnce() -> Option<Tran
     });
     let ns = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
     TRANSLATION_NS[usize::from(!made_here)].fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
-    t.as_ref()
+    t
 }
 
 /// Whether the console depth-tests the pixel program of `container` before it
@@ -814,8 +743,6 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         compile_started: Default::default(),
         unreplaced: OnceLock::new(),
         quad: OnceLock::new(),
-        unpromoted: OnceLock::new(),
-        quad_unpromoted: OnceLock::new(),
     }))
 }
 
@@ -881,6 +808,9 @@ pub fn shader_for_preparation(
         Ok(host) => (host, false),
         Err(e) => (untranslated(container, hash, None, None).ok_or(e)?.host, true),
     };
+    if let Some(session) = evidence::session() && !without {
+        session.prepared_shader(container, &host);
+    }
     if let Some(stage) = crate::shader_replace::stage_name(host.stage) {
         replace(container, hash, stage, &mut host, without)?;
     }
@@ -1081,6 +1011,20 @@ pub(crate) fn bound(this: This) {
     }
 }
 
+/// Process-local diagnostic ID for a retained host pipeline's name. The
+/// address is an opaque key only, never dereferenced or written to disk.
+#[inline(always)]
+pub(crate) fn pipeline_id(name: &Arc<str>) -> u64 {
+    name.as_ptr() as u64
+}
+
+/// Resolve at report time only. Use the original Arc path when the hot
+/// cache is disabled. A busy index can leave a diagnostic ID unresolved.
+#[allow(dead_code)]
+pub(crate) fn pipeline_name(id: u64) -> Option<Arc<str>> {
+    make::pipeline_name(id)
+}
+
 /// The host pipeline of a title pipeline; `None` if one of its shaders does
 /// not translate, the host refuses it, or it is still being made (its first
 /// use starts that, see [`make`]).
@@ -1111,80 +1055,6 @@ pub(crate) fn quad_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     }
     let p = pipeline(this);
     make::ready(p.quad.get_or_init(|| make::shared(make::Pending::quad_of(&p.host))))
-}
-
-/// `LARP_QUAD_PREWARM` (Tequila default `masked`; `0`/`off` restores
-/// VODKA's opt-in behaviour): which draws queue their pipeline's quad mask
-/// variant ahead of the title's first fade with it ([`prewarm_quad`]).
-///
-/// Prewarming shortens the time spent using the base pipeline while the
-/// mask variant is built. Queued ahead at the draw that first sets a
-/// whole-quad mask (the fade's start), the variant is made by the workers
-/// in the background and is ready, or nearly, by the fade's first partial
-/// mask.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum QuadPrewarm {
-    /// The variant is queued when a draw first needs it, and the draws drawn
-    /// whole until it is made (VODKA's behaviour, #1640).
-    Off,
-    /// `1`/`on`/`masked`: also when a draw has a quad sample mask set that
-    /// enables the whole quad (the title's fades set masks; a full one is the
-    /// fade's start or end).
-    Masked,
-    /// `mesh`: also at every draw with a mesh-shader pipeline (the startup
-    /// list's heuristic for variants, `make::created`).
-    Mesh,
-}
-
-/// Unset or unrecognised: the default, [`QuadPrewarm::Masked`]. Explicit
-/// `0`/`off`/`false`/`no`/`none` turn it off.
-fn parse_quad_prewarm(value: Option<&str>) -> QuadPrewarm {
-    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-        Some("0" | "off" | "false" | "no" | "none") => QuadPrewarm::Off,
-        Some("mesh" | "all") => QuadPrewarm::Mesh,
-        _ => QuadPrewarm::Masked,
-    }
-}
-
-/// `LARP_QUAD_PREWARM`, read once.
-pub(crate) fn quad_prewarm() -> QuadPrewarm {
-    static MODE: OnceLock<QuadPrewarm> = OnceLock::new();
-    *MODE.get_or_init(|| {
-        let mode = parse_quad_prewarm(std::env::var("LARP_QUAD_PREWARM").ok().as_deref());
-        if mode == QuadPrewarm::Off {
-            tracing::info!("pipelines: quad mask variants are made at the first fade only (LARP_QUAD_PREWARM=0)");
-        } else {
-            tracing::info!(?mode, "pipelines: quad mask variants are made ahead of the title's first fade (LARP_QUAD_PREWARM)");
-        }
-        mode
-    })
-}
-
-/// Whether a draw whose quad mask leaves the quad whole (`masked`: a mask
-/// is set) with a host pipeline that is `mesh` queues its variant ahead.
-pub(crate) fn wants_quad_prewarm(masked: bool, mesh: bool) -> bool {
-    match quad_prewarm() {
-        QuadPrewarm::Off => false,
-        QuadPrewarm::Masked => masked,
-        QuadPrewarm::Mesh => masked || mesh,
-    }
-}
-
-/// Queues the quad mask variant of a title pipeline ahead of its first use
-/// (`make::prewarm`), once: a pipeline whose variant a draw has asked for
-/// or that was queued already costs one load.
-pub(crate) fn prewarm_quad(this: This) {
-    if this.is_null() {
-        return;
-    }
-    let p = pipeline(this);
-    if p.quad.get().is_some() || p.builder {
-        return;
-    }
-    let q = p.quad.get_or_init(|| make::shared(make::Pending::quad_of(&p.host)));
-    if make::prewarm(q) {
-        crate::culltrace::note(crate::culltrace::Why::QuadPrewarmed);
-    }
 }
 
 /// Host pipelines queued and not made yet.
@@ -1225,12 +1095,27 @@ fn parse_skip_hashes(value: &str) -> Vec<String> {
         .collect()
 }
 
+#[inline(always)]
 fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
+    static HAS_SKIPPED_SHADERS: AtomicU8 = AtomicU8::new(0);
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
+    // This byte only answers "empty". The cell still synchronizes all
+    // accesses to the actual hashes, including racing first lookups.
+    if HAS_SKIPPED_SHADERS.load(Ordering::Relaxed) == 1 {
+        return None;
+    }
     let hashes = HASHES.get_or_init(|| {
         let value = std::env::var("LARP_SKIP_PIPELINES").unwrap_or_default();
-        parse_skip_hashes(&value)
+        let hashes = parse_skip_hashes(&value);
+        if hot_flags_cache() {
+            HAS_SKIPPED_SHADERS.store(if hashes.is_empty() { 1 } else { 2 }, Ordering::Relaxed);
+        }
+        hashes
     });
+    find_skipped(shaders, hashes)
+}
+
+fn find_skipped<'a>(shaders: &'a [Arc<Shader>], hashes: &[String]) -> Option<&'a str> {
     if hashes.is_empty() || shaders.iter().any(|shader| shader.cull) {
         return None;
     }
@@ -1238,6 +1123,24 @@ fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
         .iter()
         .find(|shader| hashes.contains(&shader.hash))
         .map(|shader| shader.hash.as_str())
+}
+
+#[test]
+fn hot_flags_follow_the_runtime_switch_and_preserve_terminal_results() {
+    let enabled = std::env::var_os("LARP_HOT_FLAGS_CACHE").as_deref() != Some(std::ffi::OsStr::new("0"));
+    assert_eq!(hot_flags_cache(), enabled);
+    static SUCCESS: Option<u32> = Some(42);
+    static FAILURE: Option<u32> = None;
+    for result in [&SUCCESS, &FAILURE] {
+        for cache in [false, true] {
+            let slot = Published::new(cache);
+            assert!(slot.get().is_none());
+            // SAFETY: each slot publishes one immutable static value.
+            unsafe { slot.publish(result) };
+            assert_eq!(slot.get().is_some(), cache);
+            assert!(std::ptr::eq(slot.get().unwrap_or(result), result));
+        }
+    }
 }
 
 pub(crate) fn is_skipped(this: This) -> bool {
@@ -1502,25 +1405,42 @@ static FUNCTIONS: Table<24> = {
 };
 
 mod blobs;
-pub(crate) mod blobs_pack;
-pub(crate) mod catalog;
+pub(crate) mod evidence;
+pub use evidence::{evidence_device, evidence_prepare, install_evidence};
 mod created;
-#[allow(dead_code)]
-pub(crate) mod cs_canon;
-#[allow(dead_code)]
-pub(crate) mod dual;
-#[allow(dead_code)]
-pub(crate) mod gfx_canon;
 pub(crate) mod host;
 pub(crate) mod samplers;
+pub(crate) mod headroom;
 mod make;
 mod manifest;
-#[allow(dead_code)]
-pub(crate) mod replaced;
-#[allow(dead_code)]
-pub(crate) mod roots;
 
 pub use host::compiler_guard::with_offline_shader;
+
+/// App-owned crash reporting. Only the request key identifies work at queue
+/// admission. Blob name, descriptor kind and load/make belong to one attempt.
+pub struct PsoObserver {
+    pub defer: fn(u128) -> bool,
+    pub attempt: fn(u128, bool, &str, &str, &str, &mut dyn FnMut()),
+    pub drained: fn(),
+}
+
+static PSO_OBSERVER: OnceLock<PsoObserver> = OnceLock::new();
+
+pub fn install_pso_observer(observer: PsoObserver) {
+    let _ = PSO_OBSERVER.set(observer);
+}
+
+fn pso_observer() -> Option<&'static PsoObserver> {
+    PSO_OBSERVER.get().filter(|_| crate::vendor::policy().journal_startup_psos && make::lazy_pipelines())
+}
+
+/// Called only after require_gameplay_device selected and published the host.
+pub fn startup_journal_adapter() -> Option<u64> {
+    pso_observer()?;
+    // SAFETY: the initialized gameplay host owns the device.
+    let luid = unsafe { crate::host::host()?.device.GetAdapterLuid() };
+    Some((luid.HighPart as u64) << 32 | u64::from(luid.LowPart))
+}
 
 /// Has the blobs' writer append to the lists of the title's creations
 /// (`blobs::save_soon`); called by the host's sweep.
@@ -1575,20 +1495,14 @@ pub(crate) fn startup_active() -> bool {
     make::startup_active()
 }
 
-pub(crate) use make::{
-    avail_memory_headroom, drawn_preload_floor, recovering_preloads, resample_drawn_preloads,
-};
-
-/// Lets host pipelines no draw has used for minutes go under memory
-/// pressure (`created::cold`, `make::sweep_cold`): their slots emptied,
-/// the host pipelines retired behind every recording and submission that
-/// may name them, made again from their blobs at their next draw. Sweeps at
-/// most once a second whoever calls (the pipelines' own sweeper thread, a
-/// 1 Hz memory tick), a load and a clock read otherwise; never from a draw
-/// thread. How many were let go.
-pub(crate) fn sweep_cold_now() -> usize {
-    make::sweep_cold()
+/// Whether startup or loading holds the title for pipeline compiles.
+pub(crate) fn bulk_building() -> bool {
+    make::bulk_building()
 }
+
+pub(crate) use make::{
+    avail_memory_headroom, drawn_preload_floor, memory_freed, recovering_preloads, resample_drawn_preloads,
+};
 pub use make::with_render_phase_preloads;
 
 #[test]
@@ -1628,7 +1542,7 @@ impl MemoryLimit {
 
 /// Report the constraint from the same Windows sample used for admission.
 pub fn compile_budget(max: usize) -> (usize, Option<MemoryLimit>) {
-    budget_for(max, make::avail_memory_headroom())
+    budget_for(max, headroom::sample(headroom::MAX_AGE).map(|(commit, ram, _)| (commit, ram)))
 }
 
 fn budget_for(max: usize, sample: Option<(u64, u64)>) -> (usize, Option<MemoryLimit>) {
@@ -1677,8 +1591,6 @@ pub fn drawn_shaders_to_prepare() -> std::collections::HashSet<String> {
     }
     needed
 }
-
-pub(crate) use make::set_glass_safe_device;
 
 /// Whether to omit the glass prepass for this program hash (16 hex digits)
 /// under the same AMD driver policy used during live pipeline creation.
@@ -1843,7 +1755,7 @@ mod shed_tests {
         let _ = translated.set(normal);
         let quad_lock = OnceLock::new();
         let _ = quad_lock.set(quad);
-        Shader { stage, hash: "0123456789abcdef".to_owned(), cull: false, container: container.to_vec(), builder_spilled: OnceLock::new(), translated, compile_started: Default::default(), unreplaced: OnceLock::new(), quad: quad_lock, unpromoted: OnceLock::new(), quad_unpromoted: OnceLock::new() }
+        Shader { stage, hash: "0123456789abcdef".to_owned(), cull: false, container: container.to_vec(), builder_spilled: OnceLock::new(), translated, compile_started: Default::default(), unreplaced: OnceLock::new(), quad: quad_lock }
     }
     fn rebalance(t: &Translated) {
         if let Some(bytes) = t.dxil.lock().unwrap().take() {
@@ -1851,6 +1763,24 @@ mod shed_tests {
             KEPT[3].fetch_sub(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
         }
     }
+    #[test]
+    fn shared_translation_keeps_one_identity_across_readers_and_shedding() {
+        let _fixture = DXIL_FIXTURES.lock().unwrap_or_else(|e| e.into_inner());
+        let shader = super::shader("pixel", b"shared-translation-fixture");
+        assert!(shader.translated.set(Some(translated(vec![1, 2], false))).is_ok());
+        let original = shader.translated.get().unwrap().as_ref().unwrap();
+        assert!(shader.compile_started.translation.get().is_none());
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| assert!(std::ptr::eq(shader.translated().unwrap(), original)));
+            }
+        });
+        assert_eq!(shader.compile_started.translation.get().is_some(), hot_flags_cache());
+        assert_eq!(shader.shed_dxil_if_safe_with(false, true, &|_, _| Some(vec![1, 2])), Some(2));
+        assert!(std::ptr::eq(shader.translated().unwrap(), original));
+        assert!(original.dxil.lock().unwrap().is_none());
+    }
+
     #[test]
     fn shed_dxil_flag_parser_defaults_on_and_accepts_off_values() {
         assert!(shed_dxil_enabled_from(None));
@@ -1953,108 +1883,5 @@ mod shed_tests {
         };
         assert_eq!(r.shed_unreplaced_if_safe_with(true, &persisted), Some(1));
         rebalance(r.translated().unwrap());
-    }
-
-    #[test]
-    fn unpromoted_dxil_is_shed_and_reloaded_from_its_own_cache_entry() {
-        let _fixture = DXIL_FIXTURES.lock().unwrap_or_else(|e| e.into_inner());
-        let s = shader("pixel", b"lean-container", None, None);
-        assert!(s.unpromoted.set(Some(translated(vec![7, 7, 7], false))).is_ok());
-        assert!(s.quad_unpromoted.set(Some(translated(vec![8, 8], false))).is_ok());
-        // A stale or missing unpromoted entry keeps the held bytes.
-        let stale = |_: &[u8], _: bool| Some(vec![0u8]);
-        assert_eq!(s.shed_unpromoted_if_safe_with(false, true, &stale), None);
-        assert_eq!(s.shed_unpromoted_if_safe_with(false, false, &|_, _| Some(vec![7, 7, 7])), None, "LARP_SHED_DXIL=0");
-        let unexpected = |_: &[u8], _: bool, _: bool| -> Option<Arc<[u8]>> { panic!("held bytes need no reload") };
-        assert_eq!(s.unpromoted_dxil_bytes_with(false, &unexpected).as_deref(), Some(&[7u8, 7, 7][..]));
-        // The persisted entry matches: shed, and reloaded from the unpromoted entry only.
-        let persisted = |c: &[u8], quad: bool| {
-            assert_eq!(c, b"lean-container");
-            Some(if quad { vec![8, 8] } else { vec![7, 7, 7] })
-        };
-        assert_eq!(s.shed_unpromoted_if_safe_with(false, true, &persisted), Some(3));
-        assert_eq!(s.shed_unpromoted_if_safe_with(true, true, &persisted), Some(2));
-        assert_eq!(s.shed_unpromoted_if_safe_with(true, true, &persisted), None, "already shed");
-        let reload = |c: &[u8], quad: bool, unpromoted: bool| -> Option<Arc<[u8]>> {
-            assert_eq!(c, b"lean-container");
-            assert!(unpromoted, "a lean pipeline must reload the unpromoted variant");
-            Some(Arc::from(if quad { &[8u8, 8][..] } else { &[7u8, 7, 7][..] }))
-        };
-        assert_eq!(s.unpromoted_dxil_bytes_with(false, &reload).as_deref(), Some(&[7u8, 7, 7][..]));
-        assert_eq!(s.unpromoted_dxil_bytes_with(true, &reload).as_deref(), Some(&[8u8, 8][..]));
-        assert!(s.unpromoted.get().unwrap().as_ref().unwrap().dxil.lock().unwrap().is_none(), "reload must not re-pin");
-        assert!(s.quad_unpromoted.get().unwrap().as_ref().unwrap().dxil.lock().unwrap().is_none(), "reload must not re-pin");
-    }
-
-    #[test]
-    fn unpromoted_translations_live_with_their_shader_not_a_leaked_table() {
-        let _fixture = DXIL_FIXTURES.lock().unwrap_or_else(|e| e.into_inner());
-        // Two shaders with the same short hash and stage keep distinct translations.
-        let a = shader("pixel", b"lean-a", None, None);
-        let b = shader("pixel", b"lean-b", None, None);
-        assert!(a.unpromoted.set(Some(translated(vec![1], false))).is_ok());
-        assert!(b.unpromoted.set(Some(translated(vec![2], false))).is_ok());
-        assert_eq!(a.unpromoted_translated(false).unwrap().dxil.lock().unwrap().as_deref(), Some(&[1u8][..]));
-        assert_eq!(b.unpromoted_translated(false).unwrap().dxil.lock().unwrap().as_deref(), Some(&[2u8][..]));
-        rebalance(a.unpromoted_translated(false).unwrap());
-        rebalance(b.unpromoted_translated(false).unwrap());
-        // Dropping the shader drops its translations: nothing outlives it.
-        let weak = {
-            let s = Arc::new(shader("pixel", b"lean-c", None, None));
-            assert!(s.unpromoted.set(Some(translated(vec![3], false))).is_ok());
-            rebalance(s.unpromoted_translated(false).unwrap());
-            Arc::downgrade(&s)
-        };
-        assert!(weak.upgrade().is_none());
-    }
-
-    #[test]
-    fn periodic_shed_is_due_after_128_translations_or_30_seconds() {
-        assert!(!periodic_shed_due(0, Duration::from_secs(3600)), "nothing held: nothing to shed");
-        assert!(!periodic_shed_due(1, Duration::from_secs(29)));
-        assert!(!periodic_shed_due(PERIODIC_SHED_TRANSLATIONS - 1, Duration::ZERO));
-        assert!(periodic_shed_due(PERIODIC_SHED_TRANSLATIONS, Duration::ZERO));
-        assert!(periodic_shed_due(1, PERIODIC_SHED_INTERVAL));
-        assert!(periodic_shed_due(5, Duration::from_secs(120)));
-    }
-
-    #[test]
-    fn periodic_shed_waits_for_bulk_builds_and_honours_the_opt_out() {
-        assert!(periodic_shed_allowed(true, false), "steady gameplay sheds");
-        assert!(!periodic_shed_allowed(true, true), "startup and render phases shed at their end");
-        assert!(!periodic_shed_allowed(false, false), "LARP_SHED_DXIL=0");
-        assert!(!periodic_shed_allowed(false, true));
-    }
-
-    #[test]
-    fn storing_dxil_counts_toward_the_next_periodic_shed() {
-        let _fixture = DXIL_FIXTURES.lock().unwrap_or_else(|e| e.into_inner());
-        let before = HELD_SINCE_SHED.load(Ordering::Relaxed);
-        let t = translated(vec![1, 2], false);
-        assert!(HELD_SINCE_SHED.load(Ordering::Relaxed) > before);
-        rebalance(&t);
-    }
-}
-
-
-#[cfg(test)]
-mod quad_prewarm_tests {
-    use super::{QuadPrewarm, parse_quad_prewarm};
-
-    #[test]
-    fn quad_prewarm_defaults_to_masked_and_honours_explicit_overrides() {
-        // Tequila default: masked, so the first in-world fade finds its
-        // variant queued ahead instead of compiling it on the spot.
-        assert_eq!(parse_quad_prewarm(None), QuadPrewarm::Masked);
-        assert_eq!(parse_quad_prewarm(Some("")), QuadPrewarm::Masked);
-        assert_eq!(parse_quad_prewarm(Some("bogus")), QuadPrewarm::Masked);
-        assert_eq!(parse_quad_prewarm(Some("1")), QuadPrewarm::Masked);
-        assert_eq!(parse_quad_prewarm(Some(" Masked ")), QuadPrewarm::Masked);
-        // Kill switch: explicit off words restore VODKA's opt-in behaviour.
-        for off in ["0", " 0 ", "off", "OFF", "false", "no", "none"] {
-            assert_eq!(parse_quad_prewarm(Some(off)), QuadPrewarm::Off, "{off:?}");
-        }
-        assert_eq!(parse_quad_prewarm(Some("mesh")), QuadPrewarm::Mesh);
-        assert_eq!(parse_quad_prewarm(Some("all")), QuadPrewarm::Mesh);
     }
 }

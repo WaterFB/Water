@@ -13,11 +13,42 @@ pub(super) struct Upload {
 
 pub(super) enum Plan {
     Direct(usize),
-    Interleaved(usize),
     Spans(Vec<CopySpan>),
 }
 
-const DESTINATIONS: usize = 8;
+/// The destination bytes of the copies in one open list: (buffer, from, to),
+/// sorted, with ranges that touch joined.
+#[derive(Default)]
+pub(super) struct Written(Vec<(usize, u64, u64)>);
+
+impl Written {
+    pub(super) fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    /// Whether one of `n` uploads writes a byte written already.
+    pub(super) fn meets(&self, n: usize, upload: impl Fn(usize) -> Upload) -> bool {
+        !self.0.is_empty()
+            && (0..n).map(upload).any(|c| {
+                // The first range that ends past the upload's start.
+                let next = self.0.partition_point(|&(to, _, end)| (to, end) <= (c.to, c.at));
+                c.len != 0
+                    && self.0.get(next).is_some_and(|&(to, from, _)| to == c.to && from < c.at.saturating_add(c.len))
+            })
+    }
+
+    pub(super) fn add(&mut self, n: usize, upload: impl Fn(usize) -> Upload) {
+        self.0.extend((0..n).map(upload).filter(|c| c.len != 0).map(|c| (c.to, c.at, c.at.saturating_add(c.len))));
+        self.0.sort_unstable();
+        self.0.dedup_by(|next, last| {
+            let joined = next.0 == last.0 && next.1 <= last.2;
+            if joined {
+                last.2 = last.2.max(next.2);
+            }
+            joined
+        });
+    }
+}
 
 /// The common case is grouped by destination, with increasing offsets.
 fn linear(n: usize, upload: &impl Fn(usize) -> Upload) -> bool {
@@ -36,7 +67,7 @@ fn linear(n: usize, upload: &impl Fn(usize) -> Upload) -> bool {
 /// Also accept interleaved uploads when each destination is ordered on its
 /// own. Keep the number of comparisons per upload bounded.
 fn interleaved(n: usize, upload: &impl Fn(usize) -> Upload) -> bool {
-    let mut ends = [(0usize, 0u64); DESTINATIONS];
+    let mut ends = [(0usize, 0u64); 8];
     let mut used = 0;
     for index in 0..n {
         let c = upload(index);
@@ -61,10 +92,8 @@ fn interleaved(n: usize, upload: &impl Fn(usize) -> Upload) -> bool {
 }
 
 pub(super) fn prepare(n: usize, upload: impl Fn(usize) -> Upload) -> Plan {
-    if linear(n, &upload) {
+    if linear(n, &upload) || (n >= 16 && interleaved(n, &upload)) {
         Plan::Direct(n)
-    } else if interleaved(n, &upload) {
-        Plan::Interleaved(n)
     } else {
         Plan::Spans(copy_spans((0..n).map(|i| {
             let c = upload(i);
@@ -76,7 +105,7 @@ pub(super) fn prepare(n: usize, upload: impl Fn(usize) -> Upload) -> Plan {
 impl Plan {
     pub(super) fn is_empty(&self) -> bool {
         match self {
-            Self::Direct(n) | Self::Interleaved(n) => *n == 0,
+            Self::Direct(n) => *n == 0,
             Self::Spans(spans) => spans.is_empty(),
         }
     }
@@ -88,7 +117,6 @@ impl Plan {
         copy: impl FnMut(usize, u64, u64, u64),
     ) {
         match self {
-            Self::Interleaved(n) => emit_interleaved(*n, upload, copy),
             Self::Direct(n) => emit(
                 (0..*n).map(|i| (i, upload(i))),
                 copy,
@@ -107,53 +135,19 @@ impl Plan {
     }
 }
 
-impl Upload {
-    fn append(&mut self, next: &Self) -> bool {
-        if (self.to, self.from, self.class) == (next.to, next.from, next.class)
-            && self.at.checked_add(self.len) == Some(next.at)
-            && self.offset.checked_add(self.len) == Some(next.offset)
-            && let Some(length) = self.len.checked_add(next.len)
-        {
-            self.len = length;
-            return true;
-        }
-        false
-    }
-}
-
-/// Keep one open run per destination within this drain. As in copy_spans,
-/// sources are immutable and destinations do not alias. Interleaving can
-/// therefore change order across buffers, never within one buffer.
-fn emit_interleaved(
-    n: usize,
-    upload: impl Fn(usize) -> Upload,
-    mut copy: impl FnMut(usize, u64, u64, u64),
-) {
-    let mut runs = smallvec::SmallVec::<[(usize, Upload); DESTINATIONS]>::new();
-    for index in 0..n {
-        let next = upload(index);
-        if let Some((first, current)) = runs.iter_mut().find(|(_, c)| c.to == next.to) {
-            if !current.append(&next) {
-                copy(*first, current.at, current.offset, current.len);
-                *first = index;
-                *current = next;
-            }
-        } else {
-            runs.push((index, next));
-        }
-    }
-    for (first, current) in runs {
-        copy(first, current.at, current.offset, current.len);
-    }
-}
-
 fn emit(
     mut uploads: impl Iterator<Item = (usize, Upload)>,
     mut copy: impl FnMut(usize, u64, u64, u64),
 ) {
     let Some((mut first, mut current)) = uploads.next() else { return };
     for (index, next) in uploads {
-        if !current.append(&next) {
+        if (current.to, current.from, current.class) == (next.to, next.from, next.class)
+            && current.at.checked_add(current.len) == Some(next.at)
+            && current.offset.checked_add(current.len) == Some(next.offset)
+            && let Some(length) = current.len.checked_add(next.len)
+        {
+            current.len = length;
+        } else {
             copy(first, current.at, current.offset, current.len);
             first = index;
             current = next;
@@ -193,7 +187,7 @@ mod tests {
             len: 4,
             class: 0,
         };
-        assert!(matches!(prepare(16, info), Plan::Interleaved(16)));
+        assert!(matches!(prepare(16, info), Plan::Direct(16)));
         let overlapping = |index| {
             let mut c = info(index);
             if index == 14 {
@@ -210,30 +204,5 @@ mod tests {
             }
         });
         assert_eq!(sent, [(12, 24, 48, 2), (14, 26, 56, 4)]);
-    }
-
-    #[test]
-    fn alternating_buffers_fold_within_a_drain_without_bridging_gaps() {
-        let info = |i: usize| Upload {
-            to: i % 2,
-            from: 2 + i % 2,
-            at: (i / 2 * 4) as u64,
-            offset: (i / 2 * 4 + if i == 5 { 4 } else { 0 }) as u64,
-            len: 4,
-            class: 0,
-        };
-        let mut sent = Vec::new();
-        prepare(6, info).emit(info, |i, at, offset, len| sent.push((i, at, offset, len)));
-        sent.sort_unstable();
-        assert_eq!(sent, [(0, 0, 0, 12), (1, 0, 0, 8), (5, 8, 12, 4)]);
-    }
-
-    #[test]
-    fn many_interleaved_destinations_fall_back_to_sorted_spans() {
-        let n = DESTINATIONS + 1;
-        let info = |i: usize| Upload {
-            to: i % n, from: n, at: (i / n) as u64, offset: i as u64, len: 1, class: 0,
-        };
-        assert!(matches!(prepare(n * 2, info), Plan::Spans(_)));
     }
 }

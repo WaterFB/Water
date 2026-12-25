@@ -240,7 +240,7 @@ impl Install {
             );
         }
         ensure!(
-            dev || root.join("vodka.exe").is_file(),
+            dev || root.join("water.exe").is_file(),
             "Extract the complete Linux package beside the launcher"
         );
         let mut install = Self {
@@ -264,7 +264,7 @@ impl Install {
         ensure!(
             paths.next().is_none()
                 && install.core.canonicalize()? == install.core
-                && (dev || install.core == root.join("vodka.exe")),
+                && (dev || install.core == root.join("water.exe")),
             "The runtime is outside this installation"
         );
         if !dev && pack.as_os_str().is_empty() && env.value("LARP_SHADER_REPLACE").is_none() {
@@ -358,7 +358,7 @@ pub(crate) fn check_path(key: &str, path: &Path) -> Result<()> {
             env.game(path)?;
         }
         "larpExe" => {
-            ensure!(!path.as_os_str().is_empty(), "Check the VODKA core in Settings → Folders.");
+            ensure!(!path.as_os_str().is_empty(), "Check the Water engine in Settings → Launcher → Folders.");
             super::validate_runtime(path)?;
         }
         "proton" | "wine" | "protonPrefix" | "winePrefix" | "fsr" => {

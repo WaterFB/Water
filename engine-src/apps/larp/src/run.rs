@@ -7,39 +7,17 @@ use crate::{Console, Unimplemented};
 #[path = "gi_ultra.rs"]
 mod gi_ultra;
 
-// VODKA v0.7.7 1e913fe (skuzadev, GPL-3.0-or-later). TerminateProcess
-// bypasses the LLVM profile runtime's normal exit handler.
 #[cfg(feature = "pgo-flush")]
 fn start_pgo_flusher() {
     unsafe extern "C" {
         fn __llvm_profile_write_file() -> i32;
     }
-    let started = std::thread::Builder::new().name("pgo-flush".into()).spawn(|| {
-        let _policy = larp_core::thread_policy::apply_background_thread("pgo-flush");
+    let _ = std::thread::Builder::new().name("pgo-flush".into()).spawn(|| {
         loop {
             std::thread::sleep(std::time::Duration::from_secs(30));
-            // SAFETY: -Cprofile-generate links the matching LLVM profile runtime.
+            // SAFETY: libclang_rt.profile is linked when built with -Cprofile-generate.
             let rc = unsafe { __llvm_profile_write_file() };
-            tracing::info!(rc, "pgo: flushed LLVM profile data");
-        }
-    });
-    if let Err(error) = started {
-        tracing::warn!(%error, "pgo: could not start the profile writer");
-    }
-}
-
-// The GPU callback switches between in-world work and bulk loading. Keep the
-// original thread selection until the worker returns to bulk loading.
-fn background_worker(background: bool) {
-    use larp_core::thread_policy::{BackgroundThreadPolicy, apply_background_thread};
-    thread_local! {
-        static POLICY: std::cell::RefCell<Option<BackgroundThreadPolicy>> = const { std::cell::RefCell::new(None) };
-    }
-    POLICY.with_borrow_mut(|policy| {
-        if background {
-            policy.get_or_insert_with(|| apply_background_thread("gpu worker"));
-        } else {
-            *policy = None;
+            tracing::info!(rc, "pgo: flushed llvm profile data");
         }
     });
 }
@@ -54,6 +32,8 @@ pub fn run(
     card_budget: Option<u64>,
     title_args: &[String],
 ) -> Result<()> {
+    #[cfg(feature = "pgo-flush")]
+    start_pgo_flusher();
     use std::sync::Arc;
     use larp_hle::{HleResolver, HostPolicy};
     use larp_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};
@@ -82,14 +62,13 @@ pub fn run(
         }
     }
     let images = cfg.cache_subdir("images")?;
-    larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+    let shaders = cfg.cache_subdir("shaders")?;
+    larp_hle::modules::d3d12x::use_shader_cache(shaders.clone());
+    crate::translate::install_startup_journal(shaders, crate::BUILD_ID);
     // Our replacement shaders, before the title starts.
     larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
     // DirectStorage's decoded results, beside the translations.
-    match cfg.cache_subdir("dstorage") {
-        Ok(dir) => larp_hle::modules::dstorage::use_cache(dir),
-        Err(error) => tracing::warn!(%error, "dstorage store: cache unavailable, decoding directly"),
-    }
+    larp_hle::modules::dstorage::use_cache(cfg.cache_subdir("dstorage")?);
     let image = larp_loader::load(&prepared, &images)?;
     // The title's watchdog is fed while a draw or dispatch waits for its
     // pipeline (`larp_gpu::pipeline`, "wait for every pipeline").
@@ -174,34 +153,11 @@ pub fn run(
         println!("not executing (pass --execute to start the title)");
         return Ok(());
     }
-    larp_core::thread_policy::init();
-    // Register before placement::start's legacy background callback. Priority
-    // only and disabled modes preserve the existing worker placement.
-    if larp_core::thread_policy::soft_background_enabled() {
-        larp_gpu::on_background_thread(background_worker);
-    }
-    #[cfg(feature = "pgo-flush")]
-    start_pgo_flusher();
+    larp_gpu::dlss::nr::begin_run(temp.with_file_name("nr-session.lock"), crate::BUILD_ID);
     // Host device creation (including upscaler setup) can map driver caches
     // before the title has a chance to reserve its 32-bit graphics heap.
-    larp_hle::modules::xmem::reserve_low4g_cushion();
-    #[cfg(windows)]
-    {
-        // mimalloc reads its Windows page-size options before main. Supply
-        // a dedicated arena after the low-address guest reservation instead.
-        unsafe extern "C" {
-            fn mi_manage_os_memory(
-                start: *mut std::ffi::c_void,
-                size: usize,
-                committed: bool,
-                pinned: bool,
-                zero: bool,
-                numa_node: i32,
-            ) -> bool;
-        }
-        // SAFETY: the global allocator links mimalloc v3 with this exact ABI.
-        unsafe { larp_core::large_pages::init(mi_manage_os_memory) };
-    }
+    // `main` reserved its place first of all: this is the second try.
+    larp_hle::modules::xmem::reserve_low4g_cushion().log("before device creation");
     // Issue #121 / #96: prevent Windows display sleep and screensavers while playing
     // (especially on gamepad / cutscenes where no mouse/keyboard events arrive).
     struct SleepInhibitGuard;
@@ -236,25 +192,16 @@ pub fn run(
     {
         use larp_game::prompts::Style;
         use larp_hle::modules::gameinput::mnk::{self, PromptMode};
-        let env_style = std::env::var("LARP_PROMPTS")
-            .ok()
-            .map(|s| s.trim().to_ascii_lowercase());
         enum SelectedPrompts {
             Auto,
             Fixed(Style),
             Off,
         }
-        let selected = match env_style.as_deref() {
-            Some("0" | "off" | "xbox" | "none") => SelectedPrompts::Off,
-            Some("playstation" | "ps" | "dualsense") => SelectedPrompts::Fixed(Style::PlayStation),
-            Some("keys" | "keycaps" | "keyboard" | "kb") => SelectedPrompts::Fixed(Style::KeyCaps),
-            Some("auto") => SelectedPrompts::Auto,
-            _ => match mnk::prompt_mode() {
-                PromptMode::Auto => SelectedPrompts::Auto,
-                PromptMode::Keys => SelectedPrompts::Fixed(Style::KeyCaps),
-                PromptMode::PlayStation => SelectedPrompts::Fixed(Style::PlayStation),
-                PromptMode::Xbox => SelectedPrompts::Off,
-            },
+        let selected = match PromptMode::from_env().unwrap_or_else(mnk::prompt_mode) {
+            PromptMode::Auto => SelectedPrompts::Auto,
+            PromptMode::Keys => SelectedPrompts::Fixed(Style::KeyCaps),
+            PromptMode::PlayStation => SelectedPrompts::Fixed(Style::PlayStation),
+            PromptMode::Xbox => SelectedPrompts::Off,
         };
         if mnk::enabled() {
             larp_game::prompts::use_bound_keys(mnk::bound_keys());
@@ -325,14 +272,25 @@ pub fn run(
     // Which processors title threads run on, before anything starts one.
     larp_hle::modules::placement::start();
     // The settings file before the hooks that read it.
-    larp_hle::settings::load(larp_hle::runtime::title().settings_file());
+    let settings = larp_hle::runtime::title().settings_file();
+    let evidence = crate::evidence::begin(&settings, false)?;
+    larp_hle::settings::load(settings);
     larp_loader::report_crashes();
-    if std::env::var_os("LARP_PARACHUTE_GUARD").is_some_and(|value| value == "1") {
-        if larp_loader::enable_parachute_guard(&hash, image.base()) {
-            tracing::info!("parachute mission guard enabled");
-        } else {
-            tracing::warn!("parachute mission guard unavailable for this title image");
-        }
+    // It takes one call of one mission, by its program, its place in it and its arguments: nothing else is changed.
+    if std::env::var("LARP_PARACHUTE_GUARD").is_ok_and(|v| v.trim() == "0") {
+        tracing::info!("parachute mission guard: off (LARP_PARACHUTE_GUARD=0)");
+    } else if larp_loader::enable_parachute_guard(&hash, image.base()) {
+        tracing::info!("parachute mission guard enabled");
+    } else {
+        tracing::info!("parachute mission guard unavailable for this title image");
+    }
+    // A script that asks a field of no object goes on instead of ending the title.
+    if std::env::var("LARP_SCRIPT_GUARD").is_ok_and(|v| v.trim() == "0") {
+        tracing::info!("script guard: off (LARP_SCRIPT_GUARD=0)");
+    } else if larp_loader::enable_script_guard(&hash, image.base()) {
+        tracing::info!("script guard: a field of no object reads as zero (LARP_SCRIPT_GUARD=0 turns it off)");
+    } else {
+        tracing::info!("script guard: not for this build of the title");
     }
     larp_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     larp_hle::modules::kernel::report_host_aborts();
@@ -353,36 +311,6 @@ pub fn run(
     crate::hooks::capacities(&hash, image.base());
     // SAFETY: this is the mapped image for this hash, before the title runs.
     unsafe { crate::hooks::range_allocator(&hash, image.base()) };
-    // Pool guards (larp-more-better v0.6.3, Wave 6L): more parallel-for batch
-    // contexts, the long-session record pools, the pool-full trap, and the
-    // vehicle free list's cycle/out-of-bounds checks and lock.
-    crate::jobpool::install(&hash, image.base());
-    crate::poolfix::install(&hash, image.base());
-    crate::poolfull::install(&hash, image.base());
-    crate::vehfree::install(&hash, image.base(), image.info().size_of_image as usize);
-    crate::vehlock::install();
-    // SAFETY: the mapped title image; no title thread runs yet.
-    unsafe { larp_hle::crashguard::install(&hash, image.base()) };
-    // Record-set overflow guard (larp-more-better v0.6.3): only acts on the
-    // retail build whose bytes it verifies; `LARP_RECSET_GUARD=0` disables it.
-    let known_build = larp_game::hooks::hooks(&hash).is_some();
-    // SAFETY: the mapped title image of that size; no title thread runs yet.
-    unsafe { larp_hle::recguard::install(image.base(), image.info().size_of_image as usize, known_build) };
-    // RT Ultra (larp-more-better v0.6.3): always-on Q3 ray-tracing guards plus the opt-in
-    // `LARP_RT_ULTRA`/`LARP_RT_EXPERIMENTAL` tuning. It writes retail-build globals, so only the
-    // known build gets it; there is no per-frame settings hook here, so a 250 ms thread re-applies it.
-    if known_build {
-        larp_hle::rtultra::install(image.base());
-        let started = std::thread::Builder::new().name("larp-rt-ultra".to_owned()).spawn(|| loop {
-            larp_hle::rtultra::frame();
-            std::thread::sleep(std::time::Duration::from_millis(250));
-        });
-        if let Err(error) = started {
-            tracing::warn!("RT Ultra: fallback thread did not start: {error}");
-        }
-    } else {
-        tracing::warn!("RT Ultra: skipped (not the retail build)");
-    }
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
@@ -390,19 +318,11 @@ pub fn run(
     larp_hle::mouselook::install_for(&hash, image.base());
     larp_hle::vehicle::install_for(&hash, image.base());
     larp_hle::native_actions::install_for(&hash, image.base());
-    // Task-graph join wake (`LARP_JOIN_WAKE`, `LARP_JOINWAKE_5DF640`): it
-    // compares `Job_PoolWakeWorkers` and `Job_QueuePop` byte for byte, so it
-    // goes in before the SysDependency futex detours the one and the spin
-    // fixes replace the other; at run time its wakes go through the futex.
-    // SAFETY: the mapped title image; no title thread runs yet.
-    unsafe { larp_hle::joinwake::install(&hash, image.base(), None) };
     crate::hooks::render_phases(&hash, image.base());
     crate::hooks::render_phases_create(&hash, image.base());
     crate::hooks::reflex(&hash, image.base());
-    // SysDependency worker futex (`LARP_JOB_FUTEX`, `LARP_PHASE_AWARE_SPIN`,
-    // `LARP_SYSDEP_EXACT_WAKE`, `LARP_SYSDEP_LINKED_RECHECK`).
-    crate::hooks::sysdep_futex(&hash, image.base());
     crate::hooks::global_tables(&hash, image.base());
+    crate::hooks::frame_heap_guard(&hash, image.base());
     crate::hooks::descriptor_tables(&hash, image.base());
     crate::hooks::wcheap_final(&hash, image.base());
     let rr_at_start = dlss(&hash, &image)?;
@@ -410,15 +330,33 @@ pub fn run(
     // textures, including the first water readback. Stop before spawn_main
     // with the original initialization error instead of aborting there.
     larp_gpu::require_gameplay_device().map_err(anyhow::Error::msg)?;
+    if let Some(launch) = evidence {
+        launch.device_ready()?;
+    }
+    crate::translate::activate_startup_journal(temp.with_file_name("crashes.log"))?;
     apply_denoiser_patches(&hash, image.base(), rr_at_start);
+    apply_level_patches(&hash, image.base());
     crate::hooks::view_pool_free(&hash, image.base());
+    crate::hooks::reflection_tiles(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
+    if larp_game::identify(&hash).is_some() {
+        // SAFETY: the retail image for this hash, before any title thread starts.
+        unsafe { larp_hle::beer::arm_at_boot(image.base(), rr_at_start) }.map_err(anyhow::Error::msg)?;
+    } else {
+        larp_gpu::rrraw::decline();
+    }
     crate::hooks::first_person(&hash, image.base());
     crate::hooks::turn_limit(&hash, image.base());
+    // SAFETY: this image is mapped for the original hash, before any title thread starts.
+    unsafe { crate::batch_contexts::install(&hash, image.base()) };
     crate::hooks::population(&hash, image.base());
     crate::hooks::aim_vignette(&hash, image.base());
+    // SAFETY: this image is mapped for the original hash, before any title thread starts.
+    unsafe { gi_ultra::full_reflections(&hash, image.base()) };
     crate::hooks::rain_height_range(&hash, image.base());
+    crate::hooks::install_instance_list_guard(&hash, image.base(), image.info().size_of_image as usize);
+    crate::record_room::install(&hash, image.base());
     crate::weather::install(&hash, image.base());
     crate::rain::install(&hash, image.base(), image.info().size_of_image as usize, crate::weather::installed());
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
@@ -427,9 +365,6 @@ pub fn run(
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
     crate::heap_events::heap_events(&hash, image.base());
-    // Last of the hooks: other hooks check the entry bytes of the lock and
-    // the job pop these replace (`LARP_TTAS_SPINFIX`).
-    crate::hooks::spin_fixes(&hash, image.base());
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
@@ -449,6 +384,10 @@ pub fn run(
     // A direct entry-point return bypasses the CRT exit hook. Drain before
     // the loader's atexit handler ends the other threads.
     larp_hle::modules::lifecycle::drain_saves();
+    larp_gpu::dlss::nr::clean_exit(code);
+    if code == 0 {
+        crate::evidence::end();
+    }
     println!("title exited with {code}");
     Ok(())
 }
@@ -600,6 +539,20 @@ fn apply_denoiser_patches(hash: &str, base: usize, _rr_active: bool) {
     }
     if patched > 0 {
         println!("dlss           {why}: patched {patched} title denoiser site(s)");
+    }
+}
+
+/// A quality level costs the same after another level as from the start.
+fn apply_level_patches(hash: &str, base: usize) {
+    let Some(build) = larp_game::identify(hash) else {
+        return;
+    };
+    for p in build.level_leftovers {
+        // SAFETY: checked `expect` bytes inside the mapped title image before title threads start.
+        match unsafe { larp_loader::patch(base + p.rva, p.expect, p.write) } {
+            Ok(()) => tracing::info!(patch = p.name, "quality levels: title code patched"),
+            Err(e) => tracing::warn!(patch = p.name, rva = format_args!("{:#x}", p.rva), "quality levels: patch skipped: {e}"),
+        }
     }
 }
 

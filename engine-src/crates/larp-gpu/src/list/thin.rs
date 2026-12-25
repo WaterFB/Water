@@ -42,9 +42,10 @@
 //! ours or the title's own translate them is tried and chosen while the
 //! title runs ([`adapt`]).
 //!
-//! Size translators against the frame CPU pool and yield to streaming bursts.
+//! Size translators against their own affinity and yield to streaming bursts.
 
 use super::*;
+use crate::host::{STREAM_TOPOLOGY, WorkerCpus};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -72,9 +73,9 @@ pub(crate) fn on() -> bool {
     *ON.get_or_init(|| {
         let asked = std::env::var("LARP_DEFER_LISTS").ok().map(|v| v.trim().to_ascii_lowercase());
         let auto = asked.as_deref() == Some("auto");
-        // Default OFF in the Water port build (Trial 27): deferred lists left
-        // dense-area frames waiting on the translating threads. Enable with
-        // `LARP_DEFER_LISTS=1` / `auto`.
+        // Off unless asked for. VODKA has it on by default; Tequila found that the
+        // waits on the translating threads were behind most of its streaming
+        // hitches (7c561ccd), and the lists written down hold more memory.
         let enabled = matches!(asked.as_deref(), Some("1" | "on" | "true" | "yes" | "auto"));
         if !enabled {
             return false;
@@ -92,7 +93,6 @@ pub(crate) fn on() -> bool {
 }
 
 mod adapt;
-mod cores;
 mod trace;
 use trace::RecordingTrace;
 
@@ -128,7 +128,7 @@ pub(crate) fn frame(now: std::time::Instant) {
             score_ours_over_titles = format_args!("{:.3}", v.ratio),
             "deferred lists (auto): {} translate for the next {} s",
             if v.defer { "threads of ours" } else { "the title's threads" },
-            adapt::HOLD.as_secs(),
+            v.pause().as_secs(),
         );
     }
 }
@@ -176,7 +176,7 @@ fn release_refs(refs: impl IntoIterator<Item = usize>) {
 
 static EMPTY_LISTS_ELIDED: AtomicU64 = AtomicU64::new(0);
 
-/// Title lists closed with only pure state recorded, never translated.
+#[allow(dead_code)] // Available to the host's telemetry.
 pub(crate) fn empty_lists_elided() -> u64 {
     EMPTY_LISTS_ELIDED.load(Relaxed)
 }
@@ -247,6 +247,9 @@ pub(super) struct Front {
     has_work: bool,
     /// Even a state-only prefix can have external work recorded on its back.
     handed_any: bool,
+    /// The words not handed over yet begin with an evaluate that waits for
+    /// the submission ([`defer_rr_evaluate`]), and are kept until then.
+    deferred_rr: bool,
     closed: bool,
     submitted: bool,
     /// Blocks [`allocate_upload`] handed out while nothing was recorded (the
@@ -300,9 +303,16 @@ impl Front {
             if op == UPLOAD {
                 // SAFETY: allocate_upload records each owned box exactly once.
                 unsafe { drop(Box::from_raw(args[0] as *mut Upload)) };
+            } else if op == COPY_TEXTURE_SNAPSHOT {
+                // SAFETY: copy_texture_region records each owned snapshot once.
+                unsafe { drop(Box::from_raw(args[0] as *mut HairCopySnapshot)) };
+            } else if op == RR_EVALUATE {
+                // SAFETY: defer_rr_evaluate records each owned call once.
+                unsafe { drop(Box::from_raw(args[0] as *mut RrEvaluate)) };
             }
         }
         self.words.clear();
+        self.deferred_rr = false;
         self.clear_refs();
     }
 
@@ -320,17 +330,19 @@ impl Front {
         self.closed = false;
         self.submitted = false;
         self.retain(pipeline);
-        self.put(RESET, &[pipeline as u64]);
+        self.put([RESET, pipeline as u64]);
     }
 
     #[inline]
-    fn put(&mut self, op: u64, args: &[u64]) {
+    fn put<const N: usize>(&mut self, mut command: [u64; N]) {
+        const { assert!(N > 0) }
         if self.closed || self.recording.is_none() {
             return;
         }
-        self.has_work |= !is_pure_state_op(op);
-        self.words.push(op | (args.len() as u64) << 16);
-        self.words.extend_from_slice(args);
+        self.has_work |= !is_pure_state_op(command[0]);
+        // Include the header in the same append. Only the following words count as arguments.
+        command[0] |= (N as u64 - 1) << 16;
+        self.words.extend_from_slice(&command);
         if self.words.len() >= chunk() {
             self.hand_over();
         }
@@ -362,7 +374,7 @@ impl Front {
 
     fn hand_over(&mut self) {
         let Some(recording) = &self.recording else { return };
-        if self.words.is_empty() {
+        if self.words.is_empty() || self.deferred_rr {
             return;
         }
         // Closed fronts will not record again until `begin()`; leave them empty
@@ -420,12 +432,8 @@ impl Front {
         }
         self.closed = true;
         let Some(recording) = &self.recording else { return };
-        // Empty state-only lists (VODKA v0.7.7 `b96831a` B5, GPL-3.0-or-later):
-        // nothing recorded could be seen outside the list and no chunk left
-        // the front, so no list of ours is made, translated, reset or closed;
-        // [`submitted`] leaves the null back out. RESET can emit a timestamp
-        // even before the first title command. Decide before appending
-        // CLOSE, which could itself fill the chunk.
+        // RESET can emit a timestamp even before the first title command.
+        // Decide before appending CLOSE, which could itself fill the chunk.
         if !self.has_work && !self.handed_any && !larp_tracy::ON && !crate::cardzones::times() {
             recording.mark_empty_done();
             give_back_to([std::mem::take(&mut self.words)], &WORDS);
@@ -436,7 +444,20 @@ impl Front {
         // Zero arguments. Hand over once, without taking a replacement buffer.
         self.words.push(CLOSE);
         self.hand_over();
-        self.clear_refs();
+        // (What waits for the submission still names them.)
+        if !self.deferred_rr {
+            self.clear_refs();
+        }
+    }
+
+    /// Hands over what [`defer_rr_evaluate`] kept.
+    fn release_rr(&mut self) {
+        if std::mem::take(&mut self.deferred_rr) {
+            self.hand_over();
+            if self.closed {
+                self.clear_refs();
+            }
+        }
     }
 }
 
@@ -568,29 +589,9 @@ static READY: Mutex<ReadyQueue> = Mutex::new(ReadyQueue::new());
 static WORK: Condvar = Condvar::new();
 
 // Ordinary hand-offs stay FIFO. When a blocking submission is waiting, a worker
-// draining a non-required background list yields at the next quantum boundary
-// (4 chunks by default) so required work never waits behind a full recording.
-// `LARP_THIN_QUANTUM=N` (1..=64) sets the chunk count instead.
-//
-// The quantum is not a per-chunk `READY` lock: the check short-circuits unless
-// a submission is waiting (`SUBMITTING != 0`) and the list being translated is
-// background work (not `required`, no waiter), and even then it only
-// `try_lock`s `READY` (never blocks) and scans a queue of at most a few dozen
-// entries. Required lists, which are the submitter's critical path, never take
-// this branch.
-const WORKER_QUANTUM: usize = 4;
-
-fn parse_quantum(asked: Option<&str>) -> usize {
-    asked
-        .and_then(|raw| raw.trim().parse::<usize>().ok())
-        .filter(|n| (1..=64).contains(n))
-        .unwrap_or(WORKER_QUANTUM)
-}
-
-fn worker_quantum() -> usize {
-    static QUANTUM: OnceLock<usize> = OnceLock::new();
-    *QUANTUM.get_or_init(|| parse_quantum(std::env::var("LARP_THIN_QUANTUM").ok().as_deref()))
-}
+// draining a non-required background list yields at the very next chunk boundary
+// (1 chunk) so required work never waits behind multi-chunk future-frame lists.
+const WORKER_QUANTUM: usize = 1;
 static SUBMITTING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 fn default_on_flag(asked: Option<&str>) -> bool {
@@ -617,6 +618,7 @@ enum Pressure {
     Calm = 0,
     Active = 1,
     Critical = 2,
+    BoostOnly = 3,
 }
 
 fn can_shed(logical: usize, physical: usize, background: usize) -> bool {
@@ -661,9 +663,18 @@ fn stream() -> Arc<StreamPressure> {
 // shedding + worker capping retaining ~400 MB extra RT/Bind VRAM and costing
 // 3-4% city FPS, while default off delivers +7.15% fast-drive FPS and -41%
 // severe hitches from the rest of the #1896 fixes.
-fn stream_enabled() -> bool {
+fn legacy_stream_shed() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| opt_in_flag(std::env::var("LARP_THIN_STREAM_YIELD").ok().as_deref()))
+}
+
+fn streaming_boost_cap() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| default_on_flag(std::env::var("LARP_THIN_BOOST_CAP_STREAMING").ok().as_deref()))
+}
+
+fn stream_enabled() -> bool {
+    legacy_stream_shed() || streaming_boost_cap()
 }
 
 fn stream_ms(at: std::time::Instant) -> u64 {
@@ -681,8 +692,8 @@ impl StreamPressure {
 
     // Re-evaluate on reads as well as writes: a staging stall ages even when
     // no worker is running, and an empty queue has no later event to clear it.
-    fn sample(&self, now: u64, enabled: bool, shed: bool) -> Pressure {
-        if !enabled || !shed {
+    fn sample(&self, now: u64, legacy: bool, cap: bool) -> Pressure {
+        if !legacy && !cap {
             return Pressure::Calm;
         }
         let mut old = self.state.load(Acquire);
@@ -696,7 +707,16 @@ impl StreamPressure {
             let active = waiting >= 4 || age >= 12 || detiles >= 8;
             let quiet = waiting < 2 && age < 8 && detiles < 4;
             let deadline = old >> 2;
-            let (level, until) = if critical {
+            let (level, until) = if !legacy {
+                // Never enter Active/Critical on the priority-only path.
+                if age >= 15 || waiting >= 8 || detiles >= 12 {
+                    (Pressure::BoostOnly, 0)
+                } else if old != 0 && (deadline == 0 || now < deadline) {
+                    (Pressure::BoostOnly, if deadline == 0 { now + 50 } else { deadline })
+                } else {
+                    (Pressure::Calm, 0)
+                }
+            } else if critical {
                 (Pressure::Critical, 0)
             } else if old & 3 == 2 && (age >= 15 || waiting >= 4 || detiles >= 4) {
                 (Pressure::Critical, 0)
@@ -730,11 +750,12 @@ impl StreamPressure {
         if self.state.load(Acquire) == 0 && self.reads.load(Acquire) == 0 && self.detiles.load(Acquire) < 8 {
             return Pressure::Calm;
         }
-        // Gate all three consumers together: admission, chunk yields and
-        // boost limits. Check the placement hint even if it arrived late.
-        let (physical, background) = TOPOLOGY.get().copied().unwrap_or_default();
-        let shed = can_shed(frame_threads(), physical, background);
-        self.sample(stream_ms(std::time::Instant::now()), stream_enabled(), shed)
+        let (physical, background) = STREAM_TOPOLOGY.get().copied().unwrap_or_default();
+        let logical = translator_logical();
+        if !can_shed(logical, physical, background) {
+            return Pressure::Calm;
+        }
+        self.sample(stream_ms(std::time::Instant::now()), legacy_stream_shed(), logical <= 12 && streaming_boost_cap())
     }
 }
 
@@ -745,15 +766,15 @@ fn stream_pressure() -> Pressure {
 
 /// Called with the DirectStorage scheduler locked. Never acquire READY or
 /// initialize the device here. Keep the timestamp so queue age keeps advancing.
-/// Returns the same feature switch for the reader's urgent boost.
+/// Publication is shared, but the return value still controls only the
+/// legacy reader boost. DirectStorage owns its independent priority policy.
 pub fn update_dstorage_pressure(waiting: usize, oldest: Option<std::time::Instant>, urgent: bool) -> bool {
-    let enabled = stream_enabled();
-    if enabled {
+    if stream_enabled() {
         let bus = stream();
         bus.publish(waiting, oldest.map_or(0, stream_ms), urgent);
         bus.pressure();
     }
-    enabled
+    legacy_stream_shed()
 }
 
 /// A zero-sized queue entry marker. Dequeue and queue destruction both
@@ -766,7 +787,7 @@ pub(crate) struct DetileQueued {
 impl DetileQueued {
     pub(crate) fn new() -> Self {
         let bus = stream();
-        if stream_enabled() && matches!(bus.detiles.fetch_add(1, AcqRel), 0 | 3 | 7 | 23) {
+        if stream_enabled() && matches!(bus.detiles.fetch_add(1, AcqRel), 0 | 3 | 7 | 11 | 23) {
             bus.pressure();
         }
         Self {
@@ -782,7 +803,7 @@ impl Drop for DetileQueued {
         let bus = &self.bus;
         #[cfg(not(test))]
         let bus = stream();
-        if stream_enabled() && matches!(bus.detiles.fetch_sub(1, AcqRel), 1 | 4 | 8 | 24) {
+        if stream_enabled() && matches!(bus.detiles.fetch_sub(1, AcqRel), 1 | 4 | 8 | 12 | 24) {
             bus.pressure();
         }
     }
@@ -790,7 +811,9 @@ impl Drop for DetileQueued {
 
 fn early_priority() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| opt_in_flag(std::env::var("LARP_THIN_EARLY_PRIORITY").ok().as_deref()))
+    *ENABLED.get_or_init(|| {
+        default_on_flag(std::env::var("LARP_THIN_EARLY_PRIORITY").ok().as_deref())
+    })
 }
 
 struct Submission;
@@ -845,14 +868,14 @@ fn handoff(
 }
 
 /// Translator priority policy (`LARP_THIN_PRIORITY`):
-/// - `Demand` (`demand` / `auto`): steady-state `NORMAL` (0) so idle or
+/// - `Demand` (default / `demand` / `auto`): steady-state `NORMAL` (0) so idle or
 ///   background list translation never preempts title job/recording threads on busy
 ///   6C/8C CPUs (#2091), with instant priority inheritance to `ABOVE_NORMAL` (+1)
 ///   only while translating a `required` recording for a blocked submission (or a
 ///   recording a waiter is actively blocked on).
 /// - `Normal` (`0` / `normal` / `off`): strictly `NORMAL` (0) at all times.
 /// - `NormalUnthrottled` (`normal-unthrottled`): normal priority with the default power request.
-/// - `AboveNormal` (default / `1` / `on` / `above` / `always`): `ABOVE_NORMAL` (+1) for all chunks within the streaming cap.
+/// - `AboveNormal` (`1` / `on` / `above` / `always`): `ABOVE_NORMAL` (+1) for all chunks within the streaming cap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PriorityMode {
     Normal,
@@ -870,7 +893,6 @@ impl PriorityMode {
                 | "ALWAYS",
             ) => Self::AboveNormal,
             Some(s) if s.eq_ignore_ascii_case("normal-unthrottled") => Self::NormalUnthrottled,
-            None => Self::AboveNormal,
             _ => Self::Demand,
         }
     }
@@ -1149,6 +1171,17 @@ impl Drop for OwnerGuard<'_> {
 
 static BOOSTED_WORKERS: AtomicUsize = AtomicUsize::new(0);
 static ACTIVE_WORKERS: AtomicUsize = AtomicUsize::new(0);
+// A failed spawn (or an exiting worker) must not prevent Submit from
+// draining the queue, even if no translators could be started.
+static LIVE_WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+struct WorkerLifetime;
+
+impl Drop for WorkerLifetime {
+    fn drop(&mut self) {
+        LIVE_WORKERS.fetch_sub(1, Release);
+    }
+}
 
 fn claim_excess(count: &AtomicUsize, limit: usize) -> bool {
     count.fetch_update(AcqRel, Acquire, |n| (n > limit).then(|| n - 1)).is_ok()
@@ -1185,25 +1218,34 @@ impl Drop for ActiveWorker {
 }
 
 fn background_limit(n: usize, pressure: Pressure) -> usize {
-    if pressure == Pressure::Calm { n } else { (n / 2).clamp(1, 3) }
+    if matches!(pressure, Pressure::Active | Pressure::Critical) { (n / 2).clamp(1, 3) } else { n }
 }
 
 fn boost_cap(logical: usize, n: usize, pressure: Pressure) -> usize {
-    if pressure == Pressure::Calm { n } else {
-        (logical / 2).saturating_sub(1).clamp(1, n)
+    match pressure {
+        Pressure::Calm => n,
+        // Small pools and explicit one-worker overrides still need one donor.
+        Pressure::BoostOnly => (logical / 2).saturating_sub(2).max(2).min(n.saturating_sub(1).max(1)),
+        Pressure::Active | Pressure::Critical => (logical / 2).saturating_sub(1).clamp(1, n),
     }
 }
 
-fn frame_threads() -> usize {
+fn translator_logical_for(cpus: WorkerCpus, fast_cores: bool) -> usize {
+    if fast_cores { cpus.frame } else { cpus.unbound }
+}
+
+// Keep pool sizing and priority donations on the same budget as the workers
+// spawned in start(). Only LARP_THIN_CORES=fast/pcores binds them.
+fn translator_logical() -> usize {
     static LOGICAL: OnceLock<usize> = OnceLock::new();
-    *LOGICAL.get_or_init(crate::host::effective_frame_threads)
+    *LOGICAL.get_or_init(|| translator_logical_for(WorkerCpus::current(), fast_cores_enabled()))
 }
 
 fn boost_limit(pressure: Pressure, blocked: bool) -> usize {
     if pressure == Pressure::Calm {
         return threads();
     }
-    let logical = frame_threads();
+    let logical = translator_logical();
     // Reserve one donation for the list the submitter actually sleeps on.
     boost_cap(logical, threads(), pressure) - usize::from(!blocked)
 }
@@ -1233,19 +1275,11 @@ fn boost_owner(rec: &Recording, blocked: bool) {
     }
 }
 
-/// Wakes `wake_count` idle workers: one `notify_one` each, never
-/// `notify_all`. The count is at most the idle workers seen under [`READY`]
-/// (`promote_pending`), so each wake lands on a distinct parked worker (a
-/// woken one no longer waits); waking every idle worker for two promoted
-/// lists made the rest re-lock `READY`, find nothing and park again: a
-/// thundering herd on the submitter's critical path.
 fn wake_workers(wake_count: usize) {
-    wake_with(wake_count, || WORK.notify_one());
-}
-
-fn wake_with(wake_count: usize, mut notify_one: impl FnMut()) {
-    for _ in 0..wake_count {
-        notify_one();
+    if wake_count > 1 {
+        WORK.notify_all();
+    } else if wake_count == 1 {
+        WORK.notify_one();
     }
 }
 
@@ -1264,14 +1298,15 @@ fn trace_us() -> u64 {
 
 
 /// Maximum cached back-lists per host list type (`[0]` direct, `[1]` compute):
-/// `BACKS_MOST * 2 <= 384` total (NOT Whiskey's 512) so idle lists never hoard
-/// much `Pool::Bind` / allocator VRAM. At 48 an ADS burst (180-225 lists a
-/// frame) dropped the lists past 48 at the frame's end and made them again
-/// next frame: `CreateCommandList` + `CreateCommandAllocator` on the
-/// translating threads in the middle of the burst. 192 covers a frame's lists.
-fn backs_most() -> usize {
-    (std::thread::available_parallelism().map_or(16, |n| n.get()) * 12).clamp(48, 192)
-}
+/// `BACKS_MOST * 2 <= 96` total (NOT Whiskey's 512) so idle lists never hoard
+/// `Pool::Bind` / allocator VRAM.
+const BACKS_MOST: usize = 48;
+
+/// Shells that hold nothing at all (no host list, a cleared draw state) are
+/// kept past [`BACKS_MOST`]: gameplay records well over a hundred lists a
+/// frame, and each one thrown away is a draw state built again on a
+/// translator. They pin neither card memory nor title resources.
+const BACKS_PRISTINE_MOST: usize = 160;
 
 /// Lists of ours no recording uses, split by host command list type:
 /// `[0]` direct, `[1]` compute (`kind == 2`).
@@ -1284,6 +1319,9 @@ pub(crate) struct Recording {
     inner: Mutex<Inner>,
     /// Translated to its end.
     done: AtomicBool,
+    /// A translated memory wait already guarantees a queue cut. The
+    /// submitter may use this bit, never the still-open back itself.
+    cut: AtomicBool,
     /// Set before submission closes this recording. A reset gets a fresh one.
     required: AtomicBool,
     /// Number of threads currently waiting on [`Self::moved`]; avoids calling
@@ -1303,29 +1341,30 @@ pub(crate) struct Recording {
     /// Packed `(slot + 1) | (epoch << 8)` of the worker currently translating
     /// this recording (0 when none), for instant priority inheritance.
     owner: AtomicU64,
-    /// A submitter sleeping on this recording asks for it
-    /// (`LARP_THIN_TAKEOVER`): its thread of ours gives it up at the next
-    /// chunk ([`Inner::yielded`]) when [`cores::TakeoverMode::give`] says so.
-    takeover: AtomicBool,
-    /// A thread of ours translates it on one of a hybrid host's slower
-    /// cores, or gave it up to a submitter ([`Inner::yielded`]) and nobody
-    /// has taken it yet: the submitter asks for it before one on a fast core
-    /// ([`takeover_target`]).
-    running_slow: AtomicBool,
+    /// When the title called for it to run ([`Called`]); none in a run without raw reflections.
+    called: Option<Called>,
 }
 
-/// Clears [`Recording::running_slow`] when a run of it ends, unless the run
-/// gave it up to a submitter (`keep`).
-struct SlowMark<'a> {
-    flag: &'a AtomicBool,
-    keep: bool,
+/// When the title handed a recording to a queue, counted over all of them; 0 as long as it has not.
+/// Of two on one queue the lower one's list runs first, whichever is translated first.
+pub(crate) type Called = Arc<AtomicU64>;
+
+static CALLS: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    /// [`Recording::called`] of what this thread is translating.
+    static TRANSLATING: std::cell::RefCell<Option<Called>> = const { std::cell::RefCell::new(None) };
 }
 
-impl Drop for SlowMark<'_> {
-    fn drop(&mut self) {
-        if !self.keep {
-            self.flag.store(false, Release);
-        }
+/// Of the recording this thread is translating, if it is at one.
+pub(crate) fn translating() -> Option<Called> {
+    TRANSLATING.with_borrow(Clone::clone)
+}
+
+fn call(recording: &Recording) {
+    if let Some(called) = &recording.called {
+        // (One that is handed over twice has run by its first time.)
+        let _ = called.compare_exchange(0, CALLS.fetch_add(1, AcqRel) + 1, AcqRel, Acquire);
     }
 }
 
@@ -1348,10 +1387,6 @@ struct Inner {
     progress_waiters: usize,
     /// That list was closed by the stream.
     closed: bool,
-    /// Its thread of ours gave it up to the submitter that asked for it
-    /// ([`Recording::takeover`]). It stays `scheduled` (no one else queues
-    /// it); whoever clears this translates the rest.
-    yielded: bool,
 }
 
 impl Inner {
@@ -1377,17 +1412,6 @@ impl Inner {
 
     fn has_pending(&self) -> bool {
         self.finished < self.chunks.len()
-    }
-
-    /// Chunks handed over and not yet taken to translate.
-    fn pending_chunks(&self) -> usize {
-        self.chunks.len().saturating_sub(self.finished)
-    }
-
-    /// Takes a recording its thread gave up ([`Self::yielded`]); the caller
-    /// translates the rest.
-    fn take_yielded(&mut self) -> bool {
-        std::mem::take(&mut self.yielded)
     }
 
     /// The one scheduled translator takes a chunk out while the front can
@@ -1436,6 +1460,7 @@ impl Recording {
                 ..Inner::default()
             }),
             done: AtomicBool::new(false),
+            cut: AtomicBool::new(false),
             required: AtomicBool::new(false),
             waiters: std::sync::atomic::AtomicU32::new(0),
             back_ptr: std::sync::atomic::AtomicUsize::new(0),
@@ -1446,8 +1471,7 @@ impl Recording {
             handed_words: AtomicU64::new(0),
             translated_words: AtomicU64::new(0),
             owner: AtomicU64::new(0),
-            takeover: AtomicBool::new(false),
-            running_slow: AtomicBool::new(false),
+            called: crate::rrraw::ever_armed().then(Called::default),
         }
     }
 
@@ -1465,6 +1489,17 @@ impl Recording {
 
     fn done(&self) -> bool {
         self.done.load(Acquire)
+    }
+
+    fn publish_cut(&self) {
+        // Pair with the check under inner just before parking.
+        let inner = held(&self.inner);
+        self.cut.store(true, Release);
+        let wake = self.waiters.load(Acquire) != 0;
+        drop(inner);
+        if wake {
+            self.moved.notify_all();
+        }
     }
 
     /// No chunk escaped the front. A null back is omitted by submitted().
@@ -1516,17 +1551,10 @@ impl Recording {
                 self.run_guarded();
                 continue;
             }
-            boost_owner(self, true);
-            let mut inner = held(&self.inner);
+            let inner = held(&self.inner);
             let finished = if whole { self.done() } else { self.translated.load(Acquire) >= target };
             if finished {
                 return;
-            }
-            // Its thread gave it up to a submitter that has not taken it yet.
-            if inner.take_yielded() {
-                drop(inner);
-                self.run_guarded();
-                continue;
             }
             // A claim can race the worker that takes the next chunk.
             self.wait_for_change(inner, whole, std::time::Duration::from_millis(2));
@@ -1593,12 +1621,6 @@ impl Recording {
             WORKER_SLOTS[s].boost_if_epoch(ep, true, false);
         }
 
-        // A thread of ours marks where it runs (a submitter that asks for a
-        // list prefers one on a slower core); an inline caller is where the
-        // submitter is, so marks none.
-        self.running_slow.store(worker && on_slow_core(), Release);
-        let mut slow_mark = SlowMark { flag: &self.running_slow, keep: false };
-
         let by_size = largest_first();
         let mut completed = 0usize;
         let mut prev: Option<(Vec<u64>, bool)> = None;
@@ -1644,13 +1666,6 @@ impl Recording {
                         (next_chunk?, false, false)
                     } else {
                         completed += 1;
-                        // The OS may have moved this thread between chunks.
-                        if worker {
-                            let slow = on_slow_core();
-                            if slow != self.running_slow.load(Relaxed) {
-                                self.running_slow.store(slow, Release);
-                            }
-                        }
                         // When a burst starts mid-recording, return excess
                         // background work at a chunk boundary. Keep scheduled
                         // set and never surrender a recording with a waiter.
@@ -1663,13 +1678,16 @@ impl Recording {
                                 && let Ok(mut ready) = READY.try_lock()
                                 && active.yield_excess(limit)
                             {
+                                if let Some(t) = inner.trace_mut() {
+                                    t.queued = Some(std::time::Instant::now());
+                                }
                                 ready.queue.push_back(self.clone());
                                 return None;
                             }
                         }
                         if worker
                             && SUBMITTING.load(Acquire) != 0
-                            && completed.is_multiple_of(worker_quantum())
+                            && completed.is_multiple_of(WORKER_QUANTUM)
                             && !self.required.load(Acquire)
                             && inner.has_pending()
                             && !wake
@@ -1683,26 +1701,6 @@ impl Recording {
                                 t.handoffs += 1;
                             }
                             return Some(next);
-                        }
-                        // A submitter sleeps on this list and runs on a better
-                        // core than this thread: give it the rest.
-                        if worker
-                            && self.takeover.load(Acquire)
-                            && inner.pending_chunks() >= TAKEOVER_MIN_CHUNKS
-                            && give_takeover()
-                        {
-                            inner.yielded = true;
-                            // Given up and not taken yet: the submitter looks
-                            // for it first.
-                            self.running_slow.store(true, Release);
-                            slow_mark.keep = true;
-                            if let Some(t) = inner.trace_mut() {
-                                t.queued = Some(std::time::Instant::now());
-                                t.handoffs += 1;
-                            }
-                            drop(inner);
-                            self.moved.notify_all();
-                            return None;
                         }
                         let next_chunk = inner.next_chunk();
                         if next_chunk.is_none() {
@@ -1764,7 +1762,7 @@ impl Recording {
             }
             // (A global table is read under [`reading`], at each draw.)
             let start = tracing.then(trace::Start::now);
-            let (calls, closed) = translate(back, &chunk, &self.abandoned);
+            let (calls, closed) = translate(back, &chunk, self);
             if let Some(start) = start {
                 timing = Some(start.finish(calls, closed, worker));
             }
@@ -1775,6 +1773,16 @@ impl Recording {
 
 impl Drop for Recording {
     fn drop(&mut self) {
+        self.retire_back(&BACKS);
+        // A partial recording can still refer to its words while close flushes it.
+        let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
+        give_back(inner.take_all());
+        release_refs(inner.refs.drain(..));
+    }
+}
+
+impl Recording {
+    fn retire_back(&mut self, pools: &[Mutex<Vec<usize>>; 2]) {
         let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
         if inner.back != 0 {
             // FG inputs are keyed by the translated back, never the front.
@@ -1782,47 +1790,29 @@ impl Drop for Recording {
             // elided. Retire abandoned inputs before pooling that back.
             if *self.abandoned.get_mut() {
                 crate::dlssfg::discard_recording(inner.back as This);
-                // SAFETY: the last owner has exclusive access to the back
-                // until it is returned to the pool below.
-                unsafe { super::recording(inner.back as This) }.discard_hudless();
             }
             if !inner.closed {
                 // Left in the middle.
                 super::close(inner.back as This);
             }
+            let most = if super::release_back(inner.back as This) { BACKS_PRISTINE_MOST } else { BACKS_MOST };
             let pool = usize::from(compute_for(self.kind));
             let keep = {
-                let mut backs = held(&BACKS[pool]);
-                (backs.len() < backs_most()).then(|| backs.push(inner.back)).is_some()
+                let mut backs = held(&pools[pool]);
+                (backs.len() < most).then(|| backs.push(inner.back)).is_some()
             };
             if !keep {
                 // SAFETY: `back_list` made it with `Box::into_raw`; nobody uses it.
                 unsafe { drop(Box::from_raw(inner.back as *mut List)) };
             }
-        }
-        // A partial recording can still refer to its words while close flushes it.
-        give_back(inner.take_all());
-        let refs = std::mem::take(&mut inner.refs);
-        if !refs.is_empty() {
-            release_refs(refs);
+            inner.back = 0;
         }
     }
 }
 
-/// A list of ours, closed (opened by its stream's first call, a reset).
-/// One kept is taken only if its host list is of the type `kind`'s queue
-/// takes ([`compute_for`]).
+/// Cached shells have no host. RESET will acquire one on the translator.
 fn back_list(kind: u32) -> This {
-    let compute = compute_for(kind);
-    let kept = {
-        let mut backs = held(&BACKS[usize::from(compute)]);
-        let at = backs.iter().rposition(|&back| {
-            // SAFETY: a list of ours nobody uses.
-            let list = unsafe { super::recording(back as This) };
-            list.host.as_ref().is_some_and(|host| host.compute == compute)
-        });
-        at.map(|at| backs.swap_remove(at))
-    };
+    let kept = held(&BACKS[usize::from(compute_for(kind))]).pop();
     if let Some(back) = kept {
         // SAFETY: a list of ours nobody uses.
         unsafe { (*(back as *mut List)).kind = kind };
@@ -1836,136 +1826,30 @@ thread_local! {
     static TRANSLATOR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-fn cores_mode() -> cores::CoresMode {
-    static MODE: OnceLock<cores::CoresMode> = OnceLock::new();
-    *MODE.get_or_init(|| cores::CoresMode::parse(std::env::var("LARP_THIN_CORES").ok().as_deref()))
-}
-
-/// Whether the translators are bound beside the title's threads
-/// (`LARP_THIN_CORES=all|fast|auto`, [`cores::CoresMode`]). `auto` (the
-/// default) binds them on hybrid hosts with a bound pool of at least 16 fast
-/// processors (8 P-cores), where they otherwise land on idle E-cores and the
-/// submitter waits on the slower core for the largest list's serial tail.
 fn fast_cores_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
-        let available = std::thread::available_parallelism().map_or(8, |n| n.get());
-        let pool = crate::host::effective_frame_threads();
-        let bound = (pool < available).then_some(pool);
-        let hybrid = cores::classes().is_some_and(|c| c.hybrid());
-        cores_mode().fast(hybrid, bound)
+        matches!(
+            std::env::var("LARP_THIN_CORES").ok().as_deref().map(str::trim),
+            Some("1" | "fast" | "pcores" | "FAST" | "PCORES")
+        )
     })
 }
-
-fn takeover_mode() -> cores::TakeoverMode {
-    static MODE: OnceLock<cores::TakeoverMode> = OnceLock::new();
-    *MODE.get_or_init(|| cores::TakeoverMode::parse(std::env::var("LARP_THIN_TAKEOVER").ok().as_deref()))
-}
-
-/// Pending chunks a list must still have for its thread to give it to a
-/// waiting submitter: fewer finish sooner where they are than the wake and
-/// cache warm-up of a switch costs.
-const TAKEOVER_MIN_CHUNKS: usize = 3;
-
-/// Whether a submitter asks for a list a thread of ours translates on a
-/// slower core before the first of the batch (`LARP_THIN_TAKEOVER_SLOW`, on
-/// unless `0`, `off`, `false` or `no`).
-fn takeover_slow_first() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        !std::env::var("LARP_THIN_TAKEOVER_SLOW")
-            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
-    })
-}
-
-/// The recording a submitter asks for among `pending` (in batch order, the
-/// first the largest). The one `asked` for last while it is still on a
-/// slower core or given up (moving away from it would strand it unasked);
-/// else the first on a slower core or given up
-/// ([`Recording::running_slow`]): its tail is the batch's slowest, and on a
-/// fast core it is not worth the switch; else `asked` while not done (no
-/// churn); else the first.
-fn takeover_target<'a>(pending: &'a [Arc<Recording>], asked: Option<&'a Arc<Recording>>) -> &'a Arc<Recording> {
-    let asked = asked.filter(|a| !a.done());
-    if let Some(a) = asked
-        && a.running_slow.load(Acquire)
-    {
-        return a;
-    }
-    pending
-        .iter()
-        .find(|r| r.running_slow.load(Acquire))
-        .or(asked)
-        .unwrap_or(&pending[0])
-}
-
-#[cfg(test)]
-thread_local! {
-    /// Tests decide where the calling thread runs.
-    static SLOW_CORE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-}
-
-fn on_slow_core() -> bool {
-    #[cfg(test)]
-    if let Some(slow) = SLOW_CORE.get() {
-        return slow;
-    }
-    cores::on_slow_core()
-}
-
-/// Whether this submitter, about to sleep on a list a thread of ours
-/// translates, asks for it instead ([`cores::TakeoverMode::ask`]).
-fn ask_takeover() -> bool {
-    let mode = takeover_mode();
-    #[cfg(test)]
-    if SLOW_CORE.get().is_some() {
-        return mode.ask(true, on_slow_core());
-    }
-    mode.ask(hybrid_host(), on_slow_core())
-}
-
-fn hybrid_host() -> bool {
-    static HYBRID: OnceLock<bool> = OnceLock::new();
-    *HYBRID.get_or_init(|| cores::classes().is_some_and(|c| c.hybrid()))
-}
-
-/// On a host whose cores are all alike (a 9800X3D) `auto` never moves a list
-/// for speed, but a submitter left with one list to wait for (the batch's
-/// serial tail) still asks for it: it would otherwise sleep in condvar waits
-/// while that list's thread (often descheduled behind the title's busiest
-/// threads) finishes it. The thread gives it up at its next chunk and is free
-/// for the next frame's lists; the submitter runs the rest inline to the end,
-/// so a list moves at most once (no ping-pong). `LARP_THIN_TAKEOVER=0` keeps
-/// it off.
-fn alike_cores_tail(mode: cores::TakeoverMode, hybrid: bool, pending: usize) -> bool {
-    mode == cores::TakeoverMode::Auto && !hybrid && pending == 1
-}
-
-/// Whether a thread of ours asked for its list gives it up
-/// ([`cores::TakeoverMode::give`], and on alike cores [`alike_cores_tail`]).
-fn give_takeover() -> bool {
-    let mode = takeover_mode();
-    // (Tests decide the cores; the host's kind is left out of them.)
-    if cfg!(test) {
-        return mode.give(on_slow_core());
-    }
-    // The flag a submitter sets is only set on alike cores for its last
-    // list ([`alike_cores_tail`] with its pending count), so give it up.
-    mode.give(on_slow_core()) || alike_cores_tail(mode, hybrid_host(), 1)
-}
-
-static TOPOLOGY: OnceLock<(usize, usize)> = OnceLock::new();
 
 /// Called by thread placement before the first title list.
 pub fn set_stream_topology(physical: usize, background: usize) {
-    let _ = TOPOLOGY.set((physical, background));
+    let _ = STREAM_TOPOLOGY.set((physical, background));
 }
 
-fn threads_for(logical: usize, _physical: usize, explicit: Option<usize>) -> usize {
+fn threads_for(logical: usize, physical: usize, explicit: Option<usize>) -> usize {
     if let Some(n) = explicit.filter(|&n| n != 0) {
         n.min(MOST_THREADS)
+    } else if logical <= 6 || (1..=4).contains(&physical) {
+        2
+    } else if logical <= 8 {
+        3
     } else {
-        (logical / 2).clamp(2, 8)
+        (logical / 2).min(8)
     }
 }
 
@@ -1973,7 +1857,7 @@ fn threads() -> usize {
     static COUNT: OnceLock<usize> = OnceLock::new();
     *COUNT.get_or_init(|| {
         let explicit = std::env::var("LARP_THIN_THREADS").ok().and_then(|s| s.trim().parse().ok());
-        threads_for(crate::host::effective_frame_threads(), TOPOLOGY.get().map_or(0, |t| t.0), explicit)
+        threads_for(translator_logical(), STREAM_TOPOLOGY.get().map_or(0, |t| t.0), explicit)
     })
 }
 
@@ -1992,7 +1876,10 @@ fn start() {
     let fast_cores = fast_cores_enabled();
     let by_size = largest_first();
     for i in 0..n {
+        LIVE_WORKERS.fetch_add(1, AcqRel);
+        let lifetime = WorkerLifetime;
         let worker = move || {
+            let _lifetime = lifetime;
             TRANSLATOR.set(true);
             let slot = i.min(MOST_THREADS - 1);
             SHARD.set(slot);
@@ -2064,10 +1951,6 @@ fn start() {
         priority = prio_mode.label(),
         disable_throttling = prio_mode.disable_throttling(),
         cores = if fast_cores { "fast" } else { "all" },
-        cores_mode = cores_mode().label(),
-        hybrid = cores::classes().is_some_and(|c| c.hybrid()),
-        takeover = takeover_mode().label(),
-        quantum = worker_quantum(),
         "deferred lists: list calls are written down and translated by threads of ours (LARP_DEFER_LISTS=1, or auto: as tried)"
     );
 }
@@ -2107,12 +1990,55 @@ pub(crate) fn for_external(this: This) -> This {
     }
     let recording = {
         let mut front = locked_front(this);
+        if front.deferred_rr {
+            RR_EARLY.fetch_add(1, Relaxed);
+            front.release_rr();
+        }
         front.hand_over();
         front.recording.clone()
     };
     let Some(recording) = recording else { return std::ptr::null() };
     recording.wait(false);
     recording.back()
+}
+
+/// A call to make on the list of ours once its submission has come
+/// ([`defer_rr_evaluate`]).
+type RrEvaluate = Box<dyn FnOnce(This) + Send>;
+
+/// Evaluates made before their submission all the same: a call from outside
+/// the stream came behind them ([`for_external`]).
+static RR_EARLY: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn rr_early() -> u64 {
+    RR_EARLY.load(Relaxed)
+}
+
+/// Writes `run` down on title list `this`. It and all calls after it are
+/// kept until the list is submitted, and translated once every list before
+/// it in the submission is ([`submitted`]): Ray Reconstruction then finds
+/// what this frame's reflections and surfaces left, not the frame's before.
+/// After larp-more-better's. `resources` are kept alive until it ran. False:
+/// not taken, and `run` is to be made now.
+pub(crate) fn defer_rr_evaluate(this: This, resources: &[This], run: impl FnOnce(This) + Send + 'static) -> bool {
+    if !is_front(this) {
+        return false;
+    }
+    let mut front = locked_front(this);
+    if front.closed || front.deferred_rr {
+        return false;
+    }
+    if front.recording.is_none() {
+        return false;
+    }
+    front.hand_over();
+    front.deferred_rr = true;
+    for &resource in resources {
+        front.retain(resource);
+    }
+    let run: RrEvaluate = Box::new(run);
+    front.put([RR_EVALUATE, Box::into_raw(Box::new(run)) as u64]);
+    true
 }
 
 /// The list a submission of `this` will name in its place ([`submitted`]):
@@ -2129,26 +2055,20 @@ pub(crate) fn submitted_as(this: This) -> This {
 
 fn largest_first() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| opt_in_flag(std::env::var("LARP_THIN_LARGEST_FIRST").ok().as_deref()))
-}
-
-/// `LARP_BURST_PROMOTE` (default on; `0`/`off`/`false`/`no` turns it off):
-/// a submission of at least [`BURST_MIN`] pending lists promotes them with
-/// one pass over [`READY`] instead of a scan of it per list
-/// ([`promote_burst`]). Adapted from VODKA v0.7.7 `f226c2b` (#2737,
-/// GPL-3.0-or-later).
-fn burst_promote() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
-        let on = default_on_flag(std::env::var("LARP_BURST_PROMOTE").ok().as_deref());
-        tracing::info!(on, "perf: one-pass promotion of a burst of pending translations (LARP_BURST_PROMOTE)");
-        on
+        default_on_flag(std::env::var("LARP_THIN_LARGEST_FIRST").ok().as_deref())
     })
 }
 
-/// The fewest pending lists [`promote_burst`] takes: below it, the scan per
-/// list is as quick as building the ranks.
-const BURST_MIN: usize = 16;
+fn steal_smallest() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| default_on_flag(std::env::var("LARP_THIN_STEAL_SMALLEST").ok().as_deref()))
+}
+
+fn prefix_flush() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| default_on_flag(std::env::var("LARP_THIN_PREFIX_FLUSH").ok().as_deref()))
+}
 
 // Adapted from Tequila v0.2.0. Only reorder translation work, never the
 // submission slots. Cache each key once as workers advance during the sort.
@@ -2156,12 +2076,38 @@ fn promote_pending(
     pending: &mut [Arc<Recording>],
     queue: &Mutex<ReadyQueue>,
     by_size: bool,
+    workers_first: bool,
 ) -> (Option<Arc<Recording>>, usize) {
     if pending.len() > 1 && (by_size || pending.iter().any(|r| r.kind != 0)) {
         pending.sort_by_cached_key(|r| std::cmp::Reverse(work_key(r, by_size)));
     }
-    if pending.len() >= BURST_MIN && burst_promote() {
-        return promote_burst(pending, queue);
+    if pending.len() >= 16 {
+        // Pending holds the pointers live. Rank duplicates by their first slot.
+        let mut ranks = crate::host::FastMap::default();
+        ranks.reserve(pending.len());
+        for (rank, rec) in pending.iter().enumerate() {
+            ranks.entry(Arc::as_ptr(rec) as usize).or_insert(rank);
+        }
+        let mut slots = vec![None; pending.len()];
+        let mut ready = held(queue);
+        for _ in 0..ready.queue.len() {
+            let rec = ready.queue.pop_front().unwrap();
+            if let Some(&rank) = ranks.get(&(Arc::as_ptr(&rec) as usize))
+                && !rec.done() && slots[rank].is_none()
+            {
+                slots[rank] = Some(rec);
+            } else {
+                ready.queue.push_back(rec);
+            }
+        }
+        let mut ordered = slots.iter_mut().filter_map(Option::take);
+        let first = if workers_first { None } else { ordered.next() };
+        let mut remaining = 0;
+        for rec in ordered.rev() {
+            ready.queue.push_front(rec);
+            remaining += 1;
+        }
+        return (first, remaining.min(ready.idle));
     }
     let mut promoted = smallvec::SmallVec::<[Arc<Recording>; 8]>::new();
     let mut ready = held(queue);
@@ -2177,7 +2123,7 @@ fn promote_pending(
         }
     }
     let mut ordered = promoted.into_iter();
-    let first = ordered.next();
+    let first = if workers_first { None } else { ordered.next() };
     let remaining = ordered.len();
     for r in ordered.rev() {
         ready.queue.push_front(r);
@@ -2186,110 +2132,92 @@ fn promote_pending(
     (first, wake)
 }
 
-/// [`promote_pending`]'s promotion of `pending` (in promotion order) in one
-/// pass over `queue`: each still-queued, unfinished recording is taken out
-/// once, by the first place it has in `pending`; the first is returned to
-/// the submitter, the rest go to the front of the queue in order, and the
-/// queue's other entries keep theirs. The same result as the scan per list.
-fn promote_burst(pending: &[Arc<Recording>], queue: &Mutex<ReadyQueue>) -> (Option<Arc<Recording>>, usize) {
-    // Pending holds the pointers live. Rank duplicates by their first slot.
-    let mut ranks = crate::host::FastMap::default();
-    ranks.reserve(pending.len());
-    for (rank, rec) in pending.iter().enumerate() {
-        ranks.entry(Arc::as_ptr(rec) as usize).or_insert(rank);
+// Only remove a live queue entry from this batch. Running jobs can
+// change size during promotion, and copies sort ahead of graphics, so
+// pending.last() alone need not be the smallest available job.
+fn claim_pending(
+    ready: &mut VecDeque<Arc<Recording>>,
+    pending: &[Arc<Recording>],
+    smallest: bool,
+    active: usize,
+    workers: usize,
+) -> Option<Arc<Recording>> {
+    if ready.is_empty() || smallest && active < workers {
+        return None;
     }
-    let mut slots: Vec<Option<Arc<Recording>>> = vec![None; pending.len()];
-    let mut ready = held(queue);
-    for _ in 0..ready.queue.len() {
-        let Some(rec) = ready.queue.pop_front() else { break };
-        if let Some(&rank) = ranks.get(&(Arc::as_ptr(&rec) as usize))
-            && !rec.done()
-            && slots[rank].is_none()
-        {
-            slots[rank] = Some(rec);
-        } else {
-            ready.queue.push_back(rec);
+    // The smallest is usually still queued. Avoid a search of READY
+    // for every larger entry while holding the worker admission lock.
+    if smallest && let Some(lightest) = pending.iter().min_by_key(|r| r.remaining_work())
+        && let Some(pos) = ready.iter().position(|r| Arc::ptr_eq(r, lightest))
+    {
+        return ready.remove(pos);
+    }
+    let mut best = None;
+    for rec in pending {
+        let size = if smallest { rec.remaining_work() } else { 0 };
+        if best.is_some_and(|(_, weight)| size >= weight) {
+            continue;
         }
-    }
-    let mut ordered = slots.iter_mut().filter_map(Option::take);
-    let first = ordered.next();
-    let mut remaining = 0;
-    for rec in ordered.rev() {
-        ready.queue.push_front(rec);
-        remaining += 1;
-    }
-    (first, remaining.min(ready.idle))
-}
-
-/// The places of a submission's pending recordings in their order (the
-/// order [`promote_pending`] left them in), by pointer: looked up for each
-/// entry of [`READY`] by [`claim_ranked`]. A few are looked through; more
-/// are put in a map, made before `READY` is taken.
-enum PendingRanks {
-    Few(smallvec::SmallVec<[usize; PENDING_FEW]>),
-    Many(crate::host::FastMap<usize, usize>),
-}
-
-/// Most pending recordings [`PendingRanks`] looks through without a map.
-const PENDING_FEW: usize = 8;
-
-impl PendingRanks {
-    fn of(pending: &[Arc<Recording>]) -> Self {
-        Self::of_keys(pending.iter().map(|r| Arc::as_ptr(r) as usize), pending.len())
-    }
-
-    fn of_keys(keys: impl Iterator<Item = usize>, len: usize) -> Self {
-        if len <= PENDING_FEW {
-            return Self::Few(keys.collect());
-        }
-        let mut map = crate::host::FastMap::default();
-        map.reserve(len);
-        for (rank, key) in keys.enumerate() {
-            // A recording named twice ranks by its first place.
-            map.entry(key).or_insert(rank);
-        }
-        Self::Many(map)
-    }
-
-    fn rank_of(&self, key: usize) -> Option<usize> {
-        match self {
-            Self::Few(keys) => keys.iter().position(|&k| k == key),
-            Self::Many(map) => map.get(&key).copied(),
-        }
-    }
-
-    fn rank(&self, rec: &Arc<Recording>) -> Option<usize> {
-        self.rank_of(Arc::as_ptr(rec) as usize)
-    }
-}
-
-/// Takes out of `queue`, in one pass, the entry that ranks first (`rank`:
-/// its place among the submitter's pending lists, `None`: not one of them):
-/// the same entry a scan of the queue per pending list in their order finds,
-/// with the queue's lock held for one pass instead of one per list. The
-/// other entries keep their order.
-fn claim_ranked<T>(queue: &mut VecDeque<T>, rank: impl Fn(&T) -> Option<usize>) -> Option<T> {
-    let mut best: Option<(usize, usize)> = None;
-    for (pos, entry) in queue.iter().enumerate() {
-        if let Some(r) = rank(entry)
-            && best.is_none_or(|(b, _)| r < b)
-        {
-            best = Some((r, pos));
-            if r == 0 {
+        if let Some(pos) = ready.iter().position(|r| Arc::ptr_eq(r, rec)) {
+            best = Some((pos, size));
+            if size == 0 {
                 break;
             }
         }
     }
-    queue.remove(best?.1)
+    ready.remove(best?.0)
 }
 
-/// Whether the submitter scans [`READY`] for its pending lists again after
-/// a wait on one of them: after a timeout (a claim can race a worker), or
-/// when any of them may have been put back there. A `required` list never is
-/// ([`handoff`] and the excess yield in [`Recording::run_inner`] keep it), so
-/// with the whole batch required a wake for a completion skips the lock.
-fn recheck_ready(notified: bool, pending: &[Arc<Recording>]) -> bool {
-    !notified || pending.iter().any(|r| !r.done() && !r.required.load(Acquire))
+// Resolve only completed slots, compacting in place. Null direct slots
+// survive as before, while an elided or missing translated back contributes
+// nothing. Never look through a gap, even if later workers have finished.
+#[derive(Default)]
+struct Prefix {
+    next: usize,
+    written: usize,
+}
+
+impl Prefix {
+    fn advance(
+        &mut self,
+        slots: &[Option<Arc<Recording>>],
+        out: &mut [This],
+        check_cut: bool,
+    ) -> bool {
+        while self.next < slots.len() {
+            let list = match &slots[self.next] {
+                None => out[self.next],
+                Some(rec) => {
+                    if !rec.done() {
+                        return check_cut && rec.cut.load(Acquire);
+                    }
+                    let back = rec.back();
+                    if back.is_null() {
+                        self.next += 1;
+                        continue;
+                    }
+                    back
+                }
+            };
+            if check_cut && super::cut_list(list) {
+                return true;
+            }
+            out[self.written] = list;
+            self.written += 1;
+            self.next += 1;
+        }
+        false
+    }
+}
+
+impl crate::queue::ThinBatch<'_> {
+    pub(crate) fn prefix_enabled() -> bool {
+        prefix_flush()
+    }
+
+    pub(crate) fn translate(&mut self, lists: &[This]) -> Vec<This> {
+        submitted_prefix(lists, Some(|ready: &[This]| self.send_prefix(ready)))
+    }
 }
 
 /// The lists of ours for the title lists of a submission, in order, each
@@ -2301,6 +2229,12 @@ fn recheck_ready(notified: bool, pending: &[Arc<Recording>]) -> bool {
 /// largest-first to the front of [`READY`], wakes idle workers, and lets the
 /// submitting thread steal & translate queued work before waiting on in-flight lists.
 pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
+    submitted_prefix(lists, None::<fn(&[This])>)
+}
+
+fn submitted_prefix(lists: &[This], mut send: Option<impl FnOnce(&[This])>) -> Vec<This> {
+    let mut prefix = Prefix::default();
+    let mut send_us = 0;
     let thin_t0 = std::time::Instant::now();
     let threshold = trace_us();
     let prioritize = early_priority();
@@ -2311,10 +2245,10 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     let mut sleep_us = 0u64;
     let mut inline_lists = 0usize;
     let mut waits = 0usize;
-    let mut takeovers = 0usize;
     let mut out = Vec::with_capacity(lists.len());
     let mut slots: Vec<Option<Arc<Recording>>> = Vec::with_capacity(lists.len());
     let mut pending: Vec<Arc<Recording>> = Vec::new();
+    let mut evaluates: smallvec::SmallVec<[(usize, This); 1]> = smallvec::SmallVec::new();
     // Pre-mark every incomplete recording in this batch before closing any list
     // so workers waking or hitting a chunk boundary immediately see the full
     // batch (including large recordings near the end of `lists`).
@@ -2343,13 +2277,24 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
         }
         front.close();
         front.submitted = true;
+        if front.deferred_rr {
+            evaluates.push((slots.len(), l));
+        }
         if let Some(recording) = front.recording.clone() {
+            call(&recording);
             if !recording.done() {
                 pending.push(recording.clone());
             }
             out.push(std::ptr::null());
             slots.push(Some(recording));
         }
+    }
+    // [`defer_rr_evaluate`]: behind all that comes before it here.
+    for (slot, l) in evaluates {
+        for before in slots[..slot].iter().flatten() {
+            before.wait(true);
+        }
+        locked_front(l).release_rr();
     }
     let closed_us = if threshold != 0 { thin_t0.elapsed().as_micros() as u64 } else { 0 };
     let incomplete = pending.len();
@@ -2369,98 +2314,65 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
                 inline_lists += 1;
             }
         };
-        // Claim the first (largest) queued recording and leave the rest at the
-        // front of `READY` for workers, waking any idle workers immediately.
-        let (first, wake) = promote_pending(&mut pending, &READY, by_size);
+        // Wake the pool with the entire promoted batch before considering
+        // an inline claim. Rollback retains the original eager first claim.
+        let smallest = steal_smallest();
+        let (mut first, wake) = promote_pending(&mut pending, &READY, by_size, smallest);
         wake_workers(wake);
-        if let Some(rec) = first {
-            run_inline(rec);
-        }
         // Drain all remaining incomplete recordings: prefer stealing any
         // queued item in this batch over sleeping on an in-flight item.
         let mut check_ready = true;
-        let asks = ask_takeover();
-        // On alike cores only the serial tail is asked for; `pending` only
-        // shrinks, so once on this stays on (no stale `asked`).
-        let mode = takeover_mode();
-        let alike = !cfg!(test) && !hybrid_host();
-        // The recording asked for last (`takeover` set on it).
-        let mut asked: Option<Arc<Recording>> = None;
         loop {
             pending.retain(|r| !r.done());
             if pending.is_empty() {
                 break;
             }
-            let take_over = asks || (alike && alike_cores_tail(mode, false, pending.len()));
+            // Only the immediate group before a real memory wait is
+            // independent of the untranslated suffix. An arbitrary gap
+            // could hide a setup sync, a readback or a preparation hazard.
+            if send.is_some() && prefix.advance(&slots, &mut out, true) {
+                let flush = send.take().unwrap();
+                if prefix.written != 0 {
+                    let start = std::time::Instant::now();
+                    flush(&out[..prefix.written]);
+                    send_us = start.elapsed().as_micros() as u64;
+                }
+            }
+            if let Some(rec) = first.take() {
+                run_inline(rec);
+                continue;
+            }
             if check_ready {
-                // The ranks are made before `READY` is taken, and the queue is
-                // looked through once under it ([`claim_ranked`]), not once per
-                // pending list: at 18-25k draws a frame a submission has many
-                // lists pending while every translating thread takes `READY`
-                // at its chunk boundaries.
-                let ranks = PendingRanks::of(&pending);
-                let claimed = claim_ranked(&mut held(&READY).queue, |r| ranks.rank(r));
+                let claimed = {
+                    let mut ready = held(&READY);
+                    // Retry after a completion if workers are still waking.
+                    // With no queued work, only a timed-out wait needs a rescan.
+                    check_ready = smallest && !ready.queue.is_empty();
+                    claim_pending(
+                        &mut ready.queue, &pending, smallest,
+                        ACTIVE_WORKERS.load(Acquire), LIVE_WORKERS.load(Acquire),
+                    )
+                };
                 if let Some(rec) = claimed {
+                    check_ready = true;
                     run_inline(rec);
                     continue;
                 }
-                // All remaining recordings are closed and actively running on
-                // workers (none can be re-queued while `required` or with
-                // `SUBMITTING == 0`); skip re-locking `READY` unless a wait times out.
-                check_ready = false;
             }
             if demand_boost {
                 for rec in &pending {
                     boost_owner(rec, false);
                 }
             }
-            // All remaining recordings are actively running on `larp-list-*`
-            // threads; wait on the first (largest) one. Its serial tail is the
-            // submission's critical path: rather than sleep while a thread of
-            // ours translates it on a slower core, ask for it, and translate
-            // the rest here once that thread gives it up at its next chunk
-            // (`LARP_THIN_TAKEOVER`). Only this one is asked for, so the others
-            // keep running in parallel on their threads. One translated on a
-            // slower core (or already given up) is asked for before the first
-            // when that runs on a fast core ([`takeover_target`],
-            // `LARP_THIN_TAKEOVER_SLOW=0` keeps the first).
-            let target = if take_over && takeover_slow_first() {
-                takeover_target(&pending, asked.as_ref()).clone()
-            } else {
-                pending[0].clone()
-            };
-            if take_over {
-                // Asked for one before: no longer, unless it was given up
-                // meanwhile (its thread looks under its lock), then it is
-                // taken here.
-                if let Some(old) = asked.take_if(|a| !Arc::ptr_eq(a, &target)) {
-                    old.takeover.store(false, Release);
-                    if !old.done() && held(&old.inner).take_yielded() {
-                        takeovers += 1;
-                        run_inline(old);
-                        continue;
-                    }
-                }
-                if !target.takeover.load(Relaxed) {
-                    target.takeover.store(true, Release);
-                }
-                asked = Some(target.clone());
-            }
-            let mut inner = held(&target.inner);
-            if inner.take_yielded() {
-                drop(inner);
-                takeovers += 1;
-                run_inline(target);
-                continue;
-            }
-            if !target.done() {
+            // While a prefix can still be sent, donate to the first gap
+            // in guest order. Promotion order is only for scheduling.
+            let gap = send.as_ref().and_then(|_| slots.get(prefix.next)).and_then(Option::as_ref);
+            let target = gap.unwrap_or(&pending[0]);
+            let inner = held(&target.inner);
+            if !target.done() && !(gap.is_some() && target.cut.load(Acquire)) {
                 let start = (threshold != 0).then(std::time::Instant::now);
                 let notified = target.wait_for_change(inner, true, std::time::Duration::from_millis(5));
-                // A pending list not marked `required` (early priority off)
-                // can be handed back to `READY` at a chunk boundary
-                // (`handoff`, `yield_excess`): look there again at once
-                // rather than after the next 5 ms timeout.
-                if recheck_ready(notified, &pending) {
+                if !notified {
                     check_ready = true;
                 }
                 if let Some(start) = start {
@@ -2476,29 +2388,13 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     } else {
         None
     };
-    // Resolve placeholders in submission order in the original output buffer.
-    // Only a missing translated list removes a slot, so written never passes i.
-    let mut written = 0;
-    for (i, slot) in slots.into_iter().enumerate() {
-        let list = match slot {
-            None => out[i],
-            Some(recording) => {
-                let back = recording.back();
-                if back.is_null() {
-                    continue;
-                }
-                back
-            }
-        };
-        out[written] = list;
-        written += 1;
-    }
-    out.truncate(written);
-    let total_us = thin_t0.elapsed().as_micros() as u64;
+    prefix.advance(&slots, &mut out, false);
+    out.truncate(prefix.written);
+    let total_us = (thin_t0.elapsed().as_micros() as u64).saturating_sub(send_us);
     crate::host::note_hitch_us(crate::host::HITCH_THIN_WAIT, total_us);
     if threshold != 0 && total_us >= threshold {
         tracing::info!(
-            total_us, closed_us, inline_us, sleep_us, inline_lists, waits, takeovers, incomplete,
+            total_us, closed_us, inline_us, sleep_us, inline_lists, waits, incomplete,
             lists = lists.len(),
             other_us = total_us.saturating_sub(closed_us + inline_us + sleep_us),
             "deferred lists: submission time on the calling thread"
@@ -2572,16 +2468,8 @@ impl Rewriting {
 impl Drop for Rewriting {
     fn drop(&mut self) {
         REWRITING.set(false);
+        LOCKED.set(0);
         HELD.with_borrow_mut(Vec::clear);
-        // Lanes first, then the tables' ownership: a rewrite waiting for one
-        // finds its lanes free once it owns it.
-        let me = rewriter_cell();
-        let mut locked = LOCKED.replace(0);
-        while locked != 0 {
-            let table = locked.trailing_zeros() as usize;
-            locked &= locked - 1;
-            let _ = OWNER[table].compare_exchange(me, std::ptr::null_mut(), AcqRel, Relaxed);
-        }
         #[cfg(windows)]
         if let Some(previous) = REWRITE_PREV_PRIO.take() {
             set_rewrite_priority(previous);
@@ -2629,12 +2517,6 @@ pub(crate) fn table_writing(i: u32) {
     if LOCKED.get() == 0 && priority_mode().peak_priority() > 0 {
         elevate_writer();
     }
-    // Marked either way: a table given up is not asked for again.
-    let owned = own_table(table);
-    LOCKED.set(LOCKED.get() | 1 << table);
-    if !owned {
-        return;
-    }
     HELD.with_borrow_mut(|held| {
         let shards = &LOCKS[table][..lanes()];
         // Grow before taking the first lane so allocation never stalls
@@ -2642,103 +2524,7 @@ pub(crate) fn table_writing(i: u32) {
         held.reserve(shards.len());
         held.extend(shards.iter().map(|s| s.0.write().unwrap_or_else(|e| e.into_inner())));
     });
-}
-
-/// Per persistent table, the rewrite that holds its locks: that thread's
-/// [`rewriter_cell`], or null.
-///
-/// Rewrites of different global blocks may run at once (the front end's
-/// sharded bind lock, `LARP_LOCK_SHARD`), and a rewrite takes tables in the
-/// order it writes them, so two rewrites can each want a table the other
-/// holds. A rewrite waits for a table's owner only while that owner does not
-/// (through the owners it waits for) wait for this rewrite; where it would,
-/// the waiting rewrite goes on without that table's lock, as the title itself
-/// does (no wait cycle ever forms, [`own_table`]). Draws hold one table's lane
-/// at a time and wait for no other lock, so an owner always gets its lanes.
-static OWNER: [std::sync::atomic::AtomicPtr<AtomicUsize>; TABLES] =
-    [const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; TABLES];
-
-/// Rewrites that went on without a table's lock to break a wait cycle.
-static OWNER_GAVE_UP: AtomicU64 = AtomicU64::new(0);
-
-thread_local! {
-    /// What this thread's rewrite waits for: a table + 1, or 0. Leaked once
-    /// per rewriting thread so that other rewrites can follow it.
-    static REWRITER: &'static AtomicUsize = Box::leak(Box::new(AtomicUsize::new(0)));
-}
-
-fn rewriter_cell() -> *mut AtomicUsize {
-    REWRITER.with(|c| std::ptr::from_ref::<AtomicUsize>(c).cast_mut())
-}
-
-/// Whether the owners `table` waits on lead back to `me` (a wait cycle).
-fn waits_on(table: usize, me: *mut AtomicUsize) -> bool {
-    let mut table = table;
-    // A chain visits each table at most once unless it cycles elsewhere.
-    for _ in 0..=TABLES {
-        let owner = OWNER[table].load(SeqCst);
-        if owner.is_null() {
-            return false;
-        }
-        if owner == me {
-            return true;
-        }
-        // SAFETY: cells are leaked, never freed.
-        let waiting = unsafe { &*owner }.load(SeqCst);
-        if waiting == 0 {
-            return false;
-        }
-        table = waiting - 1;
-    }
-    false
-}
-
-/// Makes this thread's rewrite the owner of `table`, waiting for another
-/// owner's rewrite to end, unless that one waits (through others) for this
-/// one: then `false`, and this rewrite writes the table unlocked. A cycle is
-/// stable (each in it waits), so one of its rewrites sees it and goes on; a
-/// chain seen once may be torn (an owner ending and waiting anew between
-/// reads), so it must be seen twice, a yield apart.
-fn own_table(table: usize) -> bool {
-    let me = rewriter_cell();
-    // SAFETY: this thread's leaked cell.
-    let cell = unsafe { &*me };
-    let mut round = 0u32;
-    let mut seen = false;
-    loop {
-        match OWNER[table].compare_exchange(std::ptr::null_mut(), me, SeqCst, SeqCst) {
-            Ok(_) => {
-                cell.store(0, SeqCst);
-                return true;
-            }
-            Err(owner) if owner == me => {
-                cell.store(0, SeqCst);
-                return true;
-            }
-            Err(_) => {}
-        }
-        cell.store(table + 1, SeqCst);
-        if waits_on(table, me) {
-            if seen {
-                cell.store(0, SeqCst);
-                let gave_up = OWNER_GAVE_UP.fetch_add(1, Relaxed) + 1;
-                if gave_up.is_power_of_two() {
-                    tracing::debug!(table, gave_up, "deferred lists: two rewrites wanted each other's table; one went on without its lock");
-                }
-                return false;
-            }
-            seen = true;
-            std::thread::yield_now();
-            continue;
-        }
-        seen = false;
-        round = round.wrapping_add(1);
-        if round <= 64 {
-            std::hint::spin_loop();
-        } else {
-            std::thread::yield_now();
-        }
-    }
+    LOCKED.set(LOCKED.get() | 1 << table);
 }
 
 /// Protect a draw's snapshot of table `i` and its write count. Descriptor
@@ -2806,13 +2592,18 @@ macro_rules! plain {
         $(extern "system" fn $name(this: This $(, $a: $t)*) {
             let f = front(this);
             $(Word::retain($a, f);)*
-            f.put(Plain::$op as u64, &[$(Word::word($a)),*]);
+            f.put([Plain::$op as u64, $(Word::word($a)),*]);
         })*
+        /// The same numbers as constants: patterns of one jump table, where
+        /// a guard for each would be compared in turn.
+        mod plain_op {
+            $(pub(super) const $op: u64 = super::Plain::$op as u64;)*
+        }
         /// Whether `op` was one of them; made on `list`.
         #[inline]
         fn run_plain(op: u64, list: This, w: &[u64]) -> bool {
             match op {
-                $(n if n == Plain::$op as u64 => {
+                $(plain_op::$op => {
                     let mut words = w.iter();
                     $(let $a: $t = Word::unword(words.next().copied().unwrap_or(0));)*
                     let _ = words;
@@ -2882,6 +2673,12 @@ const TABLE: u64 = after(17);
 const ROOT_VIEW: u64 = after(18);
 // after(19) .. after(21): UAV clears and discards, recorded where the list has them (not in this line:
 // its list table leaves those methods unimplemented, so they are not written down).
+/// Hair colour-table copy with source bytes snapshotted on the recording thread (#4932).
+const COPY_TEXTURE_SNAPSHOT: u64 = after(22);
+/// An evaluate that waited for the submission ([`defer_rr_evaluate`]).
+const RR_EVALUATE: u64 = after(23);
+
+struct HairCopySnapshot(Box<[u8]>);
 
 /// Only translation that can be discarded with a fresh, unshared back.
 /// RESET's initial pipeline is just stored. SET_PIPELINE logs first use,
@@ -2889,20 +2686,16 @@ const ROOT_VIEW: u64 = after(18);
 /// can publish G-buffer bindings. Keep all of those and unknown opcodes.
 #[inline]
 const fn is_pure_state_op(op: u64) -> bool {
-    matches!(
-        op,
+    match op {
         RESET | CLOSE | VIEWPORTS | SCISSORS | BLEND_FACTOR | HEAPS | COMPUTE_CONSTANTS
-            | GRAPHICS_CONSTANTS | INDEX_BUFFER | VERTEX_BUFFERS | ROOT_VIEW
-    ) || op == Plain::COMPUTE_CONSTANT as u64
-        || op == Plain::GRAPHICS_CONSTANT as u64
+        | GRAPHICS_CONSTANTS | INDEX_BUFFER | VERTEX_BUFFERS | ROOT_VIEW
+        | plain_op::COMPUTE_CONSTANT | plain_op::GRAPHICS_CONSTANT => true,
         // Capture, quad counters and CBV writer tracking run at translation
         // under diagnostics. ROOT_VIEW already took its size on the front.
-        || (!cfg!(feature = "diagnostics")
-            && (op == Plain::STENCIL_REF as u64
-                || op == Plain::DEPTH_BOUNDS as u64
-                || op == Plain::QUAD_MASK as u64
-                || op == Plain::COMPUTE_VIEW as u64
-                || op == Plain::GRAPHICS_VIEW as u64))
+        plain_op::STENCIL_REF | plain_op::DEPTH_BOUNDS | plain_op::QUAD_MASK
+        | plain_op::COMPUTE_VIEW | plain_op::GRAPHICS_VIEW => !cfg!(feature = "diagnostics"),
+        _ => false,
+    }
 }
 
 /// The bytes of `count` things at `items` (none if null).
@@ -3003,7 +2796,7 @@ extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mu
         #[cfg(test)]
         _lifetime: None,
     });
-    f.put(UPLOAD, &[Box::into_raw(upload) as u64]);
+    f.put([UPLOAD, Box::into_raw(upload) as u64]);
     place
 }
 
@@ -3058,7 +2851,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
         })
     };
     if !carried {
-        front(this).put(BARRIER_GROUPS, &[u64::from(count), 0]);
+        front(this).put([BARRIER_GROUPS, u64::from(count), 0]);
         return;
     }
     // SAFETY: as above.
@@ -3134,10 +2927,12 @@ extern "system" fn graphics_constants(this: This, slot: u32, count: u32, values:
 /// (`crate::tablefill::noted`, taken now: it is this thread's).
 fn bind_table(this: This, compute: bool, slot: u32, handle: u64) {
     let noted = crate::tablefill::noted(handle);
-    front(this).put(
+    front(this).put([
         TABLE,
-        &[u64::from(compute) | u64::from(noted.is_some()) << 1 | u64::from(slot) << 32, handle, noted.unwrap_or(0)],
-    );
+        u64::from(compute) | u64::from(noted.is_some()) << 1 | u64::from(slot) << 32,
+        handle,
+        noted.unwrap_or(0),
+    ]);
 }
 extern "system" fn compute_table(this: This, slot: u32, handle: u64) {
     bind_table(this, true, slot, handle);
@@ -3150,7 +2945,12 @@ extern "system" fn graphics_table(this: This, slot: u32, handle: u64) {
 /// engine's setter stored on this thread (`crate::rootsize`, taken now).
 fn root_view(this: This, compute: bool, uav: bool, slot: u32, address: u64) {
     let size = state::root_size(compute, uav, slot, address);
-    front(this).put(ROOT_VIEW, &[u64::from(compute) | u64::from(slot) << 32, address, size]);
+    front(this).put([
+        ROOT_VIEW,
+        u64::from(compute) | u64::from(slot) << 32,
+        address,
+        size,
+    ]);
 }
 extern "system" fn compute_srv(this: This, slot: u32, address: u64) {
     root_view(this, true, false, slot, address);
@@ -3244,16 +3044,26 @@ extern "system" fn copy_texture_region(
     }
     let f = front(this);
     // SAFETY: checked non-null; the title passes copy locations.
-    unsafe {
+    let snapshot = unsafe {
         f.retain((*dst).resource);
         f.retain((*src).resource);
-    }
+        super::snapshot_hair_footprint(&*dst, &*src)
+    };
     let boxed = !source_box.is_null();
-    f.put_with(
-        COPY_TEXTURE,
-        &[u64::from(x) | u64::from(y) << 32, u64::from(z) | u64::from(boxed) << 32],
-        &[bytes_of(dst, 1), bytes_of(src, 1), bytes_of(source_box, usize::from(boxed))],
-    );
+    if let Some(bytes) = snapshot {
+        let ptr = Box::into_raw(Box::new(HairCopySnapshot(bytes))) as u64;
+        f.put_with(
+            COPY_TEXTURE_SNAPSHOT,
+            &[ptr, u64::from(x) | u64::from(y) << 32, u64::from(z) | u64::from(boxed) << 32],
+            &[bytes_of(dst, 1), bytes_of(src, 1), bytes_of(source_box, usize::from(boxed))],
+        );
+    } else {
+        f.put_with(
+            COPY_TEXTURE,
+            &[u64::from(x) | u64::from(y) << 32, u64::from(z) | u64::from(boxed) << 32],
+            &[bytes_of(dst, 1), bytes_of(src, 1), bytes_of(source_box, usize::from(boxed))],
+        );
+    }
 }
 #[allow(clippy::too_many_arguments)] // the method's own arguments
 extern "system" fn copy_texture_region_x(
@@ -3310,89 +3120,119 @@ fn at_slice<T>(w: &[u64], from: usize, count: usize) -> &[T] {
 /// Makes the calls of a stream on `list`: how many, and whether the last
 /// one closed it. A recording let go of passes its calls over (all but
 /// its reset and close, and the upload blocks it took).
-fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) {
-    let (mut calls, mut closed) = (0u64, false);
-    let mut counts = ChunkCounts::default();
-    let mut skip = abandoned.load(Acquire);
-    // Helper re-borrows `back` freshly per opcode so cold `super::*` calls
-    // (such as `RESET`, `WAIT_*`, `WRITE*`, `CLOSE`) never alias an active recording borrow.
-    let back_mut = || -> &mut Recorded {
-        // SAFETY: `list` is always a non-thin back `List` owned exclusively by this translator.
-        unsafe { super::recording(list) }
-    };
-    for (op, w) in commands(stream) {
-        calls += 1;
-        if calls % 64 == 0 {
-            skip = abandoned.load(Acquire);
+fn translate(list: This, stream: &[u64], recording: &Recording) -> (u64, bool) {
+    let mut progress = Progress { calls: 0, skip: recording.abandoned.load(Acquire), counts: ChunkCounts::default() };
+    let mut commands = commands(stream);
+    let mut closed = false;
+    let outer = recording.called.as_ref().map(|called| TRANSLATING.replace(Some(called.clone())));
+    // SAFETY: `list` is always a non-thin back `List` owned exclusively by
+    // this translator. The borrow ends with each run of calls, before a call
+    // that takes the list itself and so makes its own.
+    while let Some((op, w)) = translate_run(unsafe { super::recording(list) }, &mut commands, recording, &mut progress) {
+        closed |= translate_call(list, op, w, recording);
+    }
+    if let Some(outer) = outer {
+        TRANSLATING.set(outer);
+    }
+    (progress.calls, closed)
+}
+
+/// What [`translate`] keeps over a chunk.
+struct Progress {
+    calls: u64,
+    /// The recording was let go of: its calls are passed over.
+    skip: bool,
+    counts: ChunkCounts,
+}
+
+/// State, draws and dispatches, up to the next call that needs the list
+/// itself, which is returned (none: the stream is at its end).
+#[inline]
+fn translate_run<'a>(
+    back: &mut Recorded,
+    commands: &mut impl Iterator<Item = (u64, &'a [u64])>,
+    recording: &Recording,
+    Progress { calls, skip, counts }: &mut Progress,
+) -> Option<(u64, &'a [u64])> {
+    for (op, w) in commands {
+        *calls += 1;
+        if *calls % 64 == 0 {
+            *skip = recording.abandoned.load(Acquire);
         }
         if op == UPLOAD {
             // SAFETY: made by `allocate_upload`, named once.
             let Upload { block, place, size, .. } = *unsafe { Box::from_raw(w[0] as *mut Upload) };
-            let back = back_mut();
             back.uploads.push(block);
-            if back.host.is_some() && !skip {
+            if back.host.is_some() && !*skip {
                 back.state.upload_block(place, size);
             }
             continue;
         }
-        if skip && op != CLOSE && op != RESET {
+        if *skip && op != CLOSE && op != RESET {
+            if op == COPY_TEXTURE_SNAPSHOT {
+                // SAFETY: copy_texture_region records each owned snapshot once.
+                unsafe { drop(Box::from_raw(w[0] as *mut HairCopySnapshot)) };
+            } else if op == RR_EVALUATE {
+                // SAFETY: defer_rr_evaluate records each owned call once.
+                unsafe { drop(Box::from_raw(w[0] as *mut RrEvaluate)) };
+            }
             continue;
         }
         let n = w.first().map_or(0, |&n| n as usize);
         match op {
-            op if op == Plain::SET_PIPELINE as u64 => {
+            plain_op::SET_PIPELINE => {
                 let _zone = larp_tracy::zone_fine!("list: set pipeline");
                 let pipeline = word(w, 0) as This;
                 crate::pipeline::bound(pipeline);
-                super::with_back_state(back_mut(), |_, s| s.set_pipeline(pipeline));
+                super::with_back_state(back, |_, s| s.set_pipeline(pipeline));
             }
             TABLE => {
                 let _zone = larp_tracy::zone_fine!("list: table");
                 let (compute, noted, slot) = (w[0] & 1 != 0, w[0] & 2 != 0, (w[0] >> 32) as u32);
                 let (handle, layout) = (w[1], noted.then_some(w[2]));
-                super::with_back_state(back_mut(), |_, s| s.set_table_noted(compute, slot, handle, layout));
+                super::with_back_state(back, |_, s| s.set_table_noted(compute, slot, handle, layout));
             }
             ROOT_VIEW => {
                 let _zone = larp_tracy::zone_fine!("list: root view");
                 let (compute, slot) = (w[0] & 1 != 0, (w[0] >> 32) as u32);
                 let (address, size) = (w[1], w[2]);
-                super::with_back_state(back_mut(), |_, s| s.set_view(compute, slot, address, size));
+                super::with_back_state(back, |_, s| s.set_view(compute, slot, address, size));
             }
-            op if op == Plain::GRAPHICS_VIEW as u64 => {
+            plain_op::GRAPHICS_VIEW => {
                 let _zone = larp_tracy::zone_fine!("list: root view");
                 let (slot, address) = (word(w, 0) as u32, word(w, 1));
                 #[cfg(feature = "diagnostics")]
                 crate::writers::view(false, slot, address, false);
-                super::with_back_state(back_mut(), |_, s| s.set_view(false, slot, address, 0));
+                super::with_back_state(back, |_, s| s.set_view(false, slot, address, 0));
             }
-            op if op == Plain::COMPUTE_VIEW as u64 => {
+            plain_op::COMPUTE_VIEW => {
                 let _zone = larp_tracy::zone_fine!("list: root view");
                 let (slot, address) = (word(w, 0) as u32, word(w, 1));
                 #[cfg(feature = "diagnostics")]
                 crate::writers::view(true, slot, address, false);
-                super::with_back_state(back_mut(), |_, s| s.set_view(true, slot, address, 0));
+                super::with_back_state(back, |_, s| s.set_view(true, slot, address, 0));
             }
-            op if op == Plain::GRAPHICS_CONSTANT as u64 => {
+            plain_op::GRAPHICS_CONSTANT => {
                 let (slot, value, offset) = (word(w, 0) as u32, word(w, 1) as u32, word(w, 2) as u32);
-                super::with_back_state(back_mut(), |_, s| s.set_constants(false, slot, &[value], offset));
+                super::with_back_state(back, |_, s| s.set_constants(false, slot, &[value], offset));
             }
-            op if op == Plain::COMPUTE_CONSTANT as u64 => {
+            plain_op::COMPUTE_CONSTANT => {
                 let (slot, value, offset) = (word(w, 0) as u32, word(w, 1) as u32, word(w, 2) as u32);
-                super::with_back_state(back_mut(), |_, s| s.set_constants(true, slot, &[value], offset));
+                super::with_back_state(back, |_, s| s.set_constants(true, slot, &[value], offset));
             }
             GRAPHICS_CONSTANTS => {
                 let _zone = larp_tracy::zone_fine!("list: constants");
                 let (slot, offset, count) = (w[0] as u32, (w[0] >> 32) as u32, w[1] as usize);
                 let values = at_slice::<u32>(w, 2, count);
-                super::with_back_state(back_mut(), |_, s| s.set_constants(false, slot, values, offset));
+                super::with_back_state(back, |_, s| s.set_constants(false, slot, values, offset));
             }
             COMPUTE_CONSTANTS => {
                 let _zone = larp_tracy::zone_fine!("list: constants");
                 let (slot, offset, count) = (w[0] as u32, (w[0] >> 32) as u32, w[1] as usize);
                 let values = at_slice::<u32>(w, 2, count);
-                super::with_back_state(back_mut(), |_, s| s.set_constants(true, slot, values, offset));
+                super::with_back_state(back, |_, s| s.set_constants(true, slot, values, offset));
             }
-            op if op == Plain::DRAW_INDEXED as u64 => {
+            plain_op::DRAW_INDEXED => {
                 let _zone = larp_tracy::zone_fine!("list: draw");
                 counts.draws += 1;
                 let (indices, instances, first, base, first_instance) = (
@@ -3402,11 +3242,11 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
                     word(w, 3) as i32,
                     word(w, 4) as u32,
                 );
-                super::with_back_state(back_mut(), |host, s| {
+                super::with_back_state(back, |host, s| {
                     s.draw_indexed(host, indices, instances, first, base, first_instance)
                 });
             }
-            op if op == Plain::DRAW as u64 => {
+            plain_op::DRAW => {
                 let _zone = larp_tracy::zone_fine!("list: draw");
                 counts.draws += 1;
                 let (vertices, instances, first, first_instance) = (
@@ -3415,17 +3255,17 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
                     word(w, 2) as u32,
                     word(w, 3) as u32,
                 );
-                super::with_back_state(back_mut(), |host, s| {
+                super::with_back_state(back, |host, s| {
                     s.draw(host, vertices, instances, first, first_instance)
                 });
             }
-            op if op == Plain::DISPATCH as u64 => {
+            plain_op::DISPATCH => {
                 let _zone = larp_tracy::zone_fine!("list: dispatch");
                 counts.dispatches += 1;
                 let (x, y, z) = (word(w, 0) as u32, word(w, 1) as u32, word(w, 2) as u32);
-                super::with_back_state(back_mut(), |host, s| s.dispatch(host, x, y, z, false));
+                super::with_back_state(back, |host, s| s.dispatch(host, x, y, z, false));
             }
-            op if op == Plain::DISPATCH_X as u64 => {
+            plain_op::DISPATCH_X => {
                 let _zone = larp_tracy::zone_fine!("list: dispatch");
                 counts.dispatches += 1;
                 let (x, y, z, flags) = (
@@ -3437,9 +3277,9 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
                 #[cfg(feature = "diagnostics")]
                 super::note_dispatch_x_flags(flags);
                 let threads = flags & super::USE_THREAD_DIMENSIONS != 0;
-                super::with_back_state(back_mut(), |host, s| s.dispatch(host, x, y, z, threads));
+                super::with_back_state(back, |host, s| s.dispatch(host, x, y, z, threads));
             }
-            op if op == Plain::DISPATCH_MESH as u64 => {
+            plain_op::DISPATCH_MESH => {
                 let _zone = larp_tracy::zone_fine!("list: mesh dispatch");
                 counts.draws += 1;
                 let (x, y, z) = (word(w, 0) as u32, word(w, 1) as u32, word(w, 2) as u32);
@@ -3449,9 +3289,9 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
                         tracing::warn!(x, y, z, "mesh dispatches: one with y or z groups; only x is run (said once)")
                     });
                 }
-                super::with_back_state(back_mut(), |host, s| s.dispatch_mesh(host, x));
+                super::with_back_state(back, |host, s| s.dispatch_mesh(host, x));
             }
-            op if op == Plain::DISPATCH_MESH_X as u64 => {
+            plain_op::DISPATCH_MESH_X => {
                 let _zone = larp_tracy::zone_fine!("list: mesh dispatch");
                 counts.draws += 1;
                 let (x, indirect) = (word(w, 0) as u32, word(w, 2));
@@ -3459,13 +3299,13 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
                     static ONCE: std::sync::Once = std::sync::Once::new();
                     ONCE.call_once(|| tracing::warn!("mesh dispatches: an indirect one dropped (said once)"));
                 } else {
-                    super::with_back_state(back_mut(), |host, s| s.dispatch_mesh(host, x));
+                    super::with_back_state(back, |host, s| s.dispatch_mesh(host, x));
                 }
             }
-            op if op == Plain::EXECUTE_INDIRECT as u64 => {
+            plain_op::EXECUTE_INDIRECT => {
                 counts.draws += 1;
                 super::execute_indirect_back(
-                    back_mut(),
+                    Some(&mut *back),
                     word(w, 0) as This,
                     word(w, 1) as u32,
                     word(w, 2) as This,
@@ -3478,48 +3318,48 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
                 let _zone = larp_tracy::zone_fine!("list: vertex buffers");
                 let (start, count) = (w[0] as u32, (w[0] >> 32) as u32);
                 if w[1] == 0 {
-                    super::with_back_state(back_mut(), |_, s| s.clear_vertex_buffers(start, count));
+                    super::with_back_state(back, |_, s| s.clear_vertex_buffers(start, count));
                 } else {
                     let views = at_slice::<VertexView>(w, 2, count as usize);
-                    super::with_back_state(back_mut(), |_, s| s.set_vertex_buffers(start, views));
+                    super::with_back_state(back, |_, s| s.set_vertex_buffers(start, views));
                 }
             }
             INDEX_BUFFER => {
                 let _zone = larp_tracy::zone_fine!("list: index buffer");
                 let view = at_slice::<IndexView>(w, 1, n).first();
-                super::with_back_state(back_mut(), |_, s| s.set_index_buffer(view));
+                super::with_back_state(back, |_, s| s.set_index_buffer(view));
             }
-            op if op == Plain::TOPOLOGY as u64 => {
+            plain_op::TOPOLOGY => {
                 let topology = word(w, 0) as u32;
-                super::with_back_state(back_mut(), |host, s| s.set_topology(host, topology));
+                super::with_back_state(back, |host, s| s.set_topology(host, topology));
             }
             VIEWPORTS => {
                 let items = at_slice::<D3D12_VIEWPORT>(w, 1, n);
-                super::with_back_state(back_mut(), |host, s| s.set_viewports(host, items));
+                super::with_back_state(back, |host, s| s.set_viewports(host, items));
             }
             SCISSORS => {
                 let items = at_slice::<RECT>(w, 1, n);
-                super::with_back_state(back_mut(), |host, s| s.set_scissors(host, items));
+                super::with_back_state(back, |host, s| s.set_scissors(host, items));
             }
-            op if op == Plain::STENCIL_REF as u64 => {
+            plain_op::STENCIL_REF => {
                 let reference = word(w, 0) as u32;
-                super::with_back_state(back_mut(), |host, s| s.set_stencil_ref(host, reference));
+                super::with_back_state(back, |host, s| s.set_stencil_ref(host, reference));
             }
             BLEND_FACTOR => {
                 let factor = at_slice::<[f32; 4]>(w, 1, n).first();
-                super::with_back_state(back_mut(), |host, s| s.set_blend_factor(host, factor));
+                super::with_back_state(back, |host, s| s.set_blend_factor(host, factor));
             }
-            op if op == Plain::DEPTH_BOUNDS as u64 => {
+            plain_op::DEPTH_BOUNDS => {
                 let (min, max) = (f32::unword(word(w, 0)), f32::unword(word(w, 1)));
-                super::with_back_state(back_mut(), |host, s| s.set_depth_bounds(host, min, max));
+                super::with_back_state(back, |host, s| s.set_depth_bounds(host, min, max));
             }
-            op if op == Plain::QUAD_MASK as u64 => {
+            plain_op::QUAD_MASK => {
                 let mask = word(w, 0);
-                super::with_back_state(back_mut(), |_, s| s.set_quad_mask(mask));
+                super::with_back_state(back, |_, s| s.set_quad_mask(mask));
             }
             HEAPS => {
                 let items = at_slice::<This>(w, 1, n);
-                super::with_back_state(back_mut(), |_, s| s.set_heaps(items));
+                super::with_back_state(back, |_, s| s.set_heaps(items));
             }
             TARGETS => {
                 let _zone = larp_tracy::zone_fine!("list: targets");
@@ -3532,70 +3372,110 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
                     }
                 }
                 let depth = if w[2] != 0 { place(count) } else { 0 };
-                super::with_back_state(back_mut(), |host, s| s.set_targets(host, &handles[..count], depth));
+                super::with_back_state(back, |host, s| s.set_targets(host, &handles[..count], depth));
             }
-            RESET => {
-                // (Only whether there is an allocator is looked at.)
-                let allocator: This = std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast();
-                super::reset(list, allocator, w[0] as This);
-            }
-            CLOSE => {
-                super::close(list);
-                closed = true;
-            }
-            BARRIER => {
-                super::barrier(list, n as u32, at_or(w, 1));
-            }
-            BARRIER_GROUPS => {
-                let carried = w.get(1) == Some(&1);
-                if !carried {
-                    super::barrier_groups(list, n as u32, std::ptr::null());
-                    continue;
-                }
-                let mut groups: smallvec::SmallVec<[Group; 8]> = smallvec::SmallVec::with_capacity(n);
-                let mut from = 2 + n;
-                for k in 0..n {
-                    let head = w[2 + k];
-                    let (kind, count) = (head as u32, (head >> 32) as u32);
-                    let bytes = group_record_size(kind).unwrap_or(0) * count as usize;
-                    groups.push(Group { kind, count, records: at(w, from, bytes) });
-                    from += bytes.div_ceil(8);
-                }
-                super::barrier_groups(list, n as u32, groups.as_ptr().cast());
-            }
-            CLEAR_RTV => {
-                super::clear_rtv(list, w[1..].as_ptr() as u64, at_or(w, 1 + RECORD), n as u32, at(w, 1 + RECORD + 2, n));
-            }
-            CLEAR_DSV => {
-                super::clear_dsv(
-                    list,
-                    w[3..].as_ptr() as u64,
-                    w[1] as u32,
-                    Word::unword(w[2]),
-                    (w[1] >> 32) as u8,
-                    n as u32,
-                    at(w, 3 + RECORD, n),
-                );
-            }
-            COPY_TEXTURE => {
-                let step = size_of::<CopyLocation>().div_ceil(8);
-                let boxed = (w[1] >> 32) as usize;
-                super::copy_texture_region(
-                    list,
-                    at_or(w, 2),
-                    w[0] as u32,
-                    (w[0] >> 32) as u32,
-                    w[1] as u32,
-                    at_or(w, 2 + step),
-                    at(w, 2 + 2 * step, boxed),
-                );
-            }
-            _ => {
-                let _ = run_plain(op, list, w);
-            }
+            _ => return Some((op, w)),
         }
     }
-    (calls, closed)
+    None
+}
+
+/// The rest of [`translate`]: a call made on the list itself, not on its
+/// borrowed recording. Whether it closed the list.
+#[inline(never)]
+fn translate_call(list: This, op: u64, w: &[u64], recording: &Recording) -> bool {
+    let n = w.first().map_or(0, |&n| n as usize);
+    match op {
+        RESET => {
+            // (Only whether there is an allocator is looked at.)
+            let allocator: This = std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast();
+            super::reset(list, allocator, w[0] as This);
+        }
+        CLOSE => {
+            super::close(list);
+            return true;
+        }
+        RR_EVALUATE => {
+            // SAFETY: defer_rr_evaluate records each owned call once.
+            let run = unsafe { Box::from_raw(w[0] as *mut RrEvaluate) };
+            run(list);
+        }
+        BARRIER => {
+            super::barrier(list, n as u32, at_or(w, 1));
+        }
+        BARRIER_GROUPS => {
+            let carried = w.get(1) == Some(&1);
+            if !carried {
+                super::barrier_groups(list, n as u32, std::ptr::null());
+                return false;
+            }
+            let mut groups: smallvec::SmallVec<[Group; 8]> = smallvec::SmallVec::with_capacity(n);
+            let mut from = 2 + n;
+            for k in 0..n {
+                let head = w[2 + k];
+                let (kind, count) = (head as u32, (head >> 32) as u32);
+                let bytes = group_record_size(kind).unwrap_or(0) * count as usize;
+                groups.push(Group { kind, count, records: at(w, from, bytes) });
+                from += bytes.div_ceil(8);
+            }
+            super::barrier_groups(list, n as u32, groups.as_ptr().cast());
+        }
+        CLEAR_RTV => {
+            super::clear_rtv(list, w[1..].as_ptr() as u64, at_or(w, 1 + RECORD), n as u32, at(w, 1 + RECORD + 2, n));
+        }
+        CLEAR_DSV => {
+            super::clear_dsv(
+                list,
+                w[3..].as_ptr() as u64,
+                w[1] as u32,
+                Word::unword(w[2]),
+                (w[1] >> 32) as u8,
+                n as u32,
+                at(w, 3 + RECORD, n),
+            );
+        }
+        COPY_TEXTURE => {
+            let step = size_of::<CopyLocation>().div_ceil(8);
+            let boxed = (w[1] >> 32) as usize;
+            super::copy_texture_region(
+                list,
+                at_or(w, 2),
+                w[0] as u32,
+                (w[0] >> 32) as u32,
+                w[1] as u32,
+                at_or(w, 2 + step),
+                at(w, 2 + 2 * step, boxed),
+            );
+        }
+        COPY_TEXTURE_SNAPSHOT => {
+            // SAFETY: copy_texture_region records each owned snapshot once.
+            let snapshot = unsafe { Box::from_raw(w[0] as *mut HairCopySnapshot) };
+            let step = size_of::<CopyLocation>().div_ceil(8);
+            let boxed = (w[2] >> 32) as usize;
+            super::copy_texture_region_snapshot(
+                list,
+                at_or(w, 3),
+                w[1] as u32,
+                (w[1] >> 32) as u32,
+                w[2] as u32,
+                at_or(w, 3 + step),
+                at(w, 3 + 2 * step, boxed),
+                Some(&snapshot.0),
+            );
+        }
+        plain_op::WAIT_VALUE | plain_op::WAIT_VALUE64 => {
+            let _ = run_plain(op, list, w);
+            // A failed host allocation may have left no actual wait.
+            // SAFETY: the translator's own back, the call on it returned.
+            if prefix_flush() && !recording.cut.load(Relaxed) && super::waits_in(unsafe { super::recording(list) }) {
+                recording.publish_cut();
+            }
+        }
+        _ => {
+            let _ = run_plain(op, list, w);
+        }
+    }
+    false
 }
 
 /// The table of a list whose calls are written down: that of the others
@@ -3695,10 +3575,8 @@ mod scheduler_tests {
     }
 
     #[test]
-    fn translator_priority_defaults_above_normal_and_preserves_overrides() {
-        assert_eq!(priority_for(None), 1);
-        assert_eq!(PriorityMode::parse(None), PriorityMode::AboveNormal);
-        for asked in [Some("fast"), Some("Normal"), Some(""), Some("demand"), Some("auto")] {
+    fn translator_priority_preserves_the_existing_normal_overrides() {
+        for asked in [None, Some("fast"), Some("Normal"), Some(""), Some("demand"), Some("auto")] {
             assert_eq!(priority_for(asked), 1);
             assert_eq!(PriorityMode::parse(asked), PriorityMode::Demand);
         }
@@ -3713,14 +3591,7 @@ mod scheduler_tests {
     }
 
     #[test]
-    fn early_priority_and_largest_first_default_off_with_opt_in() {
-        assert!(!opt_in_flag(None));
-        for asked in ["1", "on", "ON", "true", "Yes"] {
-            assert!(opt_in_flag(Some(asked)));
-        }
-        for asked in ["", "0", "off", "false", "no", "auto"] {
-            assert!(!opt_in_flag(Some(asked)));
-        }
+    fn early_priority_and_largest_first_default_on_with_opt_out() {
         for asked in [None, Some(""), Some("1"), Some("on"), Some("true"), Some("yes")] {
             assert!(default_on_flag(asked));
         }
@@ -3733,80 +3604,6 @@ mod scheduler_tests {
         let r = Arc::new(Recording::new(0));
         r.required.store(required, Release);
         r
-    }
-
-    /// The scan per list [`promote_pending`] makes below [`BURST_MIN`].
-    fn promote_scalar(pending: &[Arc<Recording>], queue: &Mutex<ReadyQueue>) -> (Option<Arc<Recording>>, usize) {
-        let mut promoted = Vec::new();
-        let mut ready = held(queue);
-        for rec in pending {
-            if !rec.done()
-                && let Some(pos) = ready.queue.iter().position(|r| Arc::ptr_eq(r, rec))
-                && let Some(r) = ready.queue.remove(pos)
-            {
-                promoted.push(r);
-            }
-        }
-        let mut ordered = promoted.into_iter();
-        let first = ordered.next();
-        let remaining = ordered.len();
-        for r in ordered.rev() {
-            ready.queue.push_front(r);
-        }
-        (first, remaining.min(ready.idle))
-    }
-
-    #[test]
-    fn burst_promotion_matches_scalar_order_and_wake_count() {
-        let mut seed = 17usize;
-        let mut random = || {
-            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-            seed >> 12
-        };
-        for n in [0, 1, 15, 16, 17, 64] {
-            for idle in 0..=6 {
-                let jobs: Vec<_> = (0..70)
-                    .map(|i| {
-                        let r = Arc::new(Recording::new(if i % 5 == 0 { 2 } else { 0 }));
-                        r.handed_words.store((random() % 5) as u64, Release);
-                        r.done.store(i % 7 == 0, Release);
-                        r
-                    })
-                    .collect();
-                let pending: Vec<_> = (0..n).map(|_| jobs[random() % 60].clone()).collect();
-                let mut order = VecDeque::from(jobs[8..].to_vec());
-                order.rotate_left(random() % 60);
-                let burst = Mutex::new(ReadyQueue { queue: order.clone(), idle });
-                let scalar = Mutex::new(ReadyQueue { queue: order, idle });
-                let (a, wake_a) = promote_burst(&pending, &burst);
-                let (b, wake_b) = promote_scalar(&pending, &scalar);
-                assert_eq!(a.as_ref().map(Arc::as_ptr), b.as_ref().map(Arc::as_ptr), "n {n} idle {idle}");
-                assert_eq!(wake_a, wake_b);
-                assert!(held(&burst).queue.iter().map(Arc::as_ptr).eq(held(&scalar).queue.iter().map(Arc::as_ptr)));
-            }
-        }
-    }
-
-    #[test]
-    fn racing_burst_promotions_and_worker_claim_each_entry_once() {
-        let jobs: Vec<_> = (0..64).map(|_| job(true)).collect();
-        let queue = Mutex::new(ReadyQueue { queue: jobs.clone().into(), idle: 1 });
-        let gate = std::sync::Barrier::new(3);
-        let mut claims = std::thread::scope(|scope| {
-            let submit = || {
-                let pending = jobs.clone();
-                gate.wait();
-                promote_burst(&pending, &queue).0.unwrap()
-            };
-            let a = scope.spawn(submit);
-            let b = scope.spawn(submit);
-            gate.wait();
-            let worker = held(&queue).queue.pop_front().unwrap();
-            vec![worker, a.join().unwrap(), b.join().unwrap()]
-        });
-        claims.extend(held(&queue).queue.drain(..));
-        assert_eq!(claims.len(), jobs.len());
-        assert!(jobs.iter().all(|r| claims.iter().filter(|c| Arc::ptr_eq(c, r)).count() == 1));
     }
 
     #[test]
@@ -3838,9 +3635,103 @@ mod scheduler_tests {
     }
 
     #[test]
-    fn frame_pool_sizing_uses_half_logical_cores_and_honours_overrides() {
-        for (logical, physical, expected) in [(1, 1, 2), (6, 6, 3), (8, 4, 4), (12, 6, 6),
-            (16, 8, 8), (20, 10, 8), (24, 12, 8)]
+    fn prefix_waits_for_the_first_gap_and_finishes_the_tail_once() {
+        let backs: Vec<_> = (0..4).map(|_| super::upload_tests::closed_list()).collect();
+        let ptr = |i: usize| (&raw const *backs[i]).cast::<crate::object::Object>();
+        let records: Vec<_> = (0..5).map(|_| job(false)).collect();
+        let fronts: Vec<_> = records.iter().map(|rec| {
+            let mut list = super::upload_tests::closed_list();
+            list.object = Object::new(&THIN_FUNCTIONS);
+            list.thin.get_mut().unwrap().recording = Some(rec.clone());
+            list
+        }).collect();
+        let front = |i: usize| (&raw const *fronts[i]).cast::<crate::object::Object>();
+        // No back for slot 0 (elided) or 4 (missing). Slot 3 finishes
+        // before 1, while 2 publishes a cut but must not be inspected.
+        records[0].mark_empty_done();
+        records[1].back_ptr.store(ptr(1) as usize, Release);
+        records[2].back_ptr.store(ptr(2) as usize, Release);
+        records[3].back_ptr.store(ptr(3) as usize, Release);
+        let lists = [front(0), ptr(0), front(1), front(2), front(3), front(4), std::ptr::null()];
+        let (sent, sent_rx) = std::sync::mpsc::channel();
+        let mut executed = Vec::new();
+        let all = std::thread::scope(|scope| {
+            let jobs = &records;
+            let worker = scope.spawn(move || {
+                jobs[3].mark_empty_done();
+                jobs[2].publish_cut();
+                jobs[1].mark_empty_done();
+                let flushed = sent_rx.recv_timeout(std::time::Duration::from_secs(3));
+                jobs[4].mark_empty_done();
+                jobs[2].mark_empty_done();
+                flushed.unwrap();
+            });
+            let all = submitted_prefix(&lists, Some(|prefix: &[This]| {
+                assert_eq!(prefix, [ptr(0), ptr(1)]);
+                assert!(!records[2].done());
+                executed.extend_from_slice(prefix);
+                sent.send(()).unwrap();
+            }));
+            worker.join().unwrap();
+            all
+        });
+        assert_eq!(executed.len(), 2);
+        executed.extend_from_slice(&all[executed.len()..]);
+        assert_eq!(executed, [ptr(0), ptr(1), ptr(2), ptr(3), std::ptr::null()]);
+        assert_eq!(all, executed);
+    }
+
+    #[test]
+    fn prefix_never_crosses_an_unknown_dependency_or_a_missing_back() {
+        let list = super::upload_tests::closed_list();
+        let ptr: This = (&raw const *list).cast();
+        let missing = job(false);
+        let gap = job(false);
+        let later = job(false);
+        later.publish_cut();
+        later.mark_empty_done();
+        let slots = [None, Some(missing.clone()), Some(gap.clone()), Some(later), None];
+        let mut out = [ptr, std::ptr::null(), std::ptr::null(), std::ptr::null(), ptr];
+        let mut cursor = Prefix::default();
+        assert!(!cursor.advance(&slots, &mut out, true));
+        assert_eq!((cursor.next, cursor.written), (1, 1));
+        missing.mark_empty_done();
+        assert!(!cursor.advance(&slots, &mut out, true));
+        assert_eq!((cursor.next, cursor.written), (2, 1));
+        gap.back_ptr.store(ptr as usize, Release);
+        gap.mark_empty_done();
+        assert!(!cursor.advance(&slots, &mut out, true));
+        assert_eq!(&out[..cursor.written], &[ptr, ptr, ptr]);
+    }
+
+    #[test]
+    fn translator_pool_and_streaming_boosts_follow_worker_affinity() {
+        // frame threads, physical frame cores, background, available, fast, logical, workers, boost-only, active
+        for (frame, physical, background, available, fast, budget, workers, boost_only, active) in [
+            (8, 8, 16, 24, false, 24, 8, 7, 8),
+            (8, 8, 16, 24, true, 8, 3, 2, 3),
+            (8, 8, 16, 12, false, 12, 6, 4, 5),
+            (12, 6, 8, 20, false, 20, 8, 7, 8),
+            (16, 8, 8, 24, false, 24, 8, 7, 8),
+            (8, 4, 0, 8, false, 8, 2, 1, 2),
+            (12, 6, 0, 12, false, 12, 6, 4, 5),
+            (16, 8, 0, 16, false, 16, 8, 6, 7),
+            (8, 8, 0, 16, false, 8, 3, 2, 3),
+        ] {
+            let logical = translator_logical_for(WorkerCpus::new(frame, background, available), fast);
+            assert_eq!(logical, budget);
+            let n = threads_for(logical, physical, None);
+            assert_eq!(n, workers);
+            assert_eq!(boost_cap(logical, n, Pressure::BoostOnly), boost_only);
+            assert_eq!(boost_cap(logical, n, Pressure::Active), active);
+            assert_eq!(boost_cap(logical, n, Pressure::Critical), active);
+        }
+    }
+
+    #[test]
+    fn frame_pool_sizing_honours_physical_cores_and_overrides() {
+        for (logical, physical, expected) in [(6, 6, 2), (8, 4, 2), (8, 8, 3), (12, 6, 6),
+            (16, 8, 8), (24, 12, 8)]
         {
             assert_eq!(threads_for(logical, physical, None), expected);
             assert_eq!(threads_for(logical, physical, Some(7)), 7);
@@ -3855,7 +3746,7 @@ mod scheduler_tests {
     fn pressure_ages_without_new_reads_and_steps_down_only_after_quiet_intervals() {
         use Pressure::*;
         let bus = StreamPressure::default();
-        let sample = |now| bus.sample(now, true, true);
+        let sample = |now| bus.sample(now, true, false);
         assert_eq!(sample(0), Calm);
         bus.publish(1, 10, false);
         assert_eq!(sample(21), Calm);
@@ -3877,7 +3768,7 @@ mod scheduler_tests {
         assert_eq!(sample(711), Calm);
         assert_eq!(sample(712), Active);
         assert_eq!(sample(715), Critical);
-        assert_eq!(bus.sample(716, false, true), Calm);
+        assert_eq!(bus.sample(716, false, false), Calm);
     }
 
     #[test]
@@ -3885,20 +3776,75 @@ mod scheduler_tests {
         use Pressure::*;
         let bus = StreamPressure::default();
         bus.publish(4, 0, false);
-        assert_eq!(bus.sample(0, true, true), Active);
+        assert_eq!(bus.sample(0, true, false), Active);
         bus.detiles.store(3, Release);
         for now in 1..=151 {
             bus.publish(1, now, true);
-            assert_eq!(bus.sample(now, true, true), if now < 151 { Active } else { Calm });
+            assert_eq!(bus.sample(now, true, false), if now < 151 { Active } else { Calm });
         }
         bus.publish(16, 0, true);
         bus.detiles.store(24, Release);
-        assert_eq!(bus.sample(200, false, true), Calm);
+        assert_eq!(bus.sample(200, false, false), Calm);
         assert_eq!(bus.state.load(Acquire), 0);
     }
 
     #[test]
-    fn read_publication_and_urgent_reader_boost_share_the_stream_switch() {
+    fn runtime_rollbacks_default_on_and_honor_the_process_environment() {
+        for (key, actual) in [
+            ("LARP_THIN_BOOST_CAP_STREAMING", streaming_boost_cap()),
+            ("LARP_THIN_STEAL_SMALLEST", steal_smallest()),
+            ("LARP_THIN_PREFIX_FLUSH", prefix_flush()),
+        ] {
+            let value = std::env::var(key).ok();
+            assert_eq!(actual, default_on_flag(value.as_deref()), "{key}");
+            assert!(default_on_flag(None));
+            assert!(!default_on_flag(Some("0")));
+        }
+    }
+
+    #[test]
+    fn streaming_cap_reserves_a_donor_without_shedding_or_parking() {
+        use Pressure::*;
+        for (waiting, age, detiles) in [(1, 15, 0), (8, 0, 0), (0, 0, 12), (16, 40, 24)] {
+            let bus = StreamPressure::default();
+            bus.publish(waiting, 0, true);
+            bus.detiles.store(detiles, Release);
+            assert_eq!(bus.sample(age, false, false), Calm);
+            let level = bus.sample(age, false, true);
+            assert_eq!(level, BoostOnly);
+            assert!(!translate_inline(true, false, || level));
+            assert_eq!(background_limit(6, level), 6);
+            assert_eq!(boost_cap(12, 6, level), 4);
+            assert_eq!(boost_cap(6, 2, level), 1);
+            assert_eq!(boost_cap(12, 1, level), 1);
+            let count = AtomicUsize::new(0);
+            for _ in 0..3 {
+                assert!(reserve_boost(&count, 3, || true));
+            }
+            assert!(!reserve_boost(&count, 3, || unreachable!()));
+            assert!(reserve_boost(&count, 4, || true));
+            assert!(!reserve_boost(&count, 4, || unreachable!()));
+            bus.publish(0, 0, false);
+            bus.detiles.store(0, Release);
+            assert_eq!(bus.sample(50, false, true), BoostOnly);
+            assert_eq!(bus.sample(99, false, true), BoostOnly);
+            assert_eq!(bus.sample(100, false, true), Calm);
+        }
+        let bus = StreamPressure::default();
+        bus.publish(7, 0, true);
+        bus.detiles.store(11, Release);
+        assert_eq!(bus.sample(14, false, true), Calm);
+        for cap in [false, true] {
+            let legacy = bus.sample(40, true, cap);
+            assert_eq!(legacy, Critical);
+            assert!(translate_inline(true, false, || legacy));
+            assert_eq!(background_limit(6, legacy), 3);
+            assert_eq!(boost_cap(12, 6, legacy), 5);
+        }
+    }
+
+    #[test]
+    fn read_publication_does_not_opt_in_the_legacy_reader_boost() {
         for asked in [None, Some(""), Some("0"), Some("off"), Some("false"), Some("no")] {
             assert!(!opt_in_flag(asked));
         }
@@ -3908,8 +3854,8 @@ mod scheduler_tests {
         let enabled = opt_in_flag(std::env::var("LARP_THIN_STREAM_YIELD").ok().as_deref());
         assert_eq!(update_dstorage_pressure(16, Some(std::time::Instant::now()), true), enabled);
         let bus = stream();
-        assert_eq!(bus.reads.load(Acquire) != 0, enabled);
-        if !enabled {
+        assert_eq!(bus.reads.load(Acquire) != 0, stream_enabled());
+        if !stream_enabled() {
             assert_eq!(stream_pressure(), Pressure::Calm);
         }
         update_dstorage_pressure(0, None, false);
@@ -3936,16 +3882,16 @@ mod scheduler_tests {
             let active = if shed { Active } else { Calm };
             let severe = if shed { Critical } else { Calm };
             bus.publish(4, 1, false);
-            assert_eq!(bus.sample(1, true, shed), active);
+            assert_eq!(bus.sample(1, shed, false), active);
             bus.publish(16, 1, false);
-            assert_eq!(bus.sample(1, true, shed), severe);
+            assert_eq!(bus.sample(1, shed, false), severe);
             let bus = StreamPressure::default();
             bus.detiles.store(8, Release);
-            assert_eq!(bus.sample(1, true, shed), active);
+            assert_eq!(bus.sample(1, shed, false), active);
             bus.detiles.store(24, Release);
-            assert_eq!(bus.sample(2, true, shed), severe);
+            assert_eq!(bus.sample(2, shed, false), severe);
             bus.publish(0, 0, false);
-            assert_eq!(bus.sample(500, true, shed), severe);
+            assert_eq!(bus.sample(500, shed, false), severe);
             assert!(!translate_inline(true, true, || unreachable!()));
             assert_eq!(translate_inline(true, false, || severe), shed);
             assert!(!translate_inline(true, false, || Calm));
@@ -4043,7 +3989,7 @@ mod scheduler_tests {
                 assert!(Arc::ptr_eq(&take_required(&mut queue, by_size).unwrap(), r));
             }
             let queue = Mutex::new(ReadyQueue { queue: VecDeque::from(pending.clone()), idle: 3 });
-            let (first, wake) = promote_pending(&mut pending, &queue, by_size);
+            let (first, wake) = promote_pending(&mut pending, &queue, by_size, false);
             assert!(Arc::ptr_eq(&first.unwrap(), &compute));
             assert_eq!(wake, 3);
             for (got, want) in pending.iter().zip(expected) {
@@ -4079,6 +4025,60 @@ mod scheduler_tests {
     }
 
     #[test]
+    fn workers_get_first_pick_and_submit_takes_the_smallest_fifo_tie() {
+        for n in [3, 20] {
+            let jobs: Vec<_> = (0..n).map(|i| {
+                let r = job(true);
+                r.handed_words.store(if i < 2 { 1 } else { i as u64 * 100 }, Release);
+                r
+            }).collect();
+            let mut pending = jobs.clone();
+            pending.push(jobs[0].clone());
+            let other = job(false);
+            let queue = Mutex::new(ReadyQueue { queue: jobs.iter().rev().cloned().collect(), idle: n });
+            held(&queue).queue.push_front(other.clone());
+            let (first, wake) = promote_pending(&mut pending, &queue, true, true);
+            assert!(first.is_none());
+            assert_eq!(wake, n);
+            let ready = &mut held(&queue).queue;
+            assert!(claim_pending(ready, &pending, true, 5, 6).is_none());
+            assert!(Arc::ptr_eq(&take_ready(ready, true, true).unwrap(), jobs.last().unwrap()));
+            for expected in &jobs[..2] {
+                assert!(Arc::ptr_eq(&claim_pending(ready, &pending, true, 6, 6).unwrap(), expected));
+            }
+            // Even if every spawn failed, the submitter makes progress.
+            while claim_pending(ready, &pending, true, 0, 0).is_some() {}
+            assert_eq!(ready.len(), 1);
+            assert!(Arc::ptr_eq(&ready[0], &other));
+        }
+    }
+
+    #[test]
+    fn simultaneous_worker_and_smallest_steals_have_one_owner_each() {
+        let jobs: Vec<_> = (1..=64).map(|words| {
+            let r = job(true);
+            r.handed_words.store(words, Release);
+            r
+        }).collect();
+        let ready = Mutex::new(VecDeque::from(jobs.clone()));
+        let start = std::sync::Barrier::new(2);
+        let claims = std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                start.wait();
+                std::iter::from_fn(|| take_required(&mut held(&ready), true)).collect::<Vec<_>>()
+            });
+            start.wait();
+            let mut claims: Vec<_> = std::iter::from_fn(|| {
+                claim_pending(&mut held(&ready), &jobs, true, 1, 1)
+            }).collect();
+            claims.extend(worker.join().unwrap());
+            claims
+        });
+        assert_eq!(claims.len(), jobs.len());
+        assert!(jobs.iter().all(|r| claims.iter().filter(|c| Arc::ptr_eq(c, r)).count() == 1));
+    }
+
+    #[test]
     fn promotion_orders_only_pending_work_and_claims_each_recording_once() {
         let [small, big, tie, running, other] = std::array::from_fn(|_| job(false));
         small.handed.store(10, Release);
@@ -4094,7 +4094,7 @@ mod scheduler_tests {
                 queue: VecDeque::from([other.clone(), tie.clone(), small.clone(), big.clone()]),
                 idle: 4,
             });
-            let (first, wake) = promote_pending(&mut pending, &queue, by_size);
+            let (first, wake) = promote_pending(&mut pending, &queue, by_size, false);
             let first = first.unwrap();
             assert_eq!(wake, 2);
             let expected = if by_size { [&big, &tie, &small] } else { [&small, &big, &tie] };
@@ -4105,6 +4105,66 @@ mod scheduler_tests {
             assert!(Arc::ptr_eq(&ready.queue[1], expected[2]));
             assert!(Arc::ptr_eq(&ready.queue[2], &other));
         }
+    }
+
+    #[test]
+    fn burst_promotion_matches_scalar_order_and_wake_count() {
+        let mut seed = 17usize;
+        let mut random = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed >> 12
+        };
+        for n in [0, 1, 15, 16, 17, 64] {
+            for by_size in [false, true] {
+                for idle in 0..=6 {
+                    let jobs: Vec<_> = (0..70).map(|i| {
+                        let r = Arc::new(Recording::new(if i % 5 == 0 { 2 } else { 0 }));
+                        r.handed_words.store((random() % 5) as u64, Release);
+                        r.done.store(i % 7 == 0, Release);
+                        r
+                    }).collect();
+                    let mut pending: Vec<_> = (0..n).map(|_| jobs[random() % 60].clone()).collect();
+                    let mut expected = VecDeque::from(jobs[8..].to_vec());
+                    expected.rotate_left(random() % 60);
+                    let queue = Mutex::new(ReadyQueue { queue: expected.clone(), idle });
+                    let mut sorted = pending.clone();
+                    sorted.sort_by_cached_key(|r| std::cmp::Reverse(work_key(r, by_size)));
+                    let mut hits = VecDeque::new();
+                    for rec in sorted {
+                        if !rec.done() && let Some(i) = expected.iter().position(|r| Arc::ptr_eq(r, &rec)) {
+                            hits.push_back(expected.remove(i).unwrap());
+                        }
+                    }
+                    let (first, wake) = promote_pending(&mut pending, &queue, by_size, false);
+                    assert_eq!(first.as_ref().map(Arc::as_ptr), hits.pop_front().as_ref().map(Arc::as_ptr));
+                    assert_eq!(wake, idle.min(hits.len()));
+                    hits.append(&mut expected);
+                    assert!(held(&queue).queue.iter().map(Arc::as_ptr).eq(hits.iter().map(Arc::as_ptr)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn racing_promotions_and_worker_claim_each_entry_once() {
+        let jobs: Vec<_> = (0..64).map(|_| job(true)).collect();
+        let queue = Mutex::new(ReadyQueue { queue: jobs.clone().into(), idle: 1 });
+        let gate = std::sync::Barrier::new(3);
+        let mut claims = std::thread::scope(|scope| {
+            let submit = || {
+                let mut pending = jobs.clone();
+                gate.wait();
+                promote_pending(&mut pending, &queue, true, false).0.unwrap()
+            };
+            let a = scope.spawn(submit);
+            let b = scope.spawn(submit);
+            gate.wait();
+            let worker = held(&queue).queue.pop_front().unwrap();
+            vec![worker, a.join().unwrap(), b.join().unwrap()]
+        });
+        claims.extend(held(&queue).queue.drain(..));
+        assert_eq!(claims.len(), jobs.len());
+        assert!(jobs.iter().all(|r| claims.iter().filter(|c| Arc::ptr_eq(c, r)).count() == 1));
     }
 
     #[test]
@@ -4123,38 +4183,13 @@ mod scheduler_tests {
             queue: VecDeque::from([tiny_one_chunk.clone(), heavy_one_chunk.clone(), multi_chunk.clone()]),
             idle: 1,
         });
-        let (first, wake) = promote_pending(&mut pending, &queue, true);
+        let (first, wake) = promote_pending(&mut pending, &queue, true, false);
         assert!(Arc::ptr_eq(&first.unwrap(), &multi_chunk));
         // 2 remaining promoted items, but only 1 idle worker -> wake == 1.
         assert_eq!(wake, 1);
         let ready = held(&queue);
         assert!(Arc::ptr_eq(&ready.queue[0], &heavy_one_chunk));
         assert!(Arc::ptr_eq(&ready.queue[1], &tiny_one_chunk));
-    }
-
-    #[test]
-    fn wakes_are_one_notify_per_promoted_list_never_a_broadcast() {
-        for n in [0usize, 1, 2, 7] {
-            let mut notified = 0;
-            wake_with(n, || notified += 1);
-            assert_eq!(notified, n, "{n} promoted lists for idle workers wake exactly {n}");
-        }
-    }
-
-    #[test]
-    fn a_wake_for_a_completion_rescans_ready_only_when_a_list_could_be_back_there() {
-        let (required, background) = (job(true), job(false));
-        // A timeout always rescans (a claim can race a worker).
-        assert!(recheck_ready(false, &[required.clone()]));
-        assert!(recheck_ready(false, &[]));
-        // The whole batch required: nothing can have been handed back.
-        assert!(!recheck_ready(true, &[required.clone()]));
-        assert!(!recheck_ready(true, &[]));
-        // One not required (early priority off) may be back in READY.
-        assert!(recheck_ready(true, &[required.clone(), background.clone()]));
-        // ... unless it is already done.
-        background.done.store(true, Release);
-        assert!(!recheck_ready(true, &[required, background]));
     }
 
     #[test]
@@ -4215,188 +4250,6 @@ mod scheduler_tests {
         // SAFETY: the scoped workers have joined. Reclaim the test fixture
         // here so the CPU-only list never enters the device recycling pool.
         unsafe { drop(Box::from_raw(back as *mut List)) };
-    }
-
-    #[test]
-    fn worker_quantum_defaults_to_four_chunks_with_a_bounded_override() {
-        assert_eq!(WORKER_QUANTUM, 4);
-        for asked in [None, Some(""), Some("0"), Some("65"), Some("-1"), Some("four")] {
-            assert_eq!(parse_quantum(asked), WORKER_QUANTUM);
-        }
-        for (asked, n) in [("1", 1), (" 4 ", 4), ("64", 64)] {
-            assert_eq!(parse_quantum(Some(asked)), n);
-        }
-    }
-
-    /// A recording a thread of ours owns (`scheduled`), with `empty` chunks
-    /// of no calls and then CLOSE, on a CPU-only list of ours.
-    fn owned_recording(empty: usize) -> (Arc<Recording>, usize) {
-        let rec = job(true);
-        let back = Box::into_raw(super::upload_tests::closed_list()) as usize;
-        let mut inner = held(&rec.inner);
-        inner.back = back;
-        inner.scheduled = true;
-        // Full-size buffers: translated chunks are recycled into the shared
-        // word pool, which other tests take chunk-sized buffers from.
-        let buffer = || Vec::with_capacity(chunk() + 256);
-        for _ in 0..empty {
-            inner.chunks.push(buffer());
-            inner.advance(&rec.handed);
-        }
-        let mut close = buffer();
-        close.push(CLOSE);
-        inner.chunks.push(close);
-        inner.advance(&rec.handed);
-        drop(inner);
-        rec.back_ptr.store(back, Release);
-        (rec, back)
-    }
-
-    fn reclaim(rec: &Recording, back: usize) {
-        assert_eq!(std::mem::take(&mut held(&rec.inner).back), back);
-        rec.back_ptr.store(0, Release);
-        // SAFETY: no thread translates it any more. Reclaim the fixture so
-        // the CPU-only list never enters the device recycling pool.
-        unsafe { drop(Box::from_raw(back as *mut List)) };
-    }
-
-    struct SlowCore;
-    impl SlowCore {
-        fn set(slow: bool) -> Self {
-            SLOW_CORE.set(Some(slow));
-            Self
-        }
-    }
-    impl Drop for SlowCore {
-        fn drop(&mut self) {
-            SLOW_CORE.set(None);
-        }
-    }
-
-    #[test]
-    fn a_slow_thread_gives_up_an_asked_for_list_only_with_chunks_enough_left() {
-        let _slow = SlowCore::set(true);
-        // Not asked for: translated to the end where it is.
-        let (rec, back) = owned_recording(4);
-        assert!(rec.run(true).is_none());
-        assert!(rec.done());
-        reclaim(&rec, back);
-
-        // Asked for, with fewer than TAKEOVER_MIN_CHUNKS left after the first.
-        let (rec, back) = owned_recording(TAKEOVER_MIN_CHUNKS - 1);
-        rec.takeover.store(true, Release);
-        assert!(rec.run(true).is_none());
-        assert!(rec.done());
-        assert!(!held(&rec.inner).yielded);
-        reclaim(&rec, back);
-
-        // Asked for with enough left: given up after one chunk, still
-        // scheduled so nobody queues it again.
-        let (rec, back) = owned_recording(TAKEOVER_MIN_CHUNKS + 2);
-        rec.takeover.store(true, Release);
-        assert!(rec.run(true).is_none());
-        assert!(!rec.done());
-        assert_eq!(rec.translated.load(Acquire), 1);
-        {
-            let inner = held(&rec.inner);
-            assert!(inner.yielded && inner.scheduled);
-            assert_eq!(inner.pending_chunks(), TAKEOVER_MIN_CHUNKS + 2);
-        }
-        // An inline caller (not a worker) never gives it up: `wait` takes it
-        // and translates the rest here.
-        rec.wait(true);
-        assert!(rec.done());
-        assert!(!held(&rec.inner).yielded);
-        assert_eq!(rec.translated.load(Acquire), rec.handed.load(Acquire));
-        reclaim(&rec, back);
-    }
-
-    #[test]
-    fn a_thread_marks_a_list_slow_while_it_runs_or_after_giving_it_up() {
-        let _slow = SlowCore::set(true);
-        // Translated to the end where it is: no mark left.
-        let (rec, back) = owned_recording(4);
-        assert!(rec.run(true).is_none());
-        assert!(rec.done() && !rec.running_slow.load(Acquire));
-        reclaim(&rec, back);
-
-        // Given up: marked until someone takes it.
-        let (rec, back) = owned_recording(TAKEOVER_MIN_CHUNKS + 2);
-        rec.takeover.store(true, Release);
-        assert!(rec.run(true).is_none());
-        assert!(!rec.done() && rec.running_slow.load(Acquire));
-        rec.wait(true);
-        assert!(rec.done() && !rec.running_slow.load(Acquire));
-        reclaim(&rec, back);
-
-        // An inline caller marks nothing, wherever it runs.
-        let (rec, back) = owned_recording(4);
-        assert!(rec.run(false).is_none());
-        assert!(rec.done() && !rec.running_slow.load(Acquire));
-        reclaim(&rec, back);
-    }
-
-    #[test]
-    fn a_submitter_asks_for_a_list_on_a_slow_core_before_the_first() {
-        let [a, b, c] = [job(true), job(true), job(true)];
-        let pending = vec![a.clone(), b.clone(), c.clone()];
-        let is = |got: &Arc<Recording>, want: &Arc<Recording>| Arc::ptr_eq(got, want);
-        // None on a slower core: the first, as before.
-        assert!(is(takeover_target(&pending, None), &a));
-        // One on a slower core (or given up): that one.
-        c.running_slow.store(true, Release);
-        assert!(is(takeover_target(&pending, None), &c));
-        assert!(is(takeover_target(&pending, Some(&a)), &c));
-        // Two: the one asked for stays asked for; else the first of them.
-        b.running_slow.store(true, Release);
-        assert!(is(takeover_target(&pending, Some(&c)), &c));
-        assert!(is(takeover_target(&pending, None), &b));
-        // None any more: the one asked for while not done, else the first.
-        b.running_slow.store(false, Release);
-        c.running_slow.store(false, Release);
-        assert!(is(takeover_target(&pending, Some(&c)), &c));
-        c.done.store(true, Release);
-        assert!(is(takeover_target(&pending, Some(&c)), &a));
-    }
-
-    #[test]
-    fn a_thread_on_a_fast_core_keeps_an_asked_for_list() {
-        let _fast = SlowCore::set(false);
-        let (rec, back) = owned_recording(TAKEOVER_MIN_CHUNKS + 2);
-        rec.takeover.store(true, Release);
-        assert!(rec.run(true).is_none());
-        assert!(rec.done());
-        assert!(!held(&rec.inner).yielded);
-        reclaim(&rec, back);
-    }
-
-    #[test]
-    fn a_submitter_takes_over_the_list_a_slow_thread_gives_up() {
-        let (rec, back) = owned_recording(TAKEOVER_MIN_CHUNKS + 3);
-        let mut list = super::upload_tests::closed_list();
-        list.object = Object::new(&THIN_FUNCTIONS);
-        held(&list.thin).recording = Some(rec.clone());
-        let front: This = (&raw mut *list).cast_const().cast();
-        let _fast = SlowCore::set(false);
-        std::thread::scope(|scope| {
-            let r = &rec;
-            let worker = scope.spawn(move || {
-                let _slow = SlowCore::set(true);
-                // The thread of ours reaches a chunk boundary only once the
-                // submitter sleeps on the list and has asked for it.
-                while !r.takeover.load(Acquire) {
-                    std::thread::yield_now();
-                }
-                assert!(r.run(true).is_none());
-            });
-            assert_eq!(submitted(&[front]), [back as This]);
-            worker.join().unwrap();
-        });
-        assert!(rec.done());
-        assert_eq!(rec.translated.load(Acquire), rec.handed.load(Acquire));
-        assert!(!held(&rec.inner).yielded);
-        drop(list);
-        reclaim(&rec, back);
     }
 
     #[test]
@@ -4660,7 +4513,7 @@ mod scheduler_tests {
     fn closed_front_releases_its_chunk_buffer_instead_of_hoarding_it() {
         let mut front = Front::default();
         front.begin(0, std::ptr::null());
-        front.put(Plain::DRAW as u64, &[3, 1, 0, 0]);
+        front.put([Plain::DRAW as u64, 3, 1, 0, 0]);
         assert!(front.words.capacity() >= chunk());
         let recording = front.recording.clone().unwrap();
         held(&recording.inner).scheduled = true;
@@ -4988,7 +4841,7 @@ mod elision_tests {
             Plain::RESOLVE_QUERIES as u64, Plain::EXECUTE_INDIRECT as u64, Plain::WRITE32 as u64,
             Plain::WRITE64 as u64, Plain::WAIT_VALUE as u64, Plain::WAIT_VALUE64 as u64,
             Plain::SYNC_CACHE as u64, Plain::SYNC_WAIT as u64, UPLOAD, BARRIER, BARRIER_GROUPS,
-            TARGETS, CLEAR_RTV, CLEAR_DSV, COPY_TEXTURE, TABLE, after(19), after(20), after(21), 0xffff,
+            TARGETS, CLEAR_RTV, CLEAR_DSV, COPY_TEXTURE, COPY_TEXTURE_SNAPSHOT, TABLE, after(19), after(20), after(21), 0xffff,
         ];
         if cfg!(feature = "diagnostics") {
             work.extend([
@@ -5007,31 +4860,77 @@ mod elision_tests {
                 f.begin(0, std::ptr::null());
                 let rec = f.recording.clone().unwrap();
                 // Reserve the translator to inspect both writers' handoffs.
-                // Only UPLOAD owns data, so give it a real box and drain it.
+                // UPLOAD and COPY_TEXTURE_SNAPSHOT own data, so give each a real box and drain it.
                 held(&rec.inner).scheduled = true;
                 let arg = if op == UPLOAD {
                     Box::into_raw(Box::new(Upload {
                         block: vec![0; 16], place: 0, size: 16, _lifetime: None,
                     })) as u64
+                } else if op == COPY_TEXTURE_SNAPSHOT {
+                    Box::into_raw(Box::new(HairCopySnapshot(vec![0; 16].into_boxed_slice()))) as u64
                 } else {
                     0
                 };
                 if blob {
                     f.put_with(op, &[arg], &[]);
                 } else {
-                    f.put(op, &[arg]);
+                    f.put([op, arg]);
                 }
-                f.put(Plain::COMPUTE_CONSTANT as u64, &[0, 1, 0]);
+                f.put([Plain::COMPUTE_CONSTANT as u64, 0, 1, 0]);
                 assert!(f.has_work && !f.handed_any, "opcode {op}, blob {blob}");
                 f.close();
                 assert!(!rec.done());
                 assert_eq!(rec.handed.load(Acquire), 1);
                 assert_eq!(held(&rec.inner).chunks[0].last(), Some(&CLOSE));
-                if op == UPLOAD {
+                if op == UPLOAD || op == COPY_TEXTURE_SNAPSHOT {
+                    if op == COPY_TEXTURE_SNAPSHOT {
+                        rec.abandoned.store(true, Release);
+                    }
                     assert!(rec.run(true).is_none() && rec.done());
                 }
             }
         }
+    }
+
+    #[test]
+    fn hair_table_copy_snapshots_bytes_at_thin_recording_before_source_overwrite() {
+        use super::{COPY_TEXTURE_SNAPSHOT, HairCopySnapshot};
+
+        let mut source = vec![0x42u8; 256];
+        let mut captured = vec![0u8; source.len()];
+        crate::host::fill_at_recording(captured.as_mut_ptr(), source.as_ptr(), source.len());
+
+        // Record into a thin front list and overwrite the title source BEFORE
+        // any translator runs (matching held small-list deferral).
+        let mut f = Front::default();
+        f.begin(0, std::ptr::null());
+        let rec = f.recording.clone().unwrap();
+        held(&rec.inner).scheduled = true;
+        let ptr = Box::into_raw(Box::new(HairCopySnapshot(captured.into_boxed_slice()))) as u64;
+        f.put_with(COPY_TEXTURE_SNAPSHOT, &[ptr, 0, 0], &[]);
+        source.fill(0x99);
+
+        // Inspect the queued command before translation: its owned snapshot
+        // still carries the pre-overwrite bytes.
+        f.close();
+        let chunk = held(&rec.inner).chunks[0].clone();
+        let snap_ptr = commands(&chunk)
+            .find_map(|(op, args)| (op == COPY_TEXTURE_SNAPSHOT).then_some(args[0]))
+            .expect("queued snapshot op");
+        // SAFETY: owned by the untranslated chunk until abandoned below.
+        let bytes = unsafe { &(*(snap_ptr as *const HairCopySnapshot)).0 };
+        assert!(bytes.iter().all(|&b| b == 0x42), "deferred thin copy must keep pre-overwrite bytes");
+
+        // Abandoning and running the recording drains and frees the snapshot.
+        rec.abandoned.store(true, Release);
+        assert!(rec.run(true).is_none() && rec.done());
+
+        // Leaving an unclosed front list also frees any pending snapshot.
+        let mut abandoned_front = Front::default();
+        abandoned_front.begin(0, std::ptr::null());
+        let ptr2 = Box::into_raw(Box::new(HairCopySnapshot(vec![0x77; 64].into_boxed_slice()))) as u64;
+        abandoned_front.put_with(COPY_TEXTURE_SNAPSHOT, &[ptr2, 0, 0], &[]);
+        abandoned_front.leave();
     }
 
     #[test]
@@ -5090,6 +4989,77 @@ mod elision_tests {
 #[cfg(test)]
 mod chunk_tests {
     use super::*;
+
+    #[test]
+    fn fixed_writer_matches_slice_encoding_for_mixed_commands() {
+        let mut front = Front::default();
+        front.put([CLOSE]);
+        assert!(front.words.is_empty());
+        front.begin(0, std::ptr::null());
+        front.words.shrink_to_fit();
+        let mut reference = vec![RESET | (1 << 16), 0];
+        let mut emit = |op: u64, args: &[u64]| {
+            reference.push(op | (args.len() as u64) << 16);
+            reference.extend_from_slice(args);
+        };
+        for i in 0..20 {
+            front.put([TABLE, i, u64::MAX, 0]);
+            emit(TABLE, &[i, u64::MAX, 0]);
+            front.put([ROOT_VIEW, i << 32, 0, i]);
+            emit(ROOT_VIEW, &[i << 32, 0, i]);
+            front.put([BARRIER_GROUPS, i, 0]);
+            emit(BARRIER_GROUPS, &[i, 0]);
+        }
+        front.put([CLOSE]);
+        emit(CLOSE, &[]);
+        assert_eq!(front.words, reference);
+        assert!(commands(&front.words).eq(commands(&reference)));
+    }
+
+    #[test]
+    fn fixed_commands_cross_the_chunk_boundary_as_a_unit() {
+        let mut list = super::upload_tests::closed_list();
+        let front = list.thin.get_mut().unwrap();
+        front.begin(0, std::ptr::null());
+        let recording = front.recording.clone().unwrap();
+        // Inspect the stream without scheduling a translator.
+        held(&recording.inner).scheduled = true;
+
+        let this: This = (&raw mut *list).cast_const().cast();
+        let mut expected = vec![RESET | (1 << 16), 0];
+        while expected.len() + 2 < chunk() {
+            topology(this, 4);
+            expected.extend([Plain::TOPOLOGY as u64 | (1 << 16), 4]);
+        }
+        assert_eq!(recording.handed.load(Acquire), 0);
+        draw_indexed(this, 12, 3, 5, -7, 9);
+        expected.extend([
+            Plain::DRAW_INDEXED as u64 | (5 << 16),
+            12,
+            3,
+            5,
+            (-7i32) as u64,
+            9,
+        ]);
+        assert_eq!(recording.handed.load(Acquire), 1);
+        graphics_view(this, 6, u64::MAX);
+        locked_front(this).close();
+        topology(this, 0);
+        assert!(locked_front(this).words.is_empty());
+
+        let inner = held(&recording.inner);
+        assert_eq!(inner.chunks.len(), 2);
+        assert_eq!(inner.chunks[0], expected);
+        let decoded: Vec<_> = commands(&inner.chunks[0]).collect();
+        assert_eq!(decoded[0], (RESET, &[0][..]));
+        assert_eq!(decoded.last(), Some(&(Plain::DRAW_INDEXED as u64, &[12, 3, 5, (-7i32) as u64, 9][..])));
+        assert!(decoded[1..decoded.len() - 1].iter().all(|&c| c == (Plain::TOPOLOGY as u64, &[4][..])));
+        assert_eq!(commands(&inner.chunks[1]).last(), Some((CLOSE, &[][..])));
+        assert_eq!(
+            inner.chunks[1],
+            [Plain::GRAPHICS_VIEW as u64 | (2 << 16), 6, u64::MAX, CLOSE]
+        );
+    }
 
     #[test]
     fn appending_during_translation_preserves_order_and_word_addresses() {
@@ -5217,141 +5187,6 @@ mod table_lock_tests {
         drop(rewrite);
         assert!(free(6) && free(9) && !rewriting());
     }
-
-    /// Runs `f` on its own thread; a hang past `secs` fails the test.
-    fn within(secs: u64, f: impl FnOnce() + Send + 'static) {
-        let (tx, rx) = std::sync::mpsc::channel();
-        let t = std::thread::spawn(move || {
-            f();
-            let _ = tx.send(());
-        });
-        match rx.recv_timeout(std::time::Duration::from_secs(secs)) {
-            Ok(()) => t.join().unwrap(),
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => t.join().unwrap(),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!("rewrites deadlocked"),
-        }
-    }
-
-    /// Two concurrent rewrites (sharded global blocks under
-    /// `LARP_DEFER_LISTS`), each holding a table and then writing the
-    /// other's: a lock cycle with blocking table locks. One goes on without
-    /// the other's lock; both end and every lock is given back.
-    #[test]
-    fn crossed_rewrites_of_two_tables_never_deadlock() {
-        const A: usize = 40;
-        const B: usize = 41;
-        within(30, || {
-            let gave_up = OWNER_GAVE_UP.load(Relaxed);
-            let both = Arc::new(std::sync::Barrier::new(2));
-            let threads: Vec<_> = [(A, B), (B, A)]
-                .into_iter()
-                .map(|(first, second)| {
-                    let both = Arc::clone(&both);
-                    std::thread::spawn(move || {
-                        let rewrite = Rewriting::begin();
-                        table_writing(first as u32);
-                        assert!(!free(first));
-                        both.wait();
-                        table_writing(second as u32);
-                        drop(rewrite);
-                    })
-                })
-                .collect();
-            for t in threads {
-                t.join().unwrap();
-            }
-            assert!(OWNER_GAVE_UP.load(Relaxed) > gave_up, "the cycle was broken");
-            assert!(free(A) && free(B));
-            assert!(OWNER[A].load(SeqCst).is_null() && OWNER[B].load(SeqCst).is_null());
-        });
-    }
-
-    /// Eight rewrites taking random overlapping sets of tables in random
-    /// order while draws read them: no deadlock; a table owned by a rewrite
-    /// is written by it alone and read by no draw meanwhile.
-    #[test]
-    fn concurrent_rewrites_in_any_table_order_stress() {
-        const BASE: usize = 64;
-        const SPAN: usize = 8;
-        static WRITERS: [AtomicUsize; SPAN] = [const { AtomicUsize::new(0) }; SPAN];
-        static VIOLATIONS: AtomicUsize = AtomicUsize::new(0);
-        static OWNED: AtomicUsize = AtomicUsize::new(0);
-        static STOP: AtomicBool = AtomicBool::new(false);
-        within(60, || {
-            let writers: Vec<_> = (0..8u64)
-                .map(|t| {
-                    std::thread::spawn(move || {
-                        let mut x = 0x9E37_79B9_7F4A_7C15u64 ^ (t + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-                        let mut next = move || {
-                            x ^= x << 13;
-                            x ^= x >> 7;
-                            x ^= x << 17;
-                            x
-                        };
-                        for _ in 0..300 {
-                            let rewrite = Rewriting::begin();
-                            let mut mine = Vec::new();
-                            for _ in 0..(2 + next() % 4) {
-                                let k = (next() % SPAN as u64) as usize;
-                                table_writing((BASE + k) as u32);
-                                if OWNER[BASE + k].load(SeqCst) == rewriter_cell() && !mine.contains(&k) {
-                                    if WRITERS[k].fetch_add(1, SeqCst) != 0 {
-                                        VIOLATIONS.fetch_add(1, SeqCst);
-                                    }
-                                    OWNED.fetch_add(1, Relaxed);
-                                    mine.push(k);
-                                }
-                                if next() % 4 == 0 {
-                                    std::thread::yield_now();
-                                }
-                            }
-                            for &k in &mine {
-                                WRITERS[k].fetch_sub(1, SeqCst);
-                            }
-                            drop(rewrite);
-                        }
-                    })
-                })
-                .collect();
-            let readers: Vec<_> = (0..4usize)
-                .map(|r| {
-                    std::thread::spawn(move || {
-                        let mut k = r;
-                        while !STOP.load(Relaxed) {
-                            k = (k + 3) % SPAN;
-                            let lane = r % lanes();
-                            let _read = LOCKS[BASE + k][lane].0.read().unwrap_or_else(|e| e.into_inner());
-                            if WRITERS[k].load(SeqCst) != 0 {
-                                VIOLATIONS.fetch_add(1, SeqCst);
-                            }
-                        }
-                    })
-                })
-                .collect();
-            for t in writers {
-                t.join().unwrap();
-            }
-            STOP.store(true, Relaxed);
-            for t in readers {
-                t.join().unwrap();
-            }
-            assert_eq!(VIOLATIONS.load(SeqCst), 0, "an owned table was written or read alongside its rewrite");
-            assert!(OWNED.load(Relaxed) > 1000, "rewrites owned their tables");
-            for k in 0..SPAN {
-                assert!(free(BASE + k));
-                assert!(OWNER[BASE + k].load(SeqCst).is_null());
-            }
-        });
-    }
-
-    #[test]
-    fn alike_cores_ask_only_for_the_serial_tail() {
-        use cores::TakeoverMode::*;
-        assert!(alike_cores_tail(Auto, false, 1));
-        assert!(!alike_cores_tail(Auto, false, 2), "parallel lists keep their threads");
-        assert!(!alike_cores_tail(Auto, true, 1), "hybrid hosts: by core speed");
-        assert!(!alike_cores_tail(Off, false, 1), "LARP_THIN_TAKEOVER=0");
-    }
 }
 
 #[cfg(test)]
@@ -5394,13 +5229,13 @@ mod upload_tests {
                 size: 64,
                 _lifetime: Some(owners.clone()),
             });
-            front.put(UPLOAD, &[Box::into_raw(upload) as u64]);
+            front.put([UPLOAD, Box::into_raw(upload) as u64]);
         };
         let mut front = Front::default();
         front.begin(0, std::ptr::null());
         record(&mut front);
         // A payload can look like an upload header. Only visit command boundaries.
-        front.put(RESET, &[UPLOAD | (1 << 16), 0]);
+        front.put([RESET, UPLOAD | (1 << 16), 0]);
         record(&mut front);
         assert_eq!(Arc::strong_count(&owners), 3);
         front.begin(0, std::ptr::null());
@@ -5488,11 +5323,155 @@ mod upload_tests {
 
     #[test]
     fn backs_cache_is_tightly_bounded_well_below_whiskey() {
-        // Direct + compute back-list cache stays <= 384 total (NOT Whiskey's 512)
-        // so idle back-lists cannot hoard Bind/upload VRAM, while one ADS
-        // frame's 180-225 lists are all kept (no create/destroy churn).
-        assert_eq!(super::backs_most(), (std::thread::available_parallelism().map_or(16, |n| n.get()) * 12).clamp(48, 192));
-        assert!(super::backs_most() <= 192);
+        // Direct + compute back-list cache stays <= 96 total (NOT Whiskey's 512)
+        // so idle back-lists cannot hoard Bind/upload VRAM.
+        assert!(super::BACKS_MOST <= 48);
+        assert!(super::BACKS_MOST * 2 <= 96);
+    }
+
+    #[test]
+    fn only_shells_that_hold_nothing_are_kept_past_the_limit() {
+        let pools = Default::default();
+        let retire = |back: Box<List>| {
+            let mut recording = super::Recording::new(0);
+            let inner = recording.inner.get_mut().unwrap();
+            inner.closed = true;
+            inner.back = Box::into_raw(back) as usize;
+            recording.retire_back(&pools);
+        };
+        let kept = || super::held(&pools[usize::from(compute_for(0))]).len();
+        for _ in 0..super::BACKS_MOST + 20 {
+            let mut back = back_list_boxed(0);
+            // Its state was used, or its tables given back.
+            back.recorded.get_mut().unwrap().tables_done();
+            retire(back);
+        }
+        assert_eq!(kept(), super::BACKS_MOST);
+        for _ in 0..super::BACKS_PRISTINE_MOST {
+            let mut back = back_list_boxed(0);
+            // A submission took the recording and left a cleared state.
+            let list = back.recorded.get_mut().unwrap();
+            list.pristine = false;
+            list.taken = true;
+            drop(list.take_payload());
+            retire(back);
+        }
+        assert_eq!(kept(), super::BACKS_PRISTINE_MOST);
+        for addr in super::held(&pools[usize::from(compute_for(0))]).drain(..) {
+            // SAFETY: the isolated pool owns each returned shell exactly once.
+            unsafe { drop(Box::from_raw(addr as *mut List)) };
+        }
+    }
+
+    fn drop_and_reclaim_back(back: Box<List>) -> Box<List> {
+        let mut recording = super::Recording::new(0);
+        let addr = Box::into_raw(back) as usize;
+        recording.inner.get_mut().unwrap().back = addr;
+        let pools = Default::default();
+        recording.retire_back(&pools);
+        let back = super::held(&pools[usize::from(compute_for(0))]).pop().unwrap();
+        assert_eq!(back, addr);
+        // SAFETY: this fixture owns the box again after removing it from BACKS.
+        unsafe { Box::from_raw(back as *mut List) }
+    }
+
+    #[test]
+    fn back_overflow_returns_every_settled_lease_before_discarding_shells() {
+        let pools = Default::default();
+        for _ in 0..200 {
+            let mut recording = super::Recording::new(0);
+            let mut back = back_list_boxed(0);
+            let list = back.recorded.get_mut().unwrap();
+            assert!(list.host.is_none());
+            let lease = lease_tests::stub();
+            list.host = Some(lease.clone());
+            list.closed = true;
+            // As the reset that gave it the host does.
+            assert!(std::mem::take(&mut list.pristine));
+            let inner = recording.inner.get_mut().unwrap();
+            inner.closed = true;
+            inner.back = Box::into_raw(back) as usize;
+            recording.retire_back(&pools);
+            // Simulate a final diagnostic borrower. Even a cached shell
+            // must relinquish the lease, eligible for IDLE at last drop.
+            assert_eq!(Arc::strong_count(&lease), 1);
+            assert!(lease.reclaimable.load(super::Relaxed));
+        }
+        let mut backs = super::held(&pools[usize::from(compute_for(0))]);
+        assert_eq!(backs.len(), super::BACKS_MOST);
+        for addr in backs.drain(..) {
+            // SAFETY: the isolated pool owns each returned shell exactly once.
+            let mut shell = unsafe { Box::from_raw(addr as *mut List) };
+            assert!(shell.recorded.get_mut().unwrap().host.is_none());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires an isolated D3D12 device and idle pool"]
+    fn back_overflow_reuses_the_same_native_list_without_an_allocator() {
+        use windows::core::Interface;
+        let pools = Default::default();
+        let host = crate::host::host().expect("D3D12 host");
+        let mut native = Box::new(host.new_closed_list_for(false).unwrap());
+        let identity = native.list.as_raw();
+        for _ in 0..200 {
+            let mut recording = super::Recording::new(0);
+            let mut back = back_list_boxed(0);
+            native.open();
+            let list = back.recorded.get_mut().unwrap();
+            list.host = Some(HostLease::new(native));
+            list.pristine = false;
+            recording.inner.get_mut().unwrap().back = Box::into_raw(back) as usize;
+            recording.abandoned.store(true, super::Relaxed);
+            recording.retire_back(&pools);
+            native = idle_list(false).expect("closed back returned to IDLE");
+            assert!(native.released() && native.untouched());
+            assert_eq!(native.list.as_raw(), identity);
+        }
+        let mut backs = super::held(&pools[0]);
+        assert_eq!(backs.len(), super::BACKS_MOST);
+        for addr in backs.drain(..) {
+            // SAFETY: this isolated pool owns each returned shell exactly once.
+            unsafe { drop(Box::from_raw(addr as *mut List)) };
+        }
+    }
+
+    #[test]
+    fn recording_drop_cleans_before_pooling() {
+        let mut back = closed_list();
+        let list = back.recorded.get_mut().unwrap();
+        let part = lease_tests::stub();
+        let weak = Arc::downgrade(&part);
+        list.earlier.push(Part { waits: Vec::new(), host: part });
+        list.uploads.push(vec![42]);
+        list.gate.push(ValueWait { address: 0, comparison: 8, reference: 0, mask: None });
+        let mut back = drop_and_reclaim_back(back);
+        let list = back.recorded.get_mut().unwrap();
+        assert!(list.earlier.is_empty() && list.uploads.is_empty() && list.gate.is_empty());
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires an isolated D3D12 device and registered upload object"]
+    fn abandoned_back_releases_allocator_and_returns_constant_slab() {
+        let device = crate::host::host().expect("D3D12 host");
+        crate::shadow::first_upload_tests::with_object(|bytes| {
+            let address = bytes.as_ptr() as u64;
+            let shadow = crate::shadow::find(address, 4).unwrap();
+            let mut back = closed_list();
+            let host = HostLease::new(Box::new(device.new_list().unwrap()));
+            let slab = host.card_constants_at(&shadow, address, 4).unwrap();
+            assert!(!host.released());
+            back.recorded.get_mut().unwrap().host = Some(host);
+            let mut back = drop_and_reclaim_back(back);
+            assert!(back.recorded.get_mut().unwrap().host.is_none());
+            let next = device.new_list().unwrap();
+            assert_eq!(next.card_constants_at(&shadow, address, 4).unwrap(), slab);
+            next.close();
+            next.release();
+        });
     }
 
     #[test]
@@ -5500,53 +5479,62 @@ mod upload_tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let mut back = closed_list();
-        let data = back.recorded.get_mut().unwrap();
-        data.uploads.push(vec![42]);
-        data.state.set_quad_mask(0x1234);
         let addr = (&raw mut *back) as usize;
         let mut front = closed_list();
         front.object = Object::new(&THIN_FUNCTIONS);
-        let recording = Arc::new(super::Recording::new(0));
-        // Publish a completed, fixture-owned back without putting it in
-        // the worker pool. Both lists live until all submitters have joined.
-        recording.back_ptr.store(addr, Ordering::Release);
-        recording.done.store(true, Ordering::Release);
-        front.thin.get_mut().unwrap().recording = Some(recording);
         let title = (&raw mut *front) as usize;
         let barrier = std::sync::Barrier::new(4);
         let transfers = AtomicUsize::new(0);
-        std::thread::scope(|scope| {
-            for worker in 0..4 {
-                let barrier = &barrier;
-                let transfers = &transfers;
-                scope.spawn(move || {
-                    barrier.wait();
-                    for _ in 0..64 {
-                        let lists = super::submitted(&[title as This, title as This]);
-                        assert_eq!(lists, [addr as This; 2]);
-                        assert_eq!(super::submitted_as(title as This), addr as This);
-                        if worker < 2 {
-                            tables_done(&lists);
-                            continue;
-                        }
-                        if worker == 2 {
-                            assert!(detach(&lists).0.is_empty());
-                        } else {
-                            assert!(detach_parts(&lists).is_empty());
-                        }
-                        // A hostless fixture cannot swap a D3D12 list. Exercise
-                        // the same payload transfer under the production guard.
-                        let (uploads, _state) = locked_recording(lists[0]).take_payload();
-                        if !uploads.is_empty() {
-                            assert_eq!(uploads, [vec![42]]);
-                            transfers.fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
-                });
+        // Reset only between submissions. The fixture owns the back across
+        // generations and simulates a completed translation of each RESET.
+        for generation in 0..16 {
+            assert_eq!(super::list_reset(title as This, title as This, std::ptr::null()), S_OK);
+            {
+                let mut data = locked_recording(addr as This);
+                data.uploads.push(vec![generation]);
+                data.state.set_quad_mask(0x1234);
             }
-        });
-        assert!(front.thin.get_mut().unwrap().submitted);
-        assert_eq!(transfers.load(Ordering::Relaxed), 1);
+            {
+                let mut front = super::locked_front(title as This);
+                front.words.clear();
+                front.closed = true;
+                let recording = front.recording.as_ref().unwrap();
+                recording.back_ptr.store(addr, Ordering::Release);
+                recording.done.store(true, Ordering::Release);
+            }
+            std::thread::scope(|scope| {
+                for worker in 0..4 {
+                    let barrier = &barrier;
+                    let transfers = &transfers;
+                    scope.spawn(move || {
+                        barrier.wait();
+                        for _ in 0..4 {
+                            let lists = super::submitted(&[title as This, title as This]);
+                            assert_eq!(lists, [addr as This; 2]);
+                            assert_eq!(super::submitted_as(title as This), addr as This);
+                            if worker < 2 {
+                                tables_done(&lists);
+                                continue;
+                            }
+                            if worker == 2 {
+                                assert!(detach(&lists).0.is_empty());
+                            } else {
+                                assert!(detach_parts(&lists).is_empty());
+                            }
+                            // A hostless fixture cannot swap a D3D12 list. Exercise
+                            // the same payload transfer under the production guard.
+                            let (uploads, _state) = locked_recording(lists[0]).take_payload();
+                            if !uploads.is_empty() {
+                                assert_eq!(uploads, [vec![generation]]);
+                                transfers.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    });
+                }
+            });
+            assert!(super::locked_front(title as This).submitted);
+            assert_eq!(transfers.load(Ordering::Relaxed), generation as usize + 1);
+        }
     }
 
     #[test]
@@ -5578,10 +5566,10 @@ mod upload_tests {
 
                     let mut back = closed_list();
                     let back_this: This = (&raw mut *back).cast_const().cast();
-                    let abandoned = std::sync::atomic::AtomicBool::new(false);
+                    let recording = super::Recording::new(0);
 
                     barrier.wait();
-                    let (calls, closed) = super::translate(back_this, &stream, &abandoned);
+                    let (calls, closed) = super::translate(back_this, &stream, &recording);
                     assert_eq!(calls, 6); // RESET + 3 draws + 2 dispatches
                     assert!(!closed);
                 });
@@ -5629,57 +5617,10 @@ mod upload_tests {
             // Translate on a hostless back list (verifies SmallVec decode without panic/OOB).
             let mut back = closed_list();
             let back_this: This = (&raw mut *back).cast_const().cast();
-            let abandoned = std::sync::atomic::AtomicBool::new(false);
-            let (calls, closed) = super::translate(back_this, &stream, &abandoned);
+            let recording = super::Recording::new(0);
+            let (calls, closed) = super::translate(back_this, &stream, &recording);
             assert_eq!(calls, 1);
             assert!(!closed);
         }
-    }
-}
-
-#[cfg(test)]
-mod wait_claim_tests {
-    use super::{PENDING_FEW, PendingRanks, claim_ranked};
-    use std::collections::VecDeque;
-
-    /// What the scan per pending list found: for each in order, its first
-    /// place in the queue.
-    fn per_list(queue: &mut VecDeque<usize>, pending: &[usize]) -> Option<usize> {
-        for p in pending {
-            if let Some(pos) = queue.iter().position(|q| q == p) {
-                return queue.remove(pos);
-            }
-        }
-        None
-    }
-
-    #[test]
-    fn one_pass_claim_takes_what_the_scan_per_list_took() {
-        for len in [0, 1, 3, PENDING_FEW, PENDING_FEW + 1, 40] {
-            for seed in 0..64usize {
-                let pending: Vec<usize> = (0..len).map(|i| (i * 7 + seed * 13) % 97 + 1).collect();
-                let mut queue: VecDeque<usize> = (0..30).map(|i| (i * 31 + seed * 5) % 101 + 1).collect();
-                let mut expected = queue.clone();
-                let ranks = PendingRanks::of_keys(pending.iter().copied(), pending.len());
-                assert!(matches!(ranks, PendingRanks::Few(_)) == (len <= PENDING_FEW));
-                let got = claim_ranked(&mut queue, |&q| ranks.rank_of(q));
-                assert_eq!(got, per_list(&mut expected, &pending), "len {len} seed {seed}");
-                assert_eq!(queue, expected, "the rest keep their order");
-            }
-        }
-    }
-
-    #[test]
-    fn a_pending_list_named_twice_ranks_by_its_first_place() {
-        let pending: Vec<usize> = (1..=PENDING_FEW + 4).chain([3]).collect();
-        let ranks = PendingRanks::of_keys(pending.iter().copied(), pending.len());
-        assert_eq!(ranks.rank_of(3), Some(2));
-        let mut queue: VecDeque<usize> = [50, 9, 3, 2, 60].into_iter().collect();
-        assert_eq!(claim_ranked(&mut queue, |&q| ranks.rank_of(q)), Some(2));
-        assert_eq!(queue, [50, 9, 3, 60]);
-        assert_eq!(claim_ranked(&mut queue, |&q| ranks.rank_of(q)), Some(3));
-        assert_eq!(claim_ranked(&mut queue, |&q| ranks.rank_of(q)), Some(9));
-        assert_eq!(claim_ranked(&mut queue, |&q| ranks.rank_of(q)), None);
-        assert_eq!(queue, [50, 60]);
     }
 }

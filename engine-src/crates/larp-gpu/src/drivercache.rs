@@ -9,6 +9,7 @@ use windows_sys::Win32::System::Memory::WIN32_MEMORY_REGION_INFORMATION;
 const LOOKS: u32 = 5;
 const PIECE: usize = 64 << 20;
 const PAGE: usize = 4096;
+const LARGE_VIEW: usize = 1 << 30;
 
 // Advisory only. The pipeline queue always has its own deadline and never
 // waits for this idle thread to finish or assumes a trim freed any RAM.
@@ -23,15 +24,28 @@ pub(crate) fn pressure_check_pending() -> bool {
 static WORKER: OnceLock<std::thread::Thread> = OnceLock::new();
 static PENDING: AtomicBool = AtomicBool::new(false);
 static RETRIM: AtomicBool = AtomicBool::new(false);
+static PROBING: AtomicBool = AtomicBool::new(false);
 static WARM_MAPPED: AtomicBool = AtomicBool::new(false);
 static LAST_MAPPED_MB: AtomicU64 = AtomicU64::new(0);
+// RAM ran out during a bulk build ([`pressure_now`]), and a pass is running.
+static CRITICAL: AtomicBool = AtomicBool::new(false);
+static RUNNING: AtomicBool = AtomicBool::new(false);
+const LOW_RAM_RETRIM_BYTES: u64 = 2 << 30;
+const PRESSURE_RETRIM_COOLDOWN_MS: u64 = 60_000;
+static LAST_PRESSURE_RETRIM_MS: AtomicU64 = AtomicU64::new(0);
+/// When the worker's cooldown ends ([`BurstTimer::cool_down`]).
+static RESTED_MS: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn adaptive() -> bool {
     WORKER.get().is_some()
 }
 
 pub(crate) fn warm_mapped() -> bool {
-    WARM_MAPPED.load(Ordering::Relaxed)
+    WARM_MAPPED.load(Ordering::Acquire) && !is_probing()
+}
+
+pub(crate) fn is_probing() -> bool {
+    PROBING.load(Ordering::Acquire)
 }
 
 pub(crate) fn last_mapped_mb() -> u64 {
@@ -48,15 +62,26 @@ pub(crate) fn long_wait() {
     }
 }
 
-/// Physical RAM just ran short ([`crate::heaps::second`]): the driver's
-/// shader cache mappings are the largest pages to give back. Request a pass
-/// now rather than at the next completion.
-pub(crate) fn physical_pressure_rose() {
-    if let Some(worker) = WORKER.get()
-        && request_retrim(crate::pipeline::recovering_preloads())
-    {
+/// Free RAM just became critical during a bulk build: look now, not after two
+/// polled samples. Called with the pipeline queue locked, so it only leaves a
+/// note and wakes the worker.
+pub(crate) fn pressure_now() {
+    if let Some(worker) = WORKER.get() {
+        request_critical(&CRITICAL, &PENDING);
         worker.unpark();
     }
+}
+
+/// Every pass that trims earlier views again goes through [`BurstTimer`] and
+/// so shares its cooldown: lasting pressure must not trim back to back.
+fn request_critical(critical: &AtomicBool, pending: &AtomicBool) {
+    critical.store(true, Ordering::Relaxed);
+    pending.store(true, Ordering::Release);
+}
+
+/// Whether a pass that can return RAM is pending or running.
+pub(crate) fn reclaiming() -> bool {
+    adaptive() && (PENDING.load(Ordering::Relaxed) || RUNNING.load(Ordering::Relaxed))
 }
 
 fn request_retrim(preloading: bool) -> bool {
@@ -68,49 +93,77 @@ fn request_retrim(preloading: bool) -> bool {
     true
 }
 
+fn try_request_pressure_retrim(
+    preloading: bool,
+    headroom: Option<(u64, u64)>,
+    now_ms: u64,
+    last_ms: &AtomicU64,
+) -> bool {
+    if preloading {
+        return false;
+    }
+    let Some((_, physical)) = headroom else {
+        return false;
+    };
+    if physical >= LOW_RAM_RETRIM_BYTES {
+        return false;
+    }
+    let stamp = now_ms.max(1);
+    loop {
+        let prev = last_ms.load(Ordering::Acquire);
+        if prev != 0 && now_ms.saturating_sub(prev) < PRESSURE_RETRIM_COOLDOWN_MS {
+            return false;
+        }
+        if last_ms
+            .compare_exchange_weak(prev, stamp, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            return true;
+        }
+    }
+}
+
+/// Wakes the idle DXCache trimmer after startup when physical RAM drops
+/// under [`LOW_RAM_RETRIM_BYTES`], rate-limited to once per cooldown.
+/// Called by `heaps::second` under `ram_pressure` hysteresis; checking
+/// [`LOW_RAM_RETRIM_BYTES`] avoids re-trimming DXCache on commit-only pressure.
+///
+/// Returns whether it asked for a pass that starts now: `crate::ram` gives
+/// that pass a head start over what the layer would have to make again. One
+/// that has to wait for the cooldown after another gets none.
+pub(crate) fn on_low_ram(headroom: Option<(u64, u64)>) -> bool {
+    if let Some(worker) = WORKER.get()
+        && last_mapped_mb() != 0
+        && try_request_pressure_retrim(
+            crate::pipeline::recovering_preloads(),
+            headroom,
+            crate::host::now_ms(),
+            &LAST_PRESSURE_RETRIM_MS,
+        )
+        && request_retrim(false)
+    {
+        worker.unpark();
+        return crate::host::now_ms() >= RESTED_MS.load(Ordering::Relaxed);
+    }
+    false
+}
+
 fn take_retrim(look: Option<u32>) -> bool {
     look.is_none() && RETRIM.swap(false, Ordering::Relaxed)
 }
 
-// Adapted from NEAT v0.2.0 (clemthohere/NEAT-Xbox-compatibility-layer), GPL-3.0-or-later
-/// A pass asked for by the end of startup's pipeline warming
-/// ([`startup_warming_finished`]), not yet run.
-static AFTER_STARTUP: AtomicBool = AtomicBool::new(false);
-
-/// Trim once after pipeline warming by default, even with ample headroom.
-fn parse_after_startup(raw: Option<&str>) -> bool {
-    raw.is_none_or(|raw| !matches!(raw.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+/// A critical request trims earlier views again, as the driver faults them
+/// back in, unless the pass it waited for has already returned the RAM.
+fn take_critical(flag: &AtomicBool, look: Option<u32>, still_low: impl FnOnce() -> bool) -> bool {
+    look.is_none() && flag.swap(false, Ordering::Relaxed) && still_low()
 }
 
-fn after_startup_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| parse_after_startup(std::env::var("LARP_DRIVER_CACHE_TRIM_AFTER_STARTUP").ok().as_deref()))
-}
-
-/// Warming can bring GiBs of mapped DXCache pages back into the working set.
-/// Revisit all views, including those in DONE. Only native NVIDIA automatic
-/// and pressure schedules publish a worker. Report mode remains read-only.
-pub(crate) fn startup_warming_finished() {
-    if !after_startup_enabled() {
-        return;
-    }
-    if let Some(worker) = WORKER.get() {
-        request_after_startup(&AFTER_STARTUP, &PENDING);
-        worker.unpark();
-    }
-}
-
-fn request_after_startup(after: &AtomicBool, pending: &AtomicBool) {
-    after.store(true, Ordering::Release);
-    pending.store(true, Ordering::Release);
-}
-
-fn take_after_startup(after: &AtomicBool) -> bool {
-    after.swap(false, Ordering::Acquire)
+fn ram_low() -> bool {
+    crate::pipeline::compile_budget(usize::MAX).1 == Some(crate::pipeline::MemoryLimit::Ram)
 }
 
 fn request_check(pending: &AtomicBool, preloading: bool) -> bool {
-    !preloading && !pending.swap(true, Ordering::AcqRel)
+    !preloading && !pending.swap(true, Ordering::Relaxed)
 }
 
 pub(crate) fn uncached_pipeline_created() {
@@ -147,7 +200,30 @@ impl BurstTimer {
 
     fn completed(&mut self, now: Instant) {
         self.due = None;
-        self.allowed = Some(now + Self::COOLDOWN);
+        self.cool_down(now);
+    }
+
+    /// A scheduled look trimmed as well. A request it left pending waits as
+    /// long as after any other pass. The one place a cooldown starts, so
+    /// [`on_low_ram`] knows of each, also after a pass that found nothing.
+    fn cool_down(&mut self, now: Instant) {
+        let allowed = now + Self::COOLDOWN;
+        self.allowed = Some(allowed);
+        self.due = self.due.map(|due| due.max(allowed));
+        let rested = crate::host::now_ms().saturating_add(Self::COOLDOWN.as_millis() as u64);
+        RESTED_MS.store(rested, Ordering::Relaxed);
+    }
+
+    /// After a scheduled look. One that RAM pressure pulled forward wants the
+    /// views trimmed before as well, as they can be what came back. It never
+    /// trims those itself: the request waits for the shared cooldown.
+    fn looked(&mut self, now: Instant, trimmed: bool, early: bool, critical: &AtomicBool, pending: &AtomicBool) {
+        if trimmed {
+            self.cool_down(now);
+        }
+        if early {
+            request_critical(critical, pending);
+        }
     }
 
     // A proactive pass neither consumes a scheduled look nor restarts the
@@ -160,7 +236,7 @@ impl BurstTimer {
             }
             let delay = self.delay(now, PENDING.load(Ordering::Acquire));
             if delay == Some(Duration::ZERO) {
-                PENDING.store(false, Ordering::Release);
+                PENDING.store(false, Ordering::Relaxed);
                 inspect();
                 self.completed(Instant::now());
                 continue;
@@ -185,11 +261,6 @@ enum Schedule {
 }
 
 impl Schedule {
-    fn configured() -> Option<Self> {
-        static SCHEDULE: OnceLock<Option<Schedule>> = OnceLock::new();
-        *SCHEDULE.get_or_init(|| Self::parse(std::env::var("LARP_DRIVER_CACHE_TRIM").ok().as_deref()))
-    }
-
     fn parse(value: Option<&str>) -> Option<Self> {
         match value.unwrap_or("1").trim() {
             "report" => Some(Self::Report),
@@ -206,65 +277,14 @@ impl Schedule {
         })
     }
 
-    fn adaptive(self, nvidia: bool, wine: bool) -> bool {
-        nvidia && !wine && matches!(self, Self::Automatic | Self::Pressure)
+    fn adaptive(self, allowed: bool) -> bool {
+        allowed && matches!(self, Self::Automatic | Self::Pressure)
     }
 
     fn keep_waiting(self, look: u32, accelerated: bool) -> bool {
         self == Self::Pressure && !accelerated && look < LOOKS
     }
 }
-
-/// Free physical RAM and free commit above which the automatic schedule
-/// leaves the driver's cache in the working set ([`skips_trim`]).
-const AMPLE_MEMORY: u64 = 8 << 30;
-
-/// `LARP_DRIVER_CACHE_TRIM_PRESSURE` (default on; `0`/`off` trims
-/// unconditionally, as before): the automatic schedule trims the driver's
-/// cache only under memory pressure.
-fn parse_pressure_gate(raw: Option<&str>) -> bool {
-    raw.is_none_or(|raw| !matches!(raw.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
-}
-
-fn pressure_gate() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = parse_pressure_gate(std::env::var("LARP_DRIVER_CACHE_TRIM_PRESSURE").ok().as_deref());
-        tracing::info!(
-            on,
-            ample_mb = AMPLE_MEMORY >> 20,
-            "driver shader cache: automatic trims only under RAM or commit pressure (LARP_DRIVER_CACHE_TRIM_PRESSURE)"
-        );
-        on
-    })
-}
-
-/// Whether `headroom` (free commit, free physical RAM; bytes) leaves
-/// [`AMPLE_MEMORY`] of both. Unknown is not ample.
-pub(crate) fn ample_memory(headroom: Option<(u64, u64)>) -> bool {
-    matches!(headroom, Some((commit, physical)) if commit > AMPLE_MEMORY && physical > AMPLE_MEMORY)
-}
-
-/// Whether a pass of `schedule` leaves the cache's pages in the working
-/// set: the automatic schedule with the pressure gate on, a pass not
-/// advanced by startup pressure (`early`) nor asked for by the end of
-/// startup's warming (`after_startup`, [`startup_warming_finished`]), and
-/// ample memory. Trimming then frees nothing anyone needs and costs every
-/// page the driver reads next a fault: a page fault per 4 KiB of cache on
-/// each in-world compile after every burst. Explicit schedules (`pressure`,
-/// `report`, seconds) keep their own behaviour.
-fn skips_trim(
-    schedule: Schedule,
-    gate: bool,
-    early: bool,
-    after_startup: bool,
-    headroom: Option<(u64, u64)>,
-) -> bool {
-    schedule == Schedule::Automatic && gate && !early && !after_startup && ample_memory(headroom)
-}
-
-/// Passes that left the cache in the working set ([`skips_trim`]).
-static TRIMS_SKIPPED: AtomicU64 = AtomicU64::new(0);
 
 fn physical_pressure(sample: Option<(u64, u64)>, floor: Option<u64>) -> bool {
     matches!((sample, floor), (Some((commit, ram)), Some(limit)) if ram < limit && commit >= limit)
@@ -296,8 +316,170 @@ fn wait_for_pressure(
 
 /// Whether a mapped file is the driver's shader cache, by its path as the
 /// system gives it (`\Device\HarddiskVolumeN\...\NVIDIA\DXCache\x.nvph`).
+///
+/// @HombaGay420 (#3816): a relocated cache (`%LOCALAPPDATA%\NVIDIA\DXCache` as a junction or
+/// symlink to another folder, #3815) maps under its target's path instead, so
+/// views under the resolved cache folder count as well.
 fn is_driver_cache(path: &str) -> bool {
-    path.to_ascii_lowercase().contains("\\nvidia\\dxcache\\")
+    in_driver_cache(path, resolved_cache_dir())
+}
+
+fn in_driver_cache(path: &str, resolved: Option<&str>) -> bool {
+    let path = path.to_ascii_lowercase();
+    path.contains("\\nvidia\\dxcache\\") || resolved.is_some_and(|dir| path.starts_with(dir))
+}
+
+fn cache_dir() -> Option<std::path::PathBuf> {
+    Some(std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("NVIDIA").join("DXCache"))
+}
+
+// read_dir follows the same directory junction as final_nt_path. Its NT
+// device name is for matching mapped views, not a Win32 directory path.
+// Count only top-level files, without opening their contents.
+fn cache_inventory(dir: &std::path::Path) -> Option<Vec<(String, u64)>> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(Vec::new()),
+        Err(_) => return None,
+    };
+    let mut files = Vec::new();
+    for (i, entry) in entries.enumerate() {
+        if i >= 65_536 {
+            return None;
+        }
+        let entry = entry.ok()?;
+        let metadata = entry.metadata().ok()?;
+        if metadata.is_file() {
+            files.push((entry.file_name().into_string().ok()?, metadata.len()));
+        }
+    }
+    Some(files)
+}
+
+/// What the driver's folder holds for a probe to map.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Inventory {
+    files: usize,
+    bytes: u64,
+    /// The files of at least [`LARGE_VIEW`] that are not mapped: all their
+    /// bytes, and those of the largest.
+    unmapped: u64,
+    largest: u64,
+}
+
+impl Inventory {
+    // A junction changes the NT path prefix (#3816). Match each disk file
+    // against the leaf names of all its mappings, including partial views.
+    fn of(files: &[(String, u64)], views: &[CacheView]) -> Self {
+        let mut all = Self { files: files.len(), ..Self::default() };
+        for (name, size) in files {
+            all.bytes = all.bytes.saturating_add(*size);
+            if *size >= LARGE_VIEW as u64 && !views.iter().any(|view| {
+                view.path.rsplit('\\').next().unwrap_or_default().eq_ignore_ascii_case(name)
+            }) {
+                all.unmapped = all.unmapped.saturating_add(*size);
+                all.largest = all.largest.max(*size);
+            }
+        }
+        all
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum WarmMode {
+    Off,
+    On,
+    Auto,
+}
+
+impl WarmMode {
+    fn parse(value: Option<&str>) -> Self {
+        match value.unwrap_or_default().trim().to_ascii_lowercase().as_str() {
+            "0" | "off" | "false" => Self::Off,
+            "1" | "on" | "true" => Self::On,
+            _ => Self::Auto,
+        }
+    }
+}
+
+const RAM_MARGIN: u64 = 512 << 20;
+/// With this much RAM free, only the largest file not mapped yet has to fit
+/// besides one mapped before, with [`ONE_FILE_MARGIN`]. From #4984: two files
+/// of 16 GiB and three of 1 GiB, one of 16 GiB mapped, 16,808 MiB free. All
+/// the others together asked for 19.5 GiB, so the probe was skipped, and a
+/// worker's first new shader stood 60 s in the world while the driver read
+/// the second file. That the driver maps one more file and not all of them is
+/// seen, not documented, and what it does as RAM runs out during the read is
+/// not measured. With less free, everything it might map has to fit.
+const ONE_FILE_FREE: u64 = 16 << 30;
+const ONE_FILE_MARGIN: u64 = 256 << 20;
+
+/// The free RAM a probe needs for `files` (`None`: unknown), of `free` now.
+/// `first`: no large file is mapped yet, so any of them may be.
+fn probe_ram(free: u64, first: bool, files: Option<Inventory>) -> Option<u64> {
+    let files = files?;
+    let all = if first { files.bytes } else { files.unmapped }.checked_add(RAM_MARGIN)?;
+    let one = files.largest.saturating_add(ONE_FILE_MARGIN);
+    Some(if !first && free >= ONE_FILE_FREE { all.min(one) } else { all })
+}
+
+/// `\Device\HarddiskVolumeN\...\` (lowercase, trailing backslash) of the
+/// folder `%LOCALAPPDATA%\NVIDIA\DXCache` finally resolves to, once. The
+/// system follows junctions and symlinks while opening (a reparse loop just
+/// fails to open), and this only widens which mapped views count. It never
+/// deletes or writes anything there; a trim only drops pages from our working set.
+fn resolved_cache_dir() -> Option<&'static str> {
+    static DIR: OnceLock<Option<String>> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let dir = cache_dir()?;
+        let resolved = final_nt_path(&dir)?;
+        tracing::debug!(dir = %dir.display(), %resolved, "driver shader cache folder");
+        Some(resolved)
+    })
+    .as_deref()
+}
+
+fn final_nt_path(dir: &std::path::Path) -> Option<String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, GetFinalPathNameByHandleW, OPEN_EXISTING, VOLUME_NAME_NT,
+    };
+    let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: a NUL-terminated path; no access rights, only to name the folder.
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let mut name = [0u16; 1024];
+    // SAFETY: a valid handle; writes at most name.len() words.
+    let n = unsafe {
+        GetFinalPathNameByHandleW(handle, name.as_mut_ptr(), name.len() as u32, VOLUME_NAME_NT)
+    };
+    // SAFETY: the handle opened above.
+    unsafe { CloseHandle(handle) };
+    let n = n as usize;
+    (n > 0 && n < name.len()).then(|| cache_prefix(&String::from_utf16_lossy(&name[..n])))?
+}
+
+/// Lowercase with one trailing backslash, so `...\DXCache2` never matches.
+/// Refuses a bare volume root, which would accept every mapped file on it.
+fn cache_prefix(nt: &str) -> Option<String> {
+    let trimmed = nt.trim_end_matches('\\');
+    let rest = trimmed.strip_prefix("\\Device\\")?;
+    // At least volume plus one folder.
+    (rest.matches('\\').count() >= 1).then(|| format!("{}\\", trimmed.to_ascii_lowercase()))
 }
 
 /// Called before pipeline workers start and from periodic host maintenance.
@@ -305,10 +487,11 @@ fn is_driver_cache(path: &str) -> bool {
 pub(crate) fn start() {
     static STARTED: Once = Once::new();
     STARTED.call_once(|| {
-        let Some(schedule) = Schedule::configured() else {
+        let value = std::env::var("LARP_DRIVER_CACHE_TRIM").ok();
+        let Some(schedule) = Schedule::parse(value.as_deref()) else {
             return;
         };
-        let adaptive = schedule.adaptive(larp_shader::emit::host_nvidia(), crate::host::on_wine());
+        let adaptive = schedule.adaptive(crate::vendor::policy().adaptive_driver_cache);
         PRESSURE_CHECK.store(adaptive, Ordering::Relaxed);
         match std::thread::Builder::new()
             .name("larp-driver-cache".into())
@@ -335,10 +518,97 @@ struct CacheView {
 
 // Serialize scans and trims so a stale snapshot cannot forget a mapping the
 // other thread just trimmed. Never hold this lock across a driver compile.
-static DONE: Mutex<Vec<CacheView>> = Mutex::new(Vec::new());
+struct TrimState {
+    done: Vec<CacheView>,
+    // Only a successful startup check permits later trims to open the
+    // inline compilation gate. A skipped probe keeps bounded worker waits.
+    allow_inline: bool,
+}
+
+static STATE: Mutex<TrimState> = Mutex::new(TrimState { done: Vec::new(), allow_inline: false });
+
+#[derive(Debug, PartialEq, Eq)]
+enum WarmAction {
+    Skip,
+    Probe,
+    ProbeMapped,
+    Clamp,
+    ClampOnWorkers,
+    Trim,
+}
+
+impl TrimState {
+    fn begin_warm(
+        &mut self,
+        mode: WarmMode,
+        views: &[CacheView],
+        files: Option<Inventory>,
+        fits: impl FnOnce() -> bool,
+    ) -> WarmAction {
+        // Off still permits trimming existing views. Do not enable inline
+        // compiles until all requested startup work has succeeded.
+        self.allow_inline = false;
+        match mode {
+            WarmMode::On => WarmAction::Probe,
+            WarmMode::Off if !needs_probe(views) => WarmAction::Trim,
+            WarmMode::Off => WarmAction::Skip,
+            // No file there is known to have no walk to bring forward. The
+            // clamp, which the title waits for, is made here all the same.
+            WarmMode::Auto if needs_probe(views) && files.is_some_and(|f| f.files == 0) => {
+                if fits() { WarmAction::Clamp } else { WarmAction::ClampOnWorkers }
+            }
+            WarmMode::Auto if needs_probe(views) => {
+                if fits() { WarmAction::Probe } else { WarmAction::Skip }
+            }
+            WarmMode::Auto => match files {
+                Some(f) if f.unmapped == 0 => WarmAction::Clamp,
+                Some(_) => {
+                    if fits() { WarmAction::ProbeMapped } else { WarmAction::ClampOnWorkers }
+                }
+                // No size to hold against the free RAM: the read could be of
+                // any length, so new compiles stay with the workers.
+                None => WarmAction::ClampOnWorkers,
+            },
+        }
+    }
+
+    fn publish_warm(&self) -> bool {
+        let mapped = self.allow_inline && !is_probing() && !needs_probe(&self.done);
+        WARM_MAPPED.store(mapped, Ordering::Release);
+        mapped
+    }
+}
+
+// The startup thread sets PROBING under STATE before releasing it to
+// compile. Check under the same lock and keep it through every take_out.
+fn lock_for_trim() -> Option<std::sync::MutexGuard<'static, TrimState>> {
+    let state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    (!is_probing()).then_some(state)
+}
+
+struct ProbeGuard<'a>(&'a AtomicBool);
+
+impl<'a> ProbeGuard<'a> {
+    fn begin(flag: &'a AtomicBool) -> Self {
+        flag.store(true, Ordering::Release);
+        Self(flag)
+    }
+}
+
+impl Drop for ProbeGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
 
 fn needs_probe(views: &[CacheView]) -> bool {
-    !views.iter().any(|v| v.len >= 1 << 30)
+    !views.iter().any(|v| v.len >= LARGE_VIEW)
+}
+
+/// Whether the thread trims before its first wait. Explicit intervals and
+/// reports keep their timing.
+fn trims_at_start(adaptive: bool, views: &[CacheView]) -> bool {
+    adaptive && !needs_probe(views)
 }
 
 fn trim_views(
@@ -397,104 +667,217 @@ fn compile_probe() -> windows::core::Result<()> {
     result.map(drop)
 }
 
-fn probe() -> &'static str {
-    use std::sync::mpsc::{RecvTimeoutError, channel};
-    let (send, recv) = channel();
-    let worker = std::thread::Builder::new().name("larp-cache-probe".into()).spawn(move || {
-        let _ = send.send(compile_probe().is_ok());
-    });
-    if worker.is_err() {
-        return "spawn failed";
-    }
-    // A driver call cannot be cancelled. The thread owns all its resources
-    // and can safely finish after the startup hold has ended.
-    match recv.recv_timeout(Duration::from_secs(15)) {
-        Ok(true) => "compiled",
-        Ok(false) => "compile failed",
-        Err(RecvTimeoutError::Timeout) => "timed out",
-        Err(RecvTimeoutError::Disconnected) => "thread exited",
+fn wait_for_probe(
+    recv: &std::sync::mpsc::Receiver<bool>,
+    interval: Duration,
+    limit: Duration,
+    mut progress: impl FnMut(Duration),
+) -> Result<bool, std::sync::mpsc::RecvTimeoutError> {
+    use std::sync::mpsc::RecvTimeoutError;
+    let start = Instant::now();
+    loop {
+        let remaining = limit.saturating_sub(start.elapsed());
+        match recv.recv_timeout(interval.min(remaining)) {
+            Err(RecvTimeoutError::Timeout) if start.elapsed() < limit => progress(start.elapsed()),
+            result => return result,
+        }
     }
 }
 
-pub(crate) fn warm_at_startup() {
-    let started = Instant::now();
-    let mut done = DONE.lock().unwrap_or_else(|e| e.into_inner());
-    let mut views = find();
-    let forced = needs_probe(&views);
-    let mut status = "already mapped";
-    if forced {
-        drop(done);
-        status = probe();
-        done = DONE.lock().unwrap_or_else(|e| e.into_inner());
-        views = find();
-    }
-    done.retain(|view| views.contains(view));
-    // The probe itself used to evict the mapping even if the subsequent
-    // scheduled pass skipped trimming. DONE tracks actual trims only.
-    let keep = Schedule::configured().is_some_and(|schedule| {
-        skips_trim(schedule, pressure_gate(), false, false, crate::pipeline::avail_memory_headroom())
+fn probe(
+    guard: ProbeGuard<'static>,
+    warm: impl FnOnce() -> bool + Send + 'static,
+) -> Result<(), &'static str> {
+    use std::sync::mpsc::RecvTimeoutError;
+    let (send, recv) = std::sync::mpsc::channel();
+    let worker = std::thread::Builder::new().name("larp-cache-probe".into()).spawn(move || {
+        // @fromthemoonx (#4984, f2a1943e): keep both driver calls under
+        // one deadline and trim guard.
+        let ok = warm();
+        drop(guard);
+        let _ = send.send(ok);
     });
-    let (skipped, mapped) = if keep {
-        (0, !needs_probe(&views))
+    let worker = worker.map_err(|_| "spawn failed")?;
+    // Mapping the file precedes the driver's CRC walk. Keep the render
+    // phase held and the watchdog fed until the driver actually returns.
+    let result = wait_for_probe(&recv, Duration::from_secs(15), Duration::from_secs(600), |elapsed| {
+        tracing::info!(elapsed_s = elapsed.as_secs(), "driver shader cache: waiting for startup probe");
+    });
+    if result == Err(RecvTimeoutError::Timeout) {
+        // Never release the title into the driver's global lock.
+        crate::host::fail_without_device(
+            "NVIDIA driver cache probe exceeded 600 s. Retry with LARP_DRIVER_CACHE_WARM=0.",
+        );
+    }
+    worker.join().map_err(|_| "thread exited")?;
+    match result {
+        Ok(true) => Ok(()),
+        Ok(false) => Err("compile failed"),
+        Err(_) => Err("thread exited"),
+    }
+}
+
+// @fromthemoonx (15df36d1): after the first launch the cached clamp
+// may no longer trigger the driver's mapping of a second cache file.
+fn startup_shaders(probe: impl FnOnce() -> bool, clamp: impl FnOnce() -> bool) -> bool {
+    let probe_ok = probe();
+    let clamp_ok = clamp();
+    clamp_ok && probe_ok
+}
+
+pub(crate) fn warm_at_startup(warm_clamp: impl FnOnce() -> bool + Send + 'static) {
+    let mode = WarmMode::parse(std::env::var("LARP_DRIVER_CACHE_WARM").ok().as_deref());
+    if warm_views(
+        mode,
+        find,
+        || cache_inventory(&cache_dir()?),
+        crate::host::available_physical_ram,
+        || compile_probe().is_ok(),
+        warm_clamp,
+        |view| take_out(view, || {}),
+    ) {
+        crate::pipeline::memory_freed();
+    }
+}
+
+// Returns whether the caller should wake pipeline workers after releasing STATE.
+fn warm_views(
+    mode: WarmMode,
+    mut scan: impl FnMut() -> Vec<CacheView>,
+    inventory: impl FnOnce() -> Option<Vec<(String, u64)>>,
+    free_ram: impl Fn() -> Option<u64>,
+    compile: impl FnOnce() -> bool + Send + 'static,
+    warm_clamp: impl FnOnce() -> bool + Send + 'static,
+    trim: impl FnMut(&CacheView) -> u64,
+) -> bool {
+    let started = Instant::now();
+    if mode == WarmMode::Off {
+        tracing::info!(status = "disabled", "driver shader cache: startup warm-map disabled");
+    }
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut views = scan();
+    let files = if mode == WarmMode::Auto {
+        let files = inventory();
+        if files.is_none() {
+            tracing::info!(inventory = "unknown", "driver shader cache: what its folder holds is not known");
+        }
+        files.map(|files| Inventory::of(&files, &views))
     } else {
-        let fresh: Vec<_> = views.iter().filter(|v| !done.contains(v)).collect();
-        (trim_views(&mut done, &fresh, false, take_out), !needs_probe(&done))
+        None
     };
-    WARM_MAPPED.store(mapped, Ordering::Relaxed);
+    let action = state.begin_warm(mode, &views, files, || {
+        let first = needs_probe(&views);
+        let free = free_ram();
+        let needed = free.and_then(|free| probe_ram(free, first, files));
+        if free.zip(needed).is_some_and(|(free, needed)| free >= needed) {
+            return true;
+        }
+        let mb = |n: Option<u64>| n.map_or_else(|| "unknown".to_owned(), |n| (n >> 20).to_string());
+        tracing::info!(
+            status = if first { "skipped_low_ram" } else { "second_file_low_ram" },
+            avail_phys_mb = %mb(free), needed_mb = %mb(needed), largest_mb = %mb(files.map(|f| f.largest)),
+            "driver shader cache: insufficient or unknown RAM headroom, keeping compiles on workers"
+        );
+        false
+    });
+    if action == WarmAction::Skip {
+        return false;
+    }
+    let run_probe = matches!(action, WarmAction::Probe | WarmAction::ProbeMapped);
+    let status = if action == WarmAction::Trim {
+        "already mapped"
+    } else {
+        let guard = ProbeGuard::begin(&PROBING);
+        drop(state);
+        let before = Instant::now();
+        let result = probe(guard, move || startup_shaders(|| !run_probe || compile(), warm_clamp));
+        let elapsed = before.elapsed();
+        state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let previous = views;
+        views = scan();
+        if run_probe && elapsed > Duration::from_secs(10) && views.iter().any(|v| !previous.contains(v)) {
+            tracing::info!(
+                elapsed_ms = elapsed.as_millis(),
+                "driver shader cache: mapping new views can cost this time on every launch. Clearing NVIDIA's shader cache removes duplicate files."
+            );
+        }
+        state.allow_inline = result.is_ok() && action != WarmAction::ClampOnWorkers;
+        result.err().unwrap_or(if run_probe { "compiled" } else { "clamp warmed" })
+    };
+    let done = &mut state.done;
+    done.retain(|view| views.contains(view));
+    let fresh: Vec<_> = views.iter().filter(|v| !done.contains(v)).collect();
+    let skipped = trim_views(done, &fresh, false, trim);
+    let mapped = state.publish_warm();
     tracing::info!(
-        forced, status, keep, views = views.len(), mapped_mb = last_mapped_mb(), warm_mapped = mapped,
+        probe = run_probe, unmapped_mb = files.map(|f| f.unmapped >> 20), status,
+        views = views.len(), mapped_mb = last_mapped_mb(), warm_mapped = mapped,
         skipped, elapsed_ms = started.elapsed().as_millis(),
         "driver shader cache: startup warm-map"
     );
+    !fresh.is_empty()
+}
+
+fn set_pass_priority(bulk: bool) {
+    use windows::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_IDLE, THREAD_PRIORITY_NORMAL,
+    };
+    let priority = if bulk { THREAD_PRIORITY_NORMAL } else { THREAD_PRIORITY_IDLE };
+    // SAFETY: a plain call on our own thread.
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), priority);
+    }
+}
+
+/// A pass of the trimmer's own thread, which is IDLE so VirtualQuery /
+/// VirtualUnlock address-space walks never preempt title or D3D12 threads on
+/// 6C/12T CPUs. Only a bulk build raises it: there are no frames to protect,
+/// and the compile workers would starve an idle pass (14 s, not 3) while they
+/// wait for the RAM it returns.
+struct Pass {
+    bulk: std::cell::Cell<bool>,
+}
+
+impl Pass {
+    fn begin(bulk: bool) -> Self {
+        RUNNING.store(true, Ordering::Relaxed);
+        set_pass_priority(bulk);
+        Self { bulk: std::cell::Cell::new(bulk) }
+    }
+
+    /// Called for each piece: the world can start in the middle of a pass.
+    fn follow(&self, bulk: bool) {
+        if self.bulk.replace(bulk) != bulk {
+            set_pass_priority(bulk);
+        }
+    }
+}
+
+impl Drop for Pass {
+    fn drop(&mut self) {
+        set_pass_priority(false);
+        RUNNING.store(false, Ordering::Relaxed);
+    }
 }
 
 fn run(schedule: Schedule, mut adaptive: bool) {
-    use windows::Win32::System::Threading::{
-        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_IDLE,
-    };
-    // SAFETY: sets the priority of this background maintenance worker to IDLE
-    // so VirtualQuery / VirtualUnlock address-space walks never preempt title
-    // or D3D12 threads on 6C/12T CPUs.
-    unsafe {
-        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_IDLE);
-    }
+    use crate::pipeline::bulk_building;
+    set_pass_priority(false);
     let trim = schedule != Schedule::Report;
     let every = schedule.interval();
     let trial = adaptive && schedule == Schedule::Pressure;
     let step = Duration::from_millis(if trial { 500 } else { 1000 });
+    // Returns whether it trimmed anything.
     let inspect = |look: Option<u32>, early: bool| {
+        let pass = Pass::begin(bulk_building());
+        let take_out = |view: &CacheView| take_out(view, || pass.follow(bulk_building()));
         let t0 = Instant::now();
-        let after_startup = take_after_startup(&AFTER_STARTUP);
-        if trim
-            && skips_trim(schedule, pressure_gate(), early, after_startup, crate::pipeline::avail_memory_headroom())
-        {
-            // Consume a retrim request: nothing was trimmed for the driver to
-            // fault back in.
-            let _ = take_retrim(look);
-            let skipped = TRIMS_SKIPPED.fetch_add(1, Ordering::Relaxed) + 1;
-            // No address-space walk unless the claim gate is still closed:
-            // the cache's view mapped is all it asks for (a mapped view in
-            // the working set serves a compile on a title thread as well
-            // as a trimmed one).
-            if !warm_mapped() {
-                let _done = DONE.lock().unwrap_or_else(|e| e.into_inner());
-                if !needs_probe(&find()) {
-                    WARM_MAPPED.store(true, Ordering::Relaxed);
-                }
-            }
-            if look.is_some() || skipped == 1 {
-                let headroom = crate::pipeline::avail_memory_headroom().map(|(c, p)| (c >> 20, p >> 20));
-                tracing::info!(
-                    ?look, skipped, commit_physical_mb = ?headroom, elapsed_ms = t0.elapsed().as_millis(),
-                    "driver shader cache: left in the working set, RAM and commit are ample                      (LARP_DRIVER_CACHE_TRIM_PRESSURE)"
-                );
-            }
-            return;
-        }
-        // After startup every view is taken out again: warming faulted the
-        // ones trimmed earlier (`warm_at_startup`) back in.
-        let retrim = take_retrim(look) | after_startup;
-        let mut done = DONE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(mut state) = lock_for_trim() else {
+            tracing::debug!(look, "driver shader cache: skipping trim while startup probe is active");
+            return false;
+        };
+        let retrim = take_retrim(look) | take_critical(&CRITICAL, look, ram_low);
+        let done = &mut state.done;
         let views = find();
         done.retain(|view| views.contains(view));
         let headroom = || crate::pipeline::avail_memory_headroom().map(|(c, p)| (c >> 20, p >> 20));
@@ -516,46 +899,25 @@ fn run(schedule: Schedule, mut adaptive: bool) {
             0
         };
         let earlier = done.len();
-        let mut skipped = if trim { trim_views(&mut done, &fresh, retrim, take_out) } else { 0 };
+        let skipped = if trim { trim_views(done, &fresh, retrim, take_out) } else { 0 };
         // A fresh cache may first reach full size after the startup probe.
-        // Only a successfully trimmed view in DONE can open the claim gate.
-        if !needs_probe(&done) {
-            WARM_MAPPED.store(true, Ordering::Relaxed);
-        }
+        state.publish_warm();
+        let trimmed = trim && (!fresh.is_empty() || retrim && earlier != 0);
         if trial && early {
-            // Only revisit the same mapping under continued physical pressure.
-            // take_out revalidates each piece, including the mapped file name.
-            let mut retried = 0;
-            for view in &done[..earlier] {
-                if !crate::pipeline::recovering_preloads()
-                    || !physical_pressure(
-                        crate::pipeline::avail_memory_headroom(),
-                        crate::pipeline::drawn_preload_floor(),
-                    )
-                {
-                    break;
-                }
-                retried += 1;
-                skipped += take_out(view);
-            }
             tracing::info!(
-                look, retried, before_commit_physical_mb = ?before_trim,
+                look, new_views = fresh.len(), before_commit_physical_mb = ?before_trim,
                 after_commit_physical_mb = ?headroom(), elapsed_ms = t0.elapsed().as_millis(),
                 "driver shader cache: startup RAM pressure check finished"
             );
         }
-        drop(done);
+        drop(state);
+        if trimmed {
+            crate::pipeline::memory_freed();
+        }
         if trial && (early || !fresh.is_empty()) {
             crate::pipeline::resample_drawn_preloads();
         }
         let mb = |b: u64| b >> 20;
-        if after_startup && trim {
-            tracing::info!(
-                mapped_mb, views = views.len(), skipped, elapsed_ms = t0.elapsed().as_millis(),
-                "driver shader cache: taken out of the working set after startup pipeline warming, its pages stay \
-                 in the system's file cache (LARP_DRIVER_CACHE_TRIM_AFTER_STARTUP)"
-            );
-        }
         let Some(look) = look else {
             if retrim || !fresh.is_empty() {
                 tracing::info!(
@@ -563,7 +925,7 @@ fn run(schedule: Schedule, mut adaptive: bool) {
                     "driver shader cache: checked views during pipeline creation"
                 );
             }
-            return;
+            return trimmed;
         };
         tracing::info!(
             "driver shader cache (LARP_DRIVER_CACHE_TRIM), look {look} of {LOOKS}: {} views of {} MB mapped; new views {} \
@@ -587,13 +949,25 @@ fn run(schedule: Schedule, mut adaptive: bool) {
             skipped,
             t0.elapsed().as_millis(),
         );
+        trimmed
     };
     let proactive = adaptive;
     let mut bursts = BurstTimer::default();
+    // The pool is being sized right now, and a mapped cache can hold most of
+    // the RAM. This takes none of the scheduled looks.
+    let large = {
+        let _pass = Pass::begin(bulk_building());
+        trims_at_start(adaptive, &find())
+    };
+    if large {
+        tracing::info!(mapped_mb = last_mapped_mb(), "driver shader cache: already mapped, trimming at the start");
+        inspect(None, false);
+        bursts.completed(Instant::now());
+    }
     for look in 1..=LOOKS {
         let mut sleep = |dt| {
             if proactive {
-                bursts.wait(Some(Instant::now() + dt), || inspect(None, false));
+                bursts.wait(Some(Instant::now() + dt), || _ = inspect(None, false));
             } else {
                 std::thread::sleep(dt);
             }
@@ -609,7 +983,7 @@ fn run(schedule: Schedule, mut adaptive: bool) {
                         crate::pipeline::drawn_preload_floor(),
                     )
                 } else {
-                    crate::pipeline::compile_budget(usize::MAX).1 == Some(crate::pipeline::MemoryLimit::Ram)
+                    ram_low()
                 }
             })
         } else {
@@ -619,12 +993,13 @@ fn run(schedule: Schedule, mut adaptive: bool) {
         if early {
             tracing::info!(look, "driver shader cache: advancing check under sustained startup RAM pressure");
         }
-        inspect(Some(look), early);
+        let trimmed = inspect(Some(look), early);
+        bursts.looked(Instant::now(), trimmed, early, &CRITICAL, &PENDING);
         adaptive &= schedule.keep_waiting(look, early);
         PRESSURE_CHECK.store(adaptive, Ordering::Relaxed);
     }
     if proactive {
-        bursts.wait(None, || inspect(None, false));
+        bursts.wait(None, || _ = inspect(None, false));
     }
 }
 
@@ -893,8 +1268,8 @@ fn resident(base: usize, len: usize) -> u64 {
 
 /// Takes `[base, base + len)` out of the working set, [`PIECE`] bytes at a
 /// time with 2 ms between, each piece only while the range is still that
-/// view. Returns the pieces skipped (must be 0).
-fn take_out(view: &CacheView) -> u64 {
+/// view. Returns the pieces skipped (must be 0). `piece` runs before each.
+fn take_out(view: &CacheView, piece: impl Fn()) -> u64 {
     use windows_sys::Win32::System::Memory::VirtualUnlock;
     let mut at = view.base;
     let Some(end) = view.base.checked_add(view.len) else {
@@ -902,6 +1277,7 @@ fn take_out(view: &CacheView) -> u64 {
     };
     let mut skipped = 0;
     while at < end {
+        piece();
         let n = PIECE.min(end - at);
         if !still_view(view, at, at + n - 1)
             || mapped_path(at).as_deref() != Some(view.path.as_str())
@@ -923,89 +1299,343 @@ fn take_out(view: &CacheView) -> u64 {
 mod tests {
     use super::*;
 
-    #[test]
-    fn pressure_gate_is_default_on_with_a_kill_switch() {
-        assert!(parse_pressure_gate(None));
-        assert!(parse_pressure_gate(Some("1")));
-        assert!(parse_pressure_gate(Some("on")));
-        for off in ["0", " 0 ", "off", "OFF", "false", "no"] {
-            assert!(!parse_pressure_gate(Some(off)), "{off:?}");
-        }
-    }
-
-    #[test]
-    fn automatic_trims_are_skipped_only_with_ample_ram_and_commit() {
-        const GIB: u64 = 1 << 30;
-        let auto = Schedule::Automatic;
-        // The logged run: 31.8 GiB free RAM, 58 GiB free commit.
-        let roomy = Some((58 * GIB, 31_848 << 20));
-        assert!(skips_trim(auto, true, false, false, roomy));
-        // Either headroom at or under 8 GiB trims, as does an unknown sample.
-        for tight in [(8 * GIB, 31 * GIB), (58 * GIB, 8 * GIB), (4 * GIB, 4 * GIB)] {
-            assert!(!skips_trim(auto, true, false, false, Some(tight)), "{tight:?}");
-        }
-        assert!(!skips_trim(auto, true, false, false, None));
-        assert!(skips_trim(auto, true, false, false, Some((8 * GIB + 1, 8 * GIB + 1))));
-        // Kill switch: unconditional trims.
-        assert!(!skips_trim(auto, false, false, false, roomy));
-        // A pass advanced by sustained startup pressure always trims.
-        assert!(!skips_trim(auto, true, true, false, roomy));
-        // Explicit schedules keep their behaviour.
-        for explicit in [Schedule::Pressure, Schedule::Report, Schedule::Seconds(30)] {
-            assert!(!skips_trim(explicit, true, false, false, roomy), "{explicit:?}");
-        }
-    }
-
-    #[test]
-    fn the_pass_after_startup_warming_trims_even_with_ample_memory() {
-        const GIB: u64 = 1 << 30;
-        // A 64 GB machine: far more than 8 GiB of both free.
-        let roomy = Some((90 * GIB, 48 * GIB));
-        assert!(skips_trim(Schedule::Automatic, true, false, false, roomy), "steady passes leave it in");
-        assert!(!skips_trim(Schedule::Automatic, true, false, true, roomy), "the pass after startup trims");
-        // With the pressure gate off every pass trims, after startup or not.
-        assert!(!skips_trim(Schedule::Automatic, false, false, true, roomy));
-        assert!(!skips_trim(Schedule::Automatic, false, false, false, roomy));
-    }
-
-    #[test]
-    fn after_startup_trim_is_default_on_with_a_kill_switch() {
-        assert!(parse_after_startup(None));
-        assert!(parse_after_startup(Some("1")));
-        assert!(parse_after_startup(Some("on")));
-        for off in ["0", " 0 ", "off", "OFF", "false", "no"] {
-            assert!(!parse_after_startup(Some(off)), "{off:?}");
-        }
-    }
-
-    #[test]
-    fn an_after_startup_request_wakes_one_pass_and_is_consumed_by_it() {
-        let after = AtomicBool::new(false);
-        let pending = AtomicBool::new(false);
-        assert!(!take_after_startup(&after));
-        request_after_startup(&after, &pending);
-        assert!(pending.load(Ordering::Acquire), "the idle worker's burst timer sees a pass to run");
-        assert!(take_after_startup(&after));
-        assert!(!take_after_startup(&after), "one request, one forced pass");
-        // The render phases' end asks again after the startup queue's.
-        request_after_startup(&after, &pending);
-        request_after_startup(&after, &pending);
-        assert!(take_after_startup(&after));
-        assert!(!take_after_startup(&after));
-    }
-
-
-    #[test]
-    fn ample_memory_needs_both_headrooms() {
-        const GIB: u64 = 1 << 30;
-        assert!(ample_memory(Some((9 * GIB, 9 * GIB))));
-        assert!(!ample_memory(Some((9 * GIB, GIB))));
-        assert!(!ample_memory(Some((GIB, 9 * GIB))));
-        assert!(!ample_memory(None));
-    }
+    // Only tests exercising the real startup guard share STATE and PROBING.
+    static STARTUP_TEST: Mutex<()> = Mutex::new(());
 
     fn cache_view(len: usize) -> CacheView {
         CacheView { base: PAGE, len, path: String::new() }
+    }
+
+    #[test]
+    fn startup_warm_modes_default_to_auto() {
+        for value in ["0", " off ", "FALSE"] {
+            assert_eq!(WarmMode::parse(Some(value)), WarmMode::Off);
+        }
+        for value in ["1", "ON", " true "] {
+            assert_eq!(WarmMode::parse(Some(value)), WarmMode::On);
+        }
+        for value in [None, Some("auto"), Some(""), Some("2"), Some("invalid")] {
+            assert_eq!(WarmMode::parse(value), WarmMode::Auto);
+        }
+    }
+
+    #[test]
+    fn unmapped_large_files_match_nt_leaf_names_across_junctions() {
+        let large = LARGE_VIEW as u64;
+        let files = vec![
+            ("a.NVPH".to_owned(), large),
+            ("B.nvph".to_owned(), 2 * large),
+            ("c.nvph".to_owned(), large - 1),
+        ];
+        let first = CacheView {
+            path: r"\Device\HarddiskVolume1\NVIDIA\DXCache\A.nvph".into(),
+            ..cache_view(LARGE_VIEW)
+        };
+        let duplicate = CacheView { base: 2 * LARGE_VIEW, ..first.clone() };
+        let relocated = CacheView {
+            path: r"\Device\HarddiskVolume2\relocated\b.NVPH".into(),
+            ..cache_view(LARGE_VIEW)
+        };
+        let of = |views: &[CacheView]| {
+            let all = Inventory::of(&files, views);
+            assert_eq!((all.files, all.bytes), (3, 4 * large - 1));
+            (all.unmapped, all.largest)
+        };
+        assert_eq!(of(&[]), (3 * large, 2 * large));
+        assert_eq!(of(&[first.clone(), duplicate]), (2 * large, 2 * large));
+        assert_eq!(of(&[first, relocated]), (0, 0));
+        assert_eq!(Inventory::of(&[], &[]), Inventory::default());
+    }
+
+    #[test]
+    fn startup_actions_check_only_the_ram_needed_for_the_probe() {
+        let mut state = TrimState { done: Vec::new(), allow_inline: true };
+        let views = [cache_view(LARGE_VIEW)];
+        let no_check = || panic!("unexpected RAM check");
+        let large = Some(Inventory { files: 2, bytes: 3 << 30, unmapped: 2 << 30, largest: 2 << 30 });
+        let small = Some(Inventory { files: 2, bytes: 1 << 30, ..Inventory::default() });
+        let empty = Some(Inventory::default());
+        assert_eq!(state.begin_warm(WarmMode::Auto, &views, small, no_check), WarmAction::Clamp);
+        assert!(!state.allow_inline);
+        assert_eq!(state.begin_warm(WarmMode::Off, &views, None, no_check), WarmAction::Trim);
+        assert_eq!(state.begin_warm(WarmMode::Off, &[], None, no_check), WarmAction::Skip);
+        assert_eq!(state.begin_warm(WarmMode::On, &views, large, no_check), WarmAction::Probe);
+        assert_eq!(state.begin_warm(WarmMode::On, &[], None, no_check), WarmAction::Probe);
+        assert_eq!(state.begin_warm(WarmMode::Auto, &views, None, no_check), WarmAction::ClampOnWorkers);
+        for fits in [false, true] {
+            let action = state.begin_warm(WarmMode::Auto, &[], empty, || fits);
+            assert_eq!(action, if fits { WarmAction::Clamp } else { WarmAction::ClampOnWorkers });
+            for files in [large, small, None] {
+                let action = state.begin_warm(WarmMode::Auto, &[], files, || fits);
+                assert_eq!(action, if fits { WarmAction::Probe } else { WarmAction::Skip });
+            }
+            let action = state.begin_warm(WarmMode::Auto, &views, large, || fits);
+            assert_eq!(action, if fits { WarmAction::ProbeMapped } else { WarmAction::ClampOnWorkers });
+            assert!(!state.allow_inline);
+        }
+    }
+
+    #[test]
+    fn only_a_pc_with_a_whole_file_s_ram_free_may_count_one_file() {
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        // The five files of #4984.
+        let mut files = vec![("a.nvph".to_owned(), 16 * GIB), ("b.nvph".to_owned(), 16 * GIB)];
+        files.extend(["c", "d", "e"].map(|name| (format!("{name}.nvph"), GIB)));
+        let mapped = CacheView { path: r"\Device\HarddiskVolume3\NVIDIA\DXCache\a.nvph".into(), ..cache_view(16 << 30) };
+        let second = Some(Inventory::of(&files, &[mapped]));
+        let fits = |free: u64, first, files| probe_ram(free, first, files).is_some_and(|needed| free >= needed);
+        assert!(fits(16_808 * MIB, false, second), "as reported");
+        assert!(fits(16 * GIB + ONE_FILE_MARGIN, false, second));
+        assert!(!fits(16 * GIB + ONE_FILE_MARGIN - 1, false, second));
+        // With nothing mapped yet every file counts, as before.
+        assert!(!fits(16_808 * MIB, true, second));
+        assert!(fits(35 * GIB + RAM_MARGIN, true, second));
+        // Less than that free: every file that could be mapped has to fit.
+        let tight = Some(Inventory { files: 6, bytes: 8 * GIB, unmapped: 5 * GIB, largest: GIB });
+        for free in [2 * GIB, 5 * GIB, 5 * GIB + RAM_MARGIN - 1] {
+            assert!(!fits(free, false, tight), "{free}");
+        }
+        assert!(fits(5 * GIB + RAM_MARGIN, false, tight));
+        assert!(!fits(u64::MAX, false, None));
+        let endless = Some(Inventory { files: 1, bytes: u64::MAX, unmapped: u64::MAX, largest: u64::MAX });
+        assert!(!fits(u64::MAX - 1, false, endless));
+    }
+
+    #[test]
+    fn probe_guard_clears_on_error_and_unwind() {
+        let flag = AtomicBool::new(false);
+        let failure = || -> Result<(), ()> {
+            let _guard = ProbeGuard::begin(&flag);
+            assert!(flag.load(Ordering::Acquire));
+            Err(())
+        };
+        assert_eq!(failure(), Err(()));
+        assert!(!flag.load(Ordering::Acquire));
+        assert!(std::panic::catch_unwind(|| {
+            let _guard = ProbeGuard::begin(&flag);
+            panic!("synthetic probe failure");
+        }).is_err());
+        assert!(!flag.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn live_probe_blocks_trimming_and_skipped_probe_keeps_workers() {
+        let _serial = STARTUP_TEST.lock().unwrap();
+        let mut state = STATE.lock().unwrap();
+        let guard = ProbeGuard::begin(&PROBING);
+        state.done.push(cache_view(1 << 30));
+        state.allow_inline = true;
+        assert!(!state.publish_warm());
+        assert!(!warm_mapped());
+        drop(state);
+        assert!(lock_for_trim().is_none(), "no take_out during CRC walk");
+        drop(guard);
+        let mut state = lock_for_trim().unwrap();
+        assert!(state.publish_warm());
+        assert!(warm_mapped());
+        state.allow_inline = false;
+        assert!(!state.publish_warm(), "a later trim cannot override a skipped probe");
+        assert!(!warm_mapped());
+        state.done.clear();
+    }
+
+    #[test]
+    fn disabled_and_low_ram_starts_leave_the_clamp_to_the_startup_hold() {
+        let _serial = STARTUP_TEST.lock().unwrap();
+        let off = WarmMode::parse(Some("0"));
+        // A panic on the probe worker would be reported as a failed compile.
+        // Observe any unexpected call on the test thread instead.
+        static CALLED: AtomicBool = AtomicBool::new(false);
+        let unexpected = || CALLED.swap(true, Ordering::Relaxed);
+        let no_trim = |_: &CacheView| panic!("unexpected trim");
+        let no_files = || panic!("unexpected inventory");
+        let file = || Some(vec![("a.nvph".into(), 1 << 20)]);
+        assert!(!warm_views(off, Vec::new, no_files, || panic!(), unexpected, unexpected, no_trim));
+        for free in [None, Some(0), Some(RAM_MARGIN)] {
+            assert!(!warm_views(WarmMode::Auto, Vec::new, file, || free, unexpected, unexpected, no_trim));
+        }
+        assert!(!warm_views(WarmMode::Auto, Vec::new, || None, || Some(u64::MAX), unexpected, unexpected, no_trim));
+        // Off still trims existing mappings without opening the inline gate.
+        assert!(warm_views(off, || vec![cache_view(LARGE_VIEW)], no_files, || panic!(), unexpected, unexpected, |_| 0));
+        assert!(!CALLED.load(Ordering::Relaxed));
+        assert!(!warm_mapped());
+        lock_for_trim().unwrap().done.clear();
+    }
+
+    #[test]
+    fn startup_compiles_a_new_shader_and_the_clamp() {
+        use std::cell::Cell;
+        for (probe, clamp) in [(true, true), (true, false), (false, true), (false, false)] {
+            let ran = Cell::new((0, 0));
+            let ok = startup_shaders(
+                || { ran.set((ran.get().0 + 1, ran.get().1)); probe },
+                || { ran.set((ran.get().0, ran.get().1 + 1)); clamp },
+            );
+            assert_eq!(ran.get(), (1, 1), "a failed probe must not leave the clamp to the world");
+            assert_eq!(ok, probe && clamp);
+        }
+    }
+
+    #[test]
+    fn mapped_auto_holds_trims_on_the_probe_worker_and_rescans_after_the_clamp() {
+        let _serial = STARTUP_TEST.lock().unwrap();
+        let caller = std::thread::current().id();
+        let second = std::sync::Arc::new(AtomicBool::new(false));
+        let mapped = second.clone();
+        let mut scans = 0;
+        let mut trimmed = Vec::new();
+        let first = cache_view(8 << 30);
+        lock_for_trim().unwrap().done.push(first.clone());
+        let changed = warm_views(
+            WarmMode::Auto,
+            || {
+                scans += 1;
+                if second.load(Ordering::Acquire) {
+                    assert!(!is_probing());
+                    vec![first.clone(), cache_view(16 << 30)]
+                } else {
+                    vec![first.clone()]
+                }
+            },
+            || Some(Vec::new()),
+            || None,
+            || panic!("all files mapped"),
+            move || {
+                assert_ne!(std::thread::current().id(), caller);
+                assert!(STATE.try_lock().is_ok(), "no trim lock across driver calls");
+                assert!(lock_for_trim().is_none(), "no take_out while the clamp maps DXCache");
+                assert!(!warm_mapped());
+                mapped.store(true, Ordering::Release);
+                true
+            },
+            |view| {
+                trimmed.push(view.len);
+                0
+            },
+        );
+        assert!(changed);
+        assert_eq!(scans, 2);
+        assert_eq!(trimmed, [16 << 30]);
+        assert!(warm_mapped());
+        let mut state = lock_for_trim().unwrap();
+        state.done.clear();
+        state.allow_inline = false;
+        assert!(!state.publish_warm());
+    }
+
+    #[test]
+    fn mapped_auto_probes_a_second_file_only_with_headroom_and_keeps_low_ram_on_workers() {
+        let _serial = STARTUP_TEST.lock().unwrap();
+        for fits in [false, true] {
+            let probed = std::sync::Arc::new(AtomicBool::new(false));
+            let compiled = probed.clone();
+            let clamped = std::sync::Arc::new(AtomicBool::new(false));
+            let warmed = clamped.clone();
+            let mut scans = 0;
+            let mut trimmed = Vec::new();
+            let changed = warm_views(
+                WarmMode::Auto,
+                || {
+                    scans += 1;
+                    let mut views = vec![cache_view(LARGE_VIEW)];
+                    if clamped.load(Ordering::Acquire) {
+                        views.push(cache_view(2 * LARGE_VIEW));
+                    }
+                    views
+                },
+                || Some(vec![("other.nvph".into(), 2 << 30)]),
+                || Some((2 << 30) + RAM_MARGIN - u64::from(!fits)),
+                move || {
+                    compiled.store(true, Ordering::Release);
+                    true
+                },
+                move || {
+                    assert!(is_probing());
+                    assert!(lock_for_trim().is_none());
+                    warmed.store(true, Ordering::Release);
+                    true
+                },
+                |view| {
+                    assert!(!is_probing());
+                    trimmed.push(view.len);
+                    0
+                },
+            );
+            assert!(changed);
+            assert_eq!(scans, 2);
+            assert!(clamped.load(Ordering::Acquire));
+            assert_eq!(probed.load(Ordering::Acquire), fits);
+            assert!(!is_probing());
+            assert_eq!(trimmed, [LARGE_VIEW, 2 * LARGE_VIEW]);
+            let mut state = lock_for_trim().unwrap();
+            assert_eq!(state.allow_inline, fits);
+            assert_eq!(state.publish_warm(), fits);
+            state.done.clear();
+            state.allow_inline = false;
+            assert!(!state.publish_warm());
+        }
+    }
+
+    #[test]
+    fn an_empty_cache_folder_gets_the_clamp_and_no_probe() {
+        let _serial = STARTUP_TEST.lock().unwrap();
+        static CLAMPED: AtomicU64 = AtomicU64::new(0);
+        static PROBED: AtomicBool = AtomicBool::new(false);
+        for (free, inline) in [(Some(RAM_MARGIN), true), (Some(RAM_MARGIN - 1), false), (None, false)] {
+            assert!(!warm_views(
+                WarmMode::Auto,
+                Vec::new,
+                || Some(Vec::new()),
+                || free,
+                || PROBED.swap(true, Ordering::Relaxed),
+                || CLAMPED.fetch_add(1, Ordering::Relaxed) < 3,
+                |_| 0,
+            ));
+            assert!(!warm_mapped(), "no large view, so waits for workers stay bounded");
+            let mut state = lock_for_trim().unwrap();
+            assert_eq!(state.allow_inline, inline);
+            state.allow_inline = false;
+        }
+        assert_eq!(CLAMPED.load(Ordering::Relaxed), 3);
+        assert!(!PROBED.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn failed_clamp_restores_trims_and_keeps_inline_compiles_disabled() {
+        let _serial = STARTUP_TEST.lock().unwrap();
+        assert!(warm_views(
+            WarmMode::Auto,
+            || vec![cache_view(LARGE_VIEW)],
+            || Some(Vec::new()),
+            || None,
+            || panic!(),
+            || false,
+            |_| 0,
+        ));
+        let mut state = lock_for_trim().unwrap();
+        assert!(!state.publish_warm());
+        state.done.clear();
+    }
+
+    #[test]
+    fn progress_timeouts_keep_waiting_for_the_probe() {
+        use std::sync::mpsc::{channel, RecvTimeoutError};
+        let (send, recv) = channel();
+        let mut ticks = 0;
+        let result = wait_for_probe(&recv, Duration::ZERO, Duration::from_secs(60), |_| {
+            ticks += 1;
+            if ticks == 3 {
+                send.send(true).unwrap();
+            }
+        });
+        assert_eq!(result, Ok(true));
+        assert_eq!(ticks, 3);
+        // A live but blocked clamp must time out even before the next progress tick.
+        let expired = wait_for_probe(&recv, Duration::from_secs(15), Duration::ZERO, |_| panic!());
+        assert_eq!(expired, Err(RecvTimeoutError::Timeout));
+        drop(send);
+        assert_eq!(wait_for_probe(&recv, Duration::ZERO, Duration::ZERO, |_| panic!()), Err(RecvTimeoutError::Disconnected));
     }
 
     #[test]
@@ -1051,14 +1681,14 @@ mod tests {
     fn uncached_completions_wake_once_per_gameplay_burst() {
         let pending = AtomicBool::new(false);
         assert!(!request_check(&pending, true));
-        assert!(!pending.load(Ordering::Acquire));
+        assert!(!pending.load(Ordering::Relaxed));
         assert!(request_check(&pending, false));
         for _ in 0..100 {
             assert!(!request_check(&pending, false));
         }
         // The worker clears the request before it scans, so a completion
         // during a slow scan can still request another pass.
-        pending.store(false, Ordering::Release);
+        pending.store(false, Ordering::Relaxed);
         assert!(request_check(&pending, false));
     }
 
@@ -1088,14 +1718,13 @@ mod tests {
         assert_eq!(Schedule::parse(None), Some(Schedule::Automatic));
         assert_eq!(Schedule::parse(Some(" 1 ")), Some(Schedule::Automatic));
         for schedule in [Schedule::Automatic, Schedule::Pressure] {
-            assert!(schedule.adaptive(true, false));
-            assert!(!schedule.adaptive(false, false));
-            assert!(!schedule.adaptive(true, true));
+            assert!(schedule.adaptive(true));
+            assert!(!schedule.adaptive(false));
         }
         assert!(!Schedule::Automatic.keep_waiting(1, false));
         for (value, secs) in [("report", 60), ("60", 60), ("8", 8), ("2", 2)] {
             let schedule = Schedule::parse(Some(value)).unwrap();
-            assert!(!schedule.adaptive(true, false));
+            assert!(!schedule.adaptive(true));
             assert_eq!(schedule.interval(), Duration::from_secs(secs));
             assert_eq!(schedule == Schedule::Report, value == "report");
         }
@@ -1149,6 +1778,99 @@ mod tests {
         assert_eq!(run(&[Some(Commit), Some(Commit), Some(Ram)]), (false, 60));
         assert_eq!(run(&[None, Some(Ram), Some(Ram)]), (true, 3));
         assert_eq!(run(&[Some(Ram), Some(Commit), Some(Ram), Some(Ram)]), (true, 4));
+    }
+
+    #[test]
+    fn looks_at_the_start_only_when_a_large_view_is_mapped() {
+        let large = [cache_view(16 << 20), cache_view(16 << 30)];
+        assert!(trims_at_start(true, &large));
+        assert!(!trims_at_start(true, &large[..1]));
+        assert!(!trims_at_start(true, &[]));
+        // Explicit intervals, reports, other vendors and Wine.
+        assert!(!trims_at_start(false, &large));
+    }
+
+    #[test]
+    fn pass_priority_follows_the_bulk_build() {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, GetThreadPriority, THREAD_PRIORITY_IDLE, THREAD_PRIORITY_NORMAL,
+        };
+        std::thread::spawn(|| {
+            // SAFETY: a plain query on our own thread.
+            let priority = || unsafe { GetThreadPriority(GetCurrentThread()) };
+            let pass = Pass::begin(false);
+            assert_eq!(priority(), THREAD_PRIORITY_IDLE);
+            // The build starts and the world comes up between two pieces.
+            for bulk in [true, true, false, true] {
+                pass.follow(bulk);
+                assert_eq!(priority(), if bulk { THREAD_PRIORITY_NORMAL } else { THREAD_PRIORITY_IDLE });
+            }
+            // However it ends, it never stays raised for the next wait.
+            drop(pass);
+            assert_eq!(priority(), THREAD_PRIORITY_IDLE);
+            drop(Pass::begin(true));
+            assert_eq!(priority(), THREAD_PRIORITY_IDLE);
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn scheduled_and_critical_retrims_share_one_cooldown() {
+        let (critical, pending) = (AtomicBool::new(false), AtomicBool::new(false));
+        let start = Instant::now();
+        let mut timer = BurstTimer::default();
+        // An early look has just trimmed and asks for another round.
+        timer.cool_down(start);
+        request_critical(&critical, &pending);
+        assert_eq!(timer.delay(start, pending.load(Ordering::Acquire)), Some(BurstTimer::COOLDOWN));
+        // pressure_now() meanwhile joins that request, it does not hurry it.
+        let later = start + Duration::from_secs(1);
+        request_critical(&critical, &pending);
+        assert_eq!(timer.delay(later, pending.load(Ordering::Acquire)), Some(BurstTimer::COOLDOWN - Duration::from_secs(1)));
+        let due = start + BurstTimer::COOLDOWN;
+        assert_eq!(timer.delay(due, pending.swap(false, Ordering::Acquire)), Some(Duration::ZERO));
+        assert!(take_critical(&critical, None, || true));
+        timer.completed(due);
+        request_critical(&critical, &pending);
+        assert_eq!(timer.delay(due, true), Some(BurstTimer::COOLDOWN));
+        // The trial's two 500 ms samples pull a look forward 1 s after the
+        // trim at the start. It finds nothing new, and the earlier views wait.
+        let (critical, pending) = (AtomicBool::new(false), AtomicBool::new(false));
+        let mut timer = BurstTimer::default();
+        timer.completed(start);
+        timer.looked(later, false, false, &critical, &pending);
+        assert!(!critical.load(Ordering::Relaxed) && !pending.load(Ordering::Acquire), "no pressure, no request");
+        timer.looked(later, false, true, &critical, &pending);
+        assert_eq!(timer.delay(later, pending.load(Ordering::Acquire)), Some(BurstTimer::COOLDOWN - Duration::from_secs(1)));
+        // Had it trimmed a new view, the cooldown would start over.
+        timer.looked(later, true, true, &critical, &pending);
+        assert_eq!(timer.delay(later, pending.load(Ordering::Acquire)), Some(BurstTimer::COOLDOWN));
+        assert!(!take_critical(&critical, Some(2), || panic!("a look never takes it")));
+        assert!(take_critical(&critical, None, || true));
+        // A request already timed waits for a look that trims before it.
+        let mut timer = BurstTimer::default();
+        assert_eq!(timer.delay(start, true), Some(BurstTimer::DEBOUNCE));
+        timer.cool_down(start);
+        assert_eq!(timer.delay(start, true), Some(BurstTimer::COOLDOWN));
+    }
+
+    #[test]
+    fn a_critical_request_trims_again_only_while_ram_is_still_low() {
+        let flag = AtomicBool::new(false);
+        assert!(!take_critical(&flag, None, || panic!("nothing asked")));
+        flag.store(true, Ordering::Relaxed);
+        assert!(!take_critical(&flag, Some(1), || panic!("a scheduled look leaves it pending")));
+        assert!(take_critical(&flag, None, || true));
+        assert!(!take_critical(&flag, None, || true), "one pass for each request");
+        // The pass it waited for returned the RAM.
+        flag.store(true, Ordering::Relaxed);
+        assert!(!take_critical(&flag, None, || false));
+        assert!(!flag.load(Ordering::Relaxed));
+        // Without a trimmer there is nothing to ask for or to announce.
+        pressure_now();
+        assert!(!CRITICAL.load(Ordering::Relaxed));
+        assert!(!reclaiming());
     }
 
     #[test]
@@ -1304,7 +2026,7 @@ mod tests {
             len: PIECE + PAGE,
             path: String::new(),
         };
-        assert_eq!(take_out(&view), 2);
+        assert_eq!(take_out(&view, || {}), 2);
     }
 
     #[test]
@@ -1318,5 +2040,110 @@ mod tests {
         assert!(!is_driver_cache(
             r"\Device\HarddiskVolume3\Users\x\AppData\Local\D3DSCache\31ef\a.dxcache-shm"
         ));
+    }
+
+    #[test]
+    fn names_a_relocated_driver_cache() {
+        let dir = cache_prefix(r"\Device\HarddiskVolume7\Shaders\DXCache").unwrap();
+        assert_eq!(dir, r"\device\harddiskvolume7\shaders\dxcache\");
+        let dir = Some(dir.as_str());
+        assert!(in_driver_cache(r"\Device\HarddiskVolume7\Shaders\DXCache\408da91c.nvph", dir));
+        assert!(in_driver_cache(
+            r"\Device\HarddiskVolume3\Users\x\AppData\Local\NVIDIA\DXCache\a.nvph",
+            dir
+        ));
+        assert!(!in_driver_cache(r"\Device\HarddiskVolume7\Shaders\DXCache2\a.nvph", dir));
+        assert!(!in_driver_cache(r"\Device\HarddiskVolume7\Shaders\other.bin", dir));
+        assert!(!in_driver_cache(r"\Device\HarddiskVolume7\Shaders\DXCache\a.nvph", None));
+    }
+
+    #[test]
+    fn refuses_a_volume_root_as_the_cache_folder() {
+        assert_eq!(cache_prefix(r"\Device\HarddiskVolume7\"), None);
+        assert_eq!(cache_prefix(r"\Device\HarddiskVolume7"), None);
+        assert_eq!(cache_prefix(r"C:\Shaders\DXCache"), None);
+        assert_eq!(
+            cache_prefix(r"\Device\HarddiskVolume7\DXCache\").as_deref(),
+            Some(r"\device\harddiskvolume7\dxcache\")
+        );
+    }
+
+    #[test]
+    fn resolves_a_real_folder_through_a_junction() {
+        // Removes the junction itself first (never the target's contents through
+        // it), then the temp tree, even when an assert below fails.
+        struct Cleanup {
+            base: std::path::PathBuf,
+            link: std::path::PathBuf,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir(&self.link);
+                let _ = std::fs::remove_dir_all(&self.base);
+            }
+        }
+        let base = std::env::temp_dir().join(format!("larp-dxcache-{}", std::process::id()));
+        let target = base.join("Target").join("DXCache");
+        let link = base.join("Link");
+        let _cleanup = Cleanup { base: base.clone(), link: link.clone() };
+        std::fs::create_dir_all(&target).unwrap();
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&target)
+            .output()
+            .expect("cmd /C mklink /J could not be started");
+        // A junction needs no admin rights; failing here means the test checked nothing.
+        assert!(
+            made.status.success(),
+            "mklink /J failed ({}): {}{}",
+            made.status,
+            String::from_utf8_lossy(&made.stdout),
+            String::from_utf8_lossy(&made.stderr)
+        );
+        std::fs::write(target.join("first.nvph"), [0u8; 17]).unwrap();
+        std::fs::write(target.join("second.bin"), [0u8; 31]).unwrap();
+        std::fs::create_dir(target.join("nested")).unwrap();
+        std::fs::write(target.join("nested/ignored"), [0u8; 10]).unwrap();
+        assert_eq!(cache_inventory(&link).map(|files| Inventory::of(&files, &[]).bytes), Some(48));
+        assert_eq!(cache_inventory(&base.join("missing")), Some(Vec::new()));
+        let via_link = final_nt_path(&link).unwrap();
+        assert_eq!(via_link, final_nt_path(&target).unwrap());
+        assert!(via_link.ends_with("\\target\\dxcache\\"), "{via_link}");
+        assert_eq!(final_nt_path(&base.join("missing")), None);
+    }
+
+    #[test]
+    fn low_ram_retrim_requires_low_physical_ram_outside_preload_and_respects_cooldown() {
+        let gib = 1u64 << 30;
+        let last = AtomicU64::new(0);
+        assert!(!try_request_pressure_retrim(true, Some((8 * gib, gib)), 10_000, &last));
+        assert_eq!(last.load(Ordering::Relaxed), 0);
+        assert!(!try_request_pressure_retrim(false, None, 10_000, &last));
+        // Commit-only pressure must not re-trim file-backed DXCache pages.
+        assert!(!try_request_pressure_retrim(false, Some((512 << 20, 4 * gib)), 10_000, &last));
+        assert!(!try_request_pressure_retrim(false, Some((8 * gib, LOW_RAM_RETRIM_BYTES)), 10_000, &last));
+        assert_eq!(last.load(Ordering::Relaxed), 0);
+
+        // Low physical RAM outside preloading triggers once, then respects cooldown.
+        assert!(try_request_pressure_retrim(false, Some((8 * gib, 3 * gib / 2)), 10_000, &last));
+        assert_eq!(last.load(Ordering::Relaxed), 10_000);
+        assert!(!try_request_pressure_retrim(false, Some((8 * gib, gib)), 69_999, &last));
+        assert!(try_request_pressure_retrim(false, Some((8 * gib, gib)), 70_000, &last));
+        assert_eq!(last.load(Ordering::Relaxed), 70_000);
+
+        // An early t = 0 stamp still activates the cooldown window.
+        let zero_last = AtomicU64::new(0);
+        assert!(try_request_pressure_retrim(false, Some((8 * gib, gib)), 0, &zero_last));
+        assert_eq!(zero_last.load(Ordering::Relaxed), 1);
+        assert!(!try_request_pressure_retrim(false, Some((8 * gib, gib)), 0, &zero_last));
+        assert!(!try_request_pressure_retrim(false, Some((8 * gib, gib)), 500, &zero_last));
+        assert!(try_request_pressure_retrim(false, Some((8 * gib, gib)), 60_001, &zero_last));
+
+        // A pass asked for right after another waits, so it gets no head
+        // start, whether the other trimmed anything or not.
+        let before = crate::host::now_ms();
+        BurstTimer::default().completed(Instant::now());
+        assert!(RESTED_MS.load(Ordering::Relaxed) >= before + BurstTimer::COOLDOWN.as_millis() as u64);
     }
 }

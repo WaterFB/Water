@@ -22,6 +22,9 @@ function fixture() {
     runtimeBusy: false, modsBusy: false, updateInstalling: false, starting: false,
     firstRunPending: true, setupBusy: null, setupResults: {}, setupChecks: [{ title: 'Driver', status: 'bad' }],
     calls, buttons, elements, pathsReady, pathFields, icons: { check: '✓', setup: '', folder: '', shaders: '' },
+    startingPresetDone: true, graphicsPresets: () => [{ id: 'low-vram', label: 'Low VRAM (6 GB)' }, { id: 'balanced', label: 'Balanced' }],
+    matchesPreset: preset => preset.id === 'balanced', lowVramCard: () => state.smallCard, compactGpuName: gpu => gpu ?? 'GPU',
+    applyStartingPreset() { calls.push(['starting preset']) },
     ready: true, pathStates: Object.fromEntries(Object.keys(paths).map(k => [k, { state: 'ok', detail: 'Ready' }])),
     saveSources: [{ label: 'Source <1>', dataDir: '/source', newest: 42, slots: 2 }],
     configQueue: Promise.resolve(), savingCount: 0, updateRevision: 0, structuredClone,
@@ -50,9 +53,11 @@ test('first install keeps optional steps on Play without blocking it or requirin
   assert.equal(s.showFirstRun(), true)
   assert.equal(s.firstRunReady(), true)
   assert.equal(s.firstRunPlayHint(), 'Finish setup to play')
-  assert.equal(s.firstRunSubtitle(), 'VODKA finds most things on its own.')
+  assert.equal(s.firstRunSubtitle(), 'Water finds most things on its own.')
   const html = s.renderFirstRunSetup()
-  assert.equal(html.match(/<li /g).length, 4)
+  assert.equal(html.match(/<li /g).length, 5)
+  assert.match(html, /id="setup-preset"[^]*value="balanced" selected/)
+  assert.doesNotMatch(html, /runs out of memory/)
   assert.equal(html.match(/aria-current="step"/g).length, 1)
   assert.match(html, /Source &lt;1&gt;/)
   assert.match(html, /data-tab="System"/)
@@ -67,6 +72,21 @@ test('first install keeps optional steps on Play without blocking it or requirin
   assert.equal(s.showFirstRun(), false)
   assert.equal(s.process.active, true)
   assert.deepEqual(s.calls.map(([command]) => command), ['save_config'])
+})
+
+test('a 6 GB card is told about Low VRAM, and the starting preset waits for the folders', () => {
+  const s = fixture()
+  s.smallCard = true
+  assert.match(s.renderFirstRunSetup(), /choose Low VRAM \(6 GB\)/)
+  s.startingPresetDone = false
+  assert.match(s.renderFirstRunSetup(), /Water picks one when it knows your graphics card/)
+  s.buttons.forEach(button => { button.dataset = {} })
+  s.ready = false
+  s.updateFirstRunActions()
+  assert.deepEqual(s.calls, [])
+  s.ready = true
+  s.updateFirstRunActions()
+  assert.deepEqual(s.calls, [['starting preset']])
 })
 
 test('only missing required paths start setup on an existing install and version follows validation', async () => {
@@ -302,10 +322,10 @@ test('shortcut actions wait for pending settings, prevent double clicks and repo
   flush.resolve()
   await creating
   assert.deepEqual(calls, ['create'])
-  assert.equal(s.toast.textContent, 'Shortcut "VODKA" created on the desktop')
+  assert.equal(s.toast.textContent, 'Shortcut "Water" created on the desktop')
   s.createDesktopShortcut = async () => 'updated'
   await s.editShortcut('create', () => {})
-  assert.equal(s.toast.textContent, 'Shortcut "VODKA" updated on the desktop')
+  assert.equal(s.toast.textContent, 'Shortcut "Water" updated on the desktop')
   for (const [result, expected] of [['removed', 'Desktop shortcut removed'], ['absent', 'No quick-play shortcut found']]) {
     s.removeDesktopShortcut = async () => result
     await s.editShortcut('remove', () => {})

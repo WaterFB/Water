@@ -1,10 +1,10 @@
 //! Bounded per-thread lookup adapted from Bud-Open (LarpCity #1279,
-//! 1b3a83d589b9) via ka1qux/clancy-larp 072268e50d1a. On by default in
-//! Tequila since 0.3.0; `LARP_TEXTURE_AT_CACHE=0` (or `off`/`false`) turns it off.
+//! 1b3a83d589b9) via ka1qux/clancy-larp 072268e50d1a. Opt in with
+//! `LARP_TEXTURE_AT_CACHE=1`.
 //!
-//! A weak entry never keeps a texture alive. Pin the last answer on the
-//! calling thread across the raw-pointer handoff to descriptor creation.
-//! Staged views and recorded lists then hold the host copy themselves.
+//! Weak entries and the raw handoff pin are adapted from recompdev/tequila
+//! 49973e7 (GPL-3.0). A live allocation can already be evicted, so both
+//! fast and slow answers must pass the entry's eviction check.
 
 use std::cell::RefCell;
 use std::sync::{Arc, OnceLock, Weak};
@@ -13,89 +13,76 @@ use super::{Placed, This};
 use crate::host::FastMap;
 
 fn requested(raw: Option<&str>) -> bool {
-    raw.is_none_or(|raw| {
+    raw.is_some_and(|raw| {
         let s = raw.trim();
-        !(s == "0" || s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("false"))
+        s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true")
     })
 }
 
-pub(super) fn enabled() -> bool {
+fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| requested(std::env::var("LARP_TEXTURE_AT_CACHE").ok().as_deref()))
 }
 
-type Key = (u64, [u32; 14]);
-type Entries<T> = FastMap<Key, Weak<T>>;
+type Entries = FastMap<(u64, [u32; 14]), Weak<Placed>>;
 const LIMIT: usize = 16_384;
 
-struct Cache<T> {
-    current: Entries<T>,
-    previous: Entries<T>,
-}
-
-impl<T> Cache<T> {
-    fn new() -> Self {
-        Self { current: FastMap::default(), previous: FastMap::default() }
-    }
-
-    fn insert(&mut self, key: Key, value: Weak<T>) {
-        if self.current.len() >= LIMIT {
-            std::mem::swap(&mut self.current, &mut self.previous);
-            self.current.clear();
-        }
-        self.current.insert(key, value);
-    }
-
-    fn get(&mut self, key: Key) -> Option<Arc<T>> {
-        if let Some(weak) = self.current.get(&key) {
-            return weak.upgrade();
-        }
-        let weak = self.previous.remove(&key)?;
-        let found = weak.upgrade()?;
-        self.insert(key, weak);
-        Some(found)
-    }
-}
-
 thread_local! {
-    static LOCAL: RefCell<Cache<Placed>> = RefCell::new(Cache::new());
+    static LOCAL: RefCell<Entries> = RefCell::new(Entries::default());
     static PIN: RefCell<Option<Arc<Placed>>> = const { RefCell::new(None) };
 }
 
-fn resolve<T>(cache: &RefCell<Cache<T>>, id: Key, table: impl FnOnce() -> Option<Arc<T>>) -> Option<Arc<T>> {
-    if let Some(hit) = cache.borrow_mut().get(id) {
-        return Some(hit);
+fn resolve(
+    address: u64,
+    key: &[u32; 14],
+    table: impl FnOnce(u64, &[u32; 14]) -> Option<Arc<Placed>>,
+) -> Option<Arc<Placed>> {
+    let hit = LOCAL.try_with(|map| map.borrow().get(&(address, *key)).and_then(Weak::upgrade)).ok().flatten();
+    if let Some(entry) = hit.filter(|entry| entry.live()) {
+        return Some(entry);
     }
-    // Creation may reenter lookup. Never call it with a TLS borrow.
-    let found = table()?;
-    cache.borrow_mut().insert(id, Arc::downgrade(&found));
+    // No TLS borrow across creation, callbacks or final drops.
+    let found = table(address, key)?;
+    let _ = LOCAL.try_with(|map| {
+        let mut map = map.borrow_mut();
+        if map.len() >= LIMIT {
+            map.clear();
+        }
+        map.insert((address, *key), Arc::downgrade(&found));
+    });
     Some(found)
 }
 
 pub(super) fn lookup(
     address: u64,
     key: &[u32; 14],
-    table: impl FnOnce(u64, &[u32; 14]) -> Option<Arc<Placed>>,
+    table: impl Fn(u64, &[u32; 14]) -> Option<Arc<Placed>>,
 ) -> Option<This> {
-    let found = if enabled() {
-        LOCAL.try_with(|map| resolve(map, (address, *key), || table(address, key))).ok()??
-    } else {
-        table(address, key)?
-    };
+    loop {
+        let found = if enabled() { resolve(address, key, &table)? } else { table(address, key)? };
+        // Unmap can take the reservation while its creator runs.
+        if !found.live() {
+            continue;
+        }
+        return pin(found);
+    }
+}
+
+pub(super) fn pin(found: Arc<Placed>) -> Option<This> {
     let this = found.get()?;
-    // During TLS teardown there is no safe place to pin a raw answer.
-    PIN.try_with(|pin| pin.replace(Some(found))).ok()?;
+    // Even with lookup caching off the borrowed pointer needs an owner.
+    // During TLS teardown we cannot return a safe raw answer.
+    let previous = PIN.try_with(|pin| pin.replace(Some(found))).ok()?;
+    drop(previous);
     Some(this)
 }
 
-/// The caller holds a host Arc, which blocks eviction until its last use.
 pub(super) fn handed_off(this: This) {
-    let _ = PIN.try_with(|pin| {
+    let previous = PIN.try_with(|pin| {
         let mut pin = pin.borrow_mut();
-        if pin.as_ref().and_then(|entry| entry.get()) == Some(this) {
-            *pin = None;
-        }
+        if pin.as_ref().and_then(|p| p.get()) == Some(this) { pin.take() } else { None }
     });
+    drop(previous);
 }
 
 #[cfg(test)]
@@ -104,60 +91,76 @@ mod tests {
     use crate::resource::placed_desc_key;
 
     #[test]
-    fn opt_out_only() {
-        for off in ["off", "0", " 0 ", "false", "OFF"] {
-            assert!(!requested(Some(off)));
+    fn explicit_opt_in_only() {
+        for off in [
+            None,
+            Some(""),
+            Some("off"),
+            Some("0"),
+            Some("false"),
+            Some("typo"),
+        ] {
+            assert!(!requested(off));
         }
-        assert!(requested(None));
+        for on in [" 1 ", "ON", "True"] {
+            assert!(requested(Some(on)));
+        }
     }
 
     #[test]
-    fn expired_identities_miss_even_after_promotion_and_address_reuse() {
-        let mut cache = Cache::new();
-        let first = Arc::new(1);
-        let mut desc = [3; 14];
-        let key = (7, placed_desc_key(&desc));
-        cache.insert(key, Arc::downgrade(&first));
-        desc[1] = 8;
-        desc[13] = 9;
-        assert_eq!(cache.get((7, placed_desc_key(&desc))), Some(first.clone()));
-        assert_eq!(cache.get((8, key.1)), None);
-        desc[2] += 1;
-        assert_eq!(cache.get((7, placed_desc_key(&desc))), None);
-        std::mem::swap(&mut cache.current, &mut cache.previous);
-        assert_eq!(cache.get(key), Some(first.clone()));
-        drop(first);
-        assert_eq!(cache.get(key), None);
-        let other = Arc::new(2);
-        cache.insert(key, Arc::downgrade(&other));
-        assert_eq!(cache.get(key), Some(other));
+    fn canonical_hits_retry_failures_and_distinguish_address_and_description() {
+        std::thread::spawn(|| {
+            let first = Arc::new(Placed::default());
+            let other = Arc::new(Placed::default());
+            let mut desc = [3; 14];
+            let key = placed_desc_key(&desc);
+            assert!(resolve(7, &key, |_, _| None).is_none());
+            let found = resolve(7, &key, |_, _| Some(first.clone())).unwrap();
+            assert!(Arc::ptr_eq(&found, &first));
+            desc[1] = 8;
+            desc[13] = 9;
+            let hit = resolve(7, &placed_desc_key(&desc), |_, _| unreachable!()).unwrap();
+            assert!(Arc::ptr_eq(&hit, &first));
+            let second = resolve(8, &key, |_, _| Some(other.clone())).unwrap();
+            assert!(Arc::ptr_eq(&second, &other));
+            desc[2] += 1;
+            let changed = resolve(7, &placed_desc_key(&desc), |_, _| Some(other.clone())).unwrap();
+            assert!(Arc::ptr_eq(&changed, &other));
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]
-    fn misses_retry_and_allow_nested_lookup() {
-        let cache = RefCell::new(Cache::new());
-        let key = (1, [0; 14]);
-        assert!(resolve(&cache, key, || None).is_none());
-        let first = resolve(&cache, key, || resolve(&cache, (2, key.1), || Some(Arc::new(1))));
-        assert_eq!(resolve(&cache, key, || unreachable!()), first);
-        assert_eq!(resolve(&cache, (2, key.1), || unreachable!()), first);
+    fn weak_hit_misses_after_eviction_even_with_a_fence_or_thread_pin() {
+        let key = [0; 14];
+        let old = resolve(9, &key, |_, _| Some(Arc::default())).unwrap();
+        let weak = Arc::downgrade(&old);
+        old.evicted.store(true, std::sync::atomic::Ordering::Release);
+        let new = resolve(9, &key, |_, _| Some(Arc::default())).unwrap();
+        assert!(!Arc::ptr_eq(&old, &new));
+        drop(old);
+        assert!(weak.upgrade().is_none());
+        drop(new);
+        assert!(resolve(9, &key, |_, _| None).is_none());
     }
 
     #[test]
-    fn generations_promote_hot_hits_and_evict_cold_ones() {
-        let mut cache = Cache::new();
-        let id = Arc::new(1);
-        let key = |n| (n as u64, [0; 14]);
-        for n in 0..=LIMIT {
-            cache.insert(key(n), Arc::downgrade(&id));
-        }
-        assert_eq!((cache.current.len(), cache.previous.len()), (1, LIMIT));
-        assert_eq!(cache.get(key(0)), Some(id.clone()));
-        for n in LIMIT + 1..2 * LIMIT {
-            cache.insert(key(n), Arc::downgrade(&id));
-        }
-        assert_eq!((cache.current.len(), cache.previous.len()), (1, LIMIT));
-        assert_eq!(cache.get(key(0)), Some(id));
-        assert_eq!(cache.get(key(1)), None);
+    fn misses_allow_nested_lookup_and_remain_bounded() {
+        std::thread::spawn(|| {
+            let key = [0; 14];
+            let id = Arc::new(Placed::default());
+            let nested = resolve(1, &key, |_, _| resolve(2, &key, |_, _| Some(id.clone())));
+            assert!(Arc::ptr_eq(&nested.unwrap(), &id));
+            for addr in 3..=LIMIT as u64 {
+                assert!(resolve(addr, &key, |_, _| Some(id.clone())).is_some());
+            }
+            LOCAL.with(|map| assert_eq!(map.borrow().len(), LIMIT));
+            assert!(resolve(0, &key, |_, _| Some(id.clone())).is_some());
+            LOCAL.with(|map| assert_eq!(map.borrow().len(), 1));
+            assert!(resolve(1, &key, |_, _| None).is_none());
+        })
+        .join()
+        .unwrap();
     }
 }

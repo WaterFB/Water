@@ -16,12 +16,9 @@
 //! that group's two channels into a ring; a thread of ours plays the ring on
 //! channels 3 and 4 (the actuators) of the controller's 4-channel USB audio
 //! endpoint, "Speakers (DualSense Wireless Controller)", through WASAPI in
-//! shared mode. Route 6 is the pad speaker. This build folds it into route 2
-//! instead of creating a Pad group. With USB playback available and
-//! LARP_DS_SPEAKER=1 we restore that group and play it on channels 1 and 2
-//! (off by default: the pad speaker stays silent unless asked for;
-//! LARP_DS_SPEAKER_GAIN_DB defaults to 0 dB). The mixer can skip either
-//! group independently, so each has its own queue.
+//! shared mode. Channels 1 and 2 (the pad's speaker) stay silent. When the
+//! group has nothing to play the title skips it, and the endpoint plays
+//! silence.
 //!
 //! Gain: the title's audio settings give haptics +14 dB on PC with a PS5
 //! controller (`Haptics_PC_With_PS5_Controller_Gain`, our case: Windows
@@ -32,10 +29,10 @@
 //! logs the group's state once and the levels and frame counts every few
 //! seconds.
 
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 #[cfg(windows)]
 use std::sync::Condvar;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 #[cfg(all(windows, feature = "diagnostics"))]
 mod cadence;
@@ -189,101 +186,16 @@ fn lock() -> std::sync::MutexGuard<'static, Option<Ring>> {
     RING_STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-// Single mixer producer, single WASAPI consumer. Publish complete blocks only.
-// Never wait on the actuator mutex or allocate in a speaker callback.
-struct SpeakerQueue {
-    samples: [AtomicU64; RING],
-    write: AtomicUsize,
-    read: AtomicUsize,
-}
-
-impl SpeakerQueue {
-    const fn new() -> Self {
-        Self {
-            samples: [const { AtomicU64::new(0) }; RING],
-            write: AtomicUsize::new(0),
-            read: AtomicUsize::new(0),
-        }
-    }
-
-    fn push(&self, left: &[f32; FRAME], right: &[f32; FRAME]) {
-        let write = self.write.load(Ordering::Relaxed);
-        if write.wrapping_sub(self.read.load(Ordering::Acquire)) > RING - FRAME {
-            return;
-        }
-        for (i, (&l, &r)) in left.iter().zip(right).enumerate() {
-            let pair = u64::from(l.to_bits()) | (u64::from(r.to_bits()) << 32);
-            self.samples[write.wrapping_add(i) % RING].store(pair, Ordering::Relaxed);
-        }
-        self.write
-            .store(write.wrapping_add(FRAME), Ordering::Release);
-    }
-
-    fn pop_into(&self, out: &mut [[f32; 2]]) -> usize {
-        let read = self.read.load(Ordering::Relaxed);
-        let end = self.write.load(Ordering::Acquire);
-        let available = end.wrapping_sub(read).min(BACKLOG);
-        let start = end.wrapping_sub(available);
-        let count = available.min(out.len());
-        for (i, sample) in out[..count].iter_mut().enumerate() {
-            let pair = self.samples[start.wrapping_add(i) % RING].load(Ordering::Relaxed);
-            *sample = [
-                f32::from_bits(pair as u32),
-                f32::from_bits((pair >> 32) as u32),
-            ];
-        }
-        // A concurrent mute/clear wins over this read.
-        if self
-            .read
-            .compare_exchange(
-                read,
-                start.wrapping_add(count),
-                Ordering::AcqRel,
-                Ordering::Relaxed,
-            )
-            .is_ok()
-        {
-            count
-        } else {
-            0
-        }
-    }
-
-    fn clear(&self) {
-        // Mute and endpoint loss can coincide. Never rewind a newer clear.
-        let _ = self
-            .read
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |_| {
-                Some(self.write.load(Ordering::Acquire))
-            });
-    }
-}
-
-static SPEAKER_QUEUE: SpeakerQueue = SpeakerQueue::new();
-static SPEAKER_GAIN: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
-
-fn interleave(
-    haptics: &[[f32; 2]],
-    gain: f32,
-    speaker: &[[f32; 2]],
-    speaker_gain: f32,
-    channels: usize,
-    out: &mut [f32],
-) {
+/// Writes `frames` (stereo, before gain) into `out`, an interleaved buffer of
+/// `channels` channels, on channels 3 and 4; every other channel is zero.
+fn interleave(frames: &[[f32; 2]], gain: f32, channels: usize, out: &mut [f32]) {
     out.fill(0.0);
     if channels < 4 {
         return;
     }
-    for (frame, o) in haptics.iter().zip(out.chunks_exact_mut(channels)) {
+    for (frame, o) in frames.iter().zip(out.chunks_exact_mut(channels)) {
         o[2] = (frame[0] * gain).clamp(-1.0, 1.0);
         o[3] = (frame[1] * gain).clamp(-1.0, 1.0);
-    }
-    for (frame, o) in speaker.iter().zip(out.chunks_exact_mut(channels)) {
-        for (dst, &sample) in o.iter_mut().zip(frame) {
-            if sample.is_finite() {
-                *dst = (sample * speaker_gain).clamp(-1.0, 1.0);
-            }
-        }
     }
 }
 
@@ -293,8 +205,7 @@ const GAIN_DB_RANGE: std::ops::RangeInclusive<f32> = -24.0..=24.0;
 /// The linear actuator gain for `db`, clamped to [`GAIN_DB_RANGE`]; `None`
 /// for NaN or an infinity.
 fn linear_gain(db: f32) -> Option<f32> {
-    db.is_finite()
-        .then(|| 10f32.powf(db.clamp(*GAIN_DB_RANGE.start(), *GAIN_DB_RANGE.end()) / 20.0))
+    db.is_finite().then(|| 10f32.powf(db.clamp(*GAIN_DB_RANGE.start(), *GAIN_DB_RANGE.end()) / 20.0))
 }
 
 /// The start gain from `LARP_HAPTICS_GAIN_DB`'s text: [`DEFAULT_GAIN_DB`]
@@ -302,28 +213,15 @@ fn linear_gain(db: f32) -> Option<f32> {
 /// value such as `40` cannot turn every effect into a clipped full-strength
 /// buzz.
 fn gain_from_text(text: Option<&str>) -> f32 {
-    let db = text
-        .and_then(|v| v.trim().parse::<f32>().ok())
-        .filter(|db| db.is_finite());
+    let db = text.and_then(|v| v.trim().parse::<f32>().ok()).filter(|db| db.is_finite());
     if let Some(db) = db.filter(|db| !GAIN_DB_RANGE.contains(db)) {
         tracing::warn!(db, "LARP_HAPTICS_GAIN_DB is outside -24..+24 dB; clamped");
     }
-    db.and_then(linear_gain)
-        .unwrap_or_else(|| 10f32.powf(DEFAULT_GAIN_DB / 20.0))
+    db.and_then(linear_gain).unwrap_or_else(|| 10f32.powf(DEFAULT_GAIN_DB / 20.0))
 }
 
 fn gain_from_env() -> f32 {
     gain_from_text(std::env::var("LARP_HAPTICS_GAIN_DB").ok().as_deref())
-}
-
-fn speaker_enabled(text: Option<&str>) -> bool {
-    parse_haptics_setting(text) == HapticsSetting::ForceOn
-}
-
-fn speaker_gain(text: Option<&str>) -> f32 {
-    text.and_then(|v| v.trim().parse().ok())
-        .and_then(linear_gain)
-        .unwrap_or(1.0)
 }
 
 /// The `PadHaptics` group, once the title has made it.
@@ -346,533 +244,6 @@ unsafe fn pad_haptics_group(base: usize) -> Option<usize> {
     }
 }
 
-/// # Safety
-/// The group belongs to the current output callback. Non-null channel
-/// buffers hold FRAME floats and may only be borrowed during that callback.
-unsafe fn buffers<'a>(group: usize) -> Option<(&'a [f32; FRAME], &'a [f32; FRAME])> {
-    if group == 0 {
-        return None;
-    }
-    unsafe {
-        let channels = *((group + GROUP_CHANNELS) as *const u32);
-        if !(1..=16).contains(&channels) {
-            return None;
-        }
-        let buffers = (group + GROUP_BUFFERS) as *const *const [f32; FRAME];
-        let left = *buffers;
-        let right = if channels == 1 { left } else { *buffers.add(1) };
-        if !left.is_aligned() || !right.is_aligned() {
-            return None;
-        }
-        Some((left.as_ref()?, right.as_ref()?))
-    }
-}
-
-#[cfg(windows)]
-fn absolute_jump(to: usize) -> [u8; 14] {
-    let mut jump = [0xff, 0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-    jump[6..].copy_from_slice(&(to as u64).to_le_bytes());
-    jump
-}
-
-// The Scarlett route-6 restore follows the Pad group analysis in
-// larp-more-better v0.6.1 and v0.6.3 (#132, GPL-3.0-or-later).
-// No police radio or other source overrides.
-#[cfg(windows)]
-mod speaker {
-    use super::*;
-    use windows_sys::Win32::System::Memory::{
-        MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER, MEM_RELEASE, MEM_RESERVE,
-        MemExtendedParameterAddressRequirements, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
-        PAGE_READWRITE, VirtualAlloc2, VirtualFree, VirtualProtect,
-    };
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
-
-    const REGISTER_TAIL: usize = 0x5cb_302b;
-    const REGISTER: usize = 0x58f_baa0;
-    const CREATE: usize = 0x180_e380;
-    const REWRITE: usize = 0x4de_69cf;
-    const TABLE: usize = 0x674_f470; // signed offsets relative to TABLE, starting with route 2
-    const ROUTE6: usize = TABLE + (6 - 2) * 4;
-    const SELECT: usize = 0x4de_6bc0;
-    const CASE6: usize = 0x4de_6fbc;
-    const SEND: usize = 0x4de_7800;
-    const CAPACITY: usize = 0x10;
-    const REGISTERED: usize = 0x1240;
-    const REGISTERED_COUNT: usize = 0x12d0;
-    const REGISTERED_MAX: u32 = ((REGISTERED_COUNT - REGISTERED) / 8) as u32;
-
-    // The stock route-6 lookup returns zero. Keep that result until both
-    // registration and USB playback succeed. No guessed adjacent engine ID.
-    static ID: AtomicU32 = AtomicU32::new(0);
-    static GROUP: AtomicUsize = AtomicUsize::new(0);
-    static PLAYING: AtomicBool = AtomicBool::new(false);
-    static SEND_FN: AtomicUsize = AtomicUsize::new(0);
-    static RESUME: AtomicUsize = AtomicUsize::new(0);
-    static FIRST_CHANNELS: AtomicU32 = AtomicU32::new(0);
-
-    type Register = unsafe extern "system" fn(usize, usize) -> usize;
-    type Create = unsafe extern "system" fn(usize, *const u8, u32, u8, u8, i32) -> usize;
-
-    unsafe extern "system" fn after_haptics(manager: usize, haptics: usize) -> usize {
-        let base = IMAGE.load(Ordering::Relaxed);
-        // SAFETY: replace only the verified tail call. Forward both original
-        // arguments and preserve its return value, even if Pad cannot be made.
-        unsafe {
-            let register = std::mem::transmute::<usize, Register>(base + REGISTER);
-            let result = register(manager, haptics);
-            ID.store(0, Ordering::Release);
-            GROUP.store(0, Ordering::Release);
-            let create = std::mem::transmute::<usize, Create>(base + CREATE);
-            if let Some((id, group)) = create_pad(manager, haptics, create, register) {
-                GROUP.store(group, Ordering::Release);
-                ID.store(id, Ordering::Release);
-                if LOG.load(Ordering::Relaxed) {
-                    tracing::info!(id, "haptics: registered Pad speaker on route 6");
-                }
-            } else {
-                tracing::warn!("haptics: Pad unavailable, keeping the original speaker route");
-            }
-            result
-        }
-    }
-
-    // SAFETY: called during group setup, with exclusive access to this live manager.
-    unsafe fn create_pad(
-        manager: usize,
-        haptics: usize,
-        create: Create,
-        register: Register,
-    ) -> Option<(u32, usize)> {
-        if manager == 0 || haptics == 0 {
-            return None;
-        }
-        // The title's allocator appends without checking either fixed array.
-        // The group ID is narrowed to a byte by the PadHaptics initializer.
-        unsafe {
-            let capacity = *((manager + CAPACITY) as *const u32);
-            let id = *((manager + GROUP_COUNT) as *const u32);
-            let registered = *((manager + REGISTERED_COUNT) as *const u32);
-            let groups = *((manager + GROUPS) as *const usize);
-            if groups == 0
-                || id == 0
-                || id >= capacity
-                || id >= 0xff
-                || registered >= REGISTERED_MAX
-            {
-                return None;
-            }
-            let expected = groups.checked_add(id as usize * GROUP_SIZE)?;
-            if expected - GROUP_SIZE != haptics {
-                return None;
-            }
-            // Keep the mono request. The mixer may widen the group to the
-            // host layout, but SEND still writes only channel zero.
-            let group = create(manager, c"Pad".as_ptr().cast(), 1, 1, 0, -1);
-            // CREATE increments the count before it allocates the channel.
-            // An exhausted audio pool can leave a group with no buffer.
-            if group != expected
-                || *((manager + GROUP_COUNT) as *const u32) != id + 1
-                || pad_source(group).is_none()
-            {
-                return None;
-            }
-            register(manager, group);
-            Some((id, group))
-        }
-    }
-
-    pub(super) fn set_playing(on: bool) {
-        PLAYING.store(on, Ordering::Release);
-        if !on {
-            SPEAKER_QUEUE.clear();
-        }
-    }
-
-    extern "system" fn route() -> u32 {
-        if PLAYING.load(Ordering::Acquire) {
-            ID.load(Ordering::Acquire)
-        } else {
-            0
-        }
-    }
-
-    // Called in place of "mov edi,2". EDI already holds 6. No other
-    // registers may be disturbed before the original jump back to 4de67b8.
-    #[unsafe(naked)]
-    unsafe extern "system" fn rewrite() {
-        core::arch::naked_asm!(
-            "cmp byte ptr [rip + {playing}], 0", "je 2f",
-            "cmp dword ptr [rip + {id}], 0", "jne 3f",
-            "2: mov edi, 2", "3: ret",
-            playing = sym PLAYING, id = sym ID,
-        )
-    }
-
-    // The route-6 branch has the lookup result in R15D, gain in XMM6
-    // and the send list in RDI. The enclosing Win64 frame already has
-    // aligned call space. CASE6 uses only preserved registers and stack
-    // locals to add its optional haptic send. Leave room for that send.
-    #[unsafe(naked)]
-    unsafe extern "system" fn select() {
-        core::arch::naked_asm!(
-            "test r15d, r15d", "jle 2f",
-            "cmp dword ptr [rdi + 4], 14", "jae 2f",
-            "cmp dword ptr [rdi + 0x54], 14", "jae 2f",
-            "mov ecx, r15d", "vmovaps xmm1, xmm6", "mov r8, rdi", "xor r9d, r9d",
-            "call qword ptr [rip + {send}]",
-            "2: jmp qword ptr [rip + {resume}]",
-            send = sym SEND_FN, resume = sym RESUME,
-        )
-    }
-
-    // LMB #132. SEND's R9D is zero even for 5.1/7.1. Other planes may
-    // be absent or contain unrelated data. Do not downmix the game's
-    // surround bus into the pad or change the four-channel USB layout.
-    // SAFETY: group is live during creation or this output callback. At
-    // creation only inspect the pointer, before samples have been mixed.
-    unsafe fn pad_source(group: usize) -> Option<(u32, *const [f32; FRAME])> {
-        if group == 0 {
-            return None;
-        }
-        unsafe {
-            let channels = *((group + GROUP_CHANNELS) as *const u32);
-            if !matches!(channels, 1 | 2 | 6 | 8) {
-                return None;
-            }
-            let first = *((group + GROUP_BUFFERS) as *const *const [f32; FRAME]);
-            (!first.is_null() && first.is_aligned()).then_some((channels, first))
-        }
-    }
-
-    // SAFETY: during output, channel zero holds FRAME initialized floats.
-    unsafe fn capture_mono(group: usize, queue: &SpeakerQueue) -> Option<u32> {
-        let (channels, first) = unsafe { pad_source(group)? };
-        let mono = unsafe { &*first };
-        queue.push(mono, mono);
-        Some(channels)
-    }
-
-    // SAFETY: only the current live output group can be read, never a
-    // cached pointer from a previous mixer or another group's buffers.
-    pub(super) unsafe fn capture(group: usize) {
-        if group == 0 || GROUP.load(Ordering::Acquire) != group || route() == 0 {
-            return;
-        }
-        if let Some(channels) = unsafe { capture_mono(group, &SPEAKER_QUEUE) } {
-            if LOG.load(Ordering::Relaxed) && FIRST_CHANNELS.load(Ordering::Relaxed) == 0 {
-                let _ = FIRST_CHANNELS.compare_exchange(
-                    0,
-                    channels,
-                    Ordering::Release,
-                    Ordering::Relaxed,
-                );
-            }
-        }
-    }
-
-    // Report from the player, keeping the mixer free of logging locks.
-    pub(super) fn log_first_frame() {
-        let channels = FIRST_CHANNELS.load(Ordering::Acquire);
-        if matches!(channels, 1 | 2 | 6 | 8) {
-            FIRST_CHANNELS.store(u32::MAX, Ordering::Relaxed);
-            tracing::info!(
-                channels,
-                "haptics: first Pad speaker frame on USB channels 1 and 2"
-            );
-        }
-    }
-
-    // Check every dependency before writing anything. Route 6 returns
-    // directly (EAX=0), while the adjacent route 7 reads engine+0x4c44.
-    const SIGNATURES: &[(usize, &[u8])] = &[
-        (
-            REGISTER_TAIL - 13,
-            &[
-                0x66, 0x89, 0x05, 0x1f, 0x39, 0xd8, 0x04, 0x48, 0x83, 0xc4, 0x38, 0x5f, 0x5e, 0xe9,
-                0x70, 0x8a, 0xc4, 0xff,
-            ],
-        ),
-        (REGISTER, &[0x48, 0x63, 0x81, 0xd0, 0x12, 0, 0]),
-        (
-            CREATE,
-            &[
-                0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x38,
-            ],
-        ),
-        (REWRITE, &[0xbf, 2, 0, 0, 0, 0xe9, 0xdf, 0xfd, 0xff, 0xff]),
-        (SELECT - 3, &[0x83, 0xfd, 6, 0x0f, 0x84, 0xf6, 3, 0, 0]),
-        (
-            CASE6,
-            &[0x45, 0x84, 0xf6, 0x0f, 0x84, 0xa7, 0xfc, 0xff, 0xff],
-        ),
-        (
-            SEND,
-            &[0x48, 0x83, 0xec, 0x48, 0x83, 0xf9, 0xff, 0x74, 0x43],
-        ),
-        (ROUTE6, &(0x4de_7317i32 - TABLE as i32).to_le_bytes()),
-        (ROUTE6 + 4, &(0x4de_7344i32 - TABLE as i32).to_le_bytes()),
-    ];
-
-    // SAFETY: the title is mapped but not running. The four rel32 sites
-    // need nearby relays because the host can be more than 2 GiB away.
-    pub(super) unsafe fn install(base: usize, size: usize) -> bool {
-        use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
-        for &(offset, expected) in SIGNATURES {
-            if offset + expected.len() > size
-                || unsafe {
-                    std::slice::from_raw_parts((base + offset) as *const u8, expected.len())
-                } != expected
-            {
-                return false;
-            }
-        }
-
-        let mut bounds = MEM_ADDRESS_REQUIREMENTS {
-            LowestStartingAddress: (base.saturating_sub(0x6000_0000).max(0x10000) & !0xffff)
-                as *mut _,
-            HighestEndingAddress: (base + 0x6000_0000 - 1) as *mut _,
-            Alignment: 0,
-        };
-        let mut param = MEM_EXTENDED_PARAMETER::default();
-        param.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
-        param.Anonymous2.Pointer = (&raw mut bounds).cast();
-        // SAFETY: the page is ours until publication. Each relay occupies
-        // 14 of its 16 bytes and every displacement fits in the above range.
-        unsafe {
-            let page = VirtualAlloc2(
-                GetCurrentProcess(),
-                std::ptr::null(),
-                4096,
-                MEM_RESERVE | MEM_COMMIT,
-                PAGE_READWRITE,
-                &mut param,
-                1,
-            );
-            if page.is_null() {
-                return false;
-            }
-            let sites = [
-                (
-                    REGISTER_TAIL + 1,
-                    REGISTER_TAIL + 5,
-                    after_haptics as *const (),
-                ),
-                (ROUTE6, TABLE, route as *const ()),
-                (SELECT + 2, SELECT + 6, select as *const ()),
-                (REWRITE + 1, REWRITE + 5, rewrite as *const ()),
-            ];
-            for (i, &(_, _, target)) in sites.iter().enumerate() {
-                let jump = absolute_jump(target as usize);
-                std::ptr::copy_nonoverlapping(
-                    jump.as_ptr(),
-                    page.cast::<u8>().add(i * 16),
-                    jump.len(),
-                );
-            }
-            let mut old = 0;
-            if VirtualProtect(page, 4096, PAGE_EXECUTE_READ, &mut old) == 0
-                || FlushInstructionCache(GetCurrentProcess(), page, 4096) == 0
-            {
-                VirtualFree(page, 0, MEM_RELEASE);
-                return false;
-            }
-
-            // SELECT and REWRITE share one page. Acquire all three writable
-            // pages up front so a failure cannot install only part of route 6.
-            let pages = [REGISTER_TAIL, ROUTE6, SELECT];
-            let mut protections = [0; 3];
-            let mut writable = 0;
-            for (i, offset) in pages.into_iter().enumerate() {
-                if VirtualProtect(
-                    (base + offset) as *const _,
-                    1,
-                    PAGE_EXECUTE_READWRITE,
-                    &mut protections[i],
-                ) == 0
-                {
-                    break;
-                }
-                writable += 1;
-            }
-            if writable == pages.len() {
-                SEND_FN.store(base + SEND, Ordering::Relaxed);
-                RESUME.store(base + CASE6, Ordering::Relaxed);
-                for (i, &(offset, origin, _)) in sites.iter().enumerate() {
-                    let rel = (page as usize + i * 16).wrapping_sub(base + origin) as i32;
-                    std::ptr::write_unaligned((base + offset) as *mut i32, rel);
-                }
-                *((base + REWRITE) as *mut u8) = 0xe8; // call rewrite
-            } else {
-                VirtualFree(page, 0, MEM_RELEASE);
-            }
-            for i in 0..writable {
-                VirtualProtect((base + pages[i]) as *const _, 1, protections[i], &mut old);
-                FlushInstructionCache(
-                    GetCurrentProcess(),
-                    ((base + pages[i]) & !0xfff) as *const _,
-                    4096,
-                );
-            }
-            writable == pages.len()
-        }
-    }
-
-    #[test]
-    fn route_six_relays_fall_back_until_ready_and_preserve_route_seven() {
-        use windows_sys::Win32::System::Memory::VirtualAlloc;
-
-        unsafe extern "system" fn record(id: u32, gain: f32, list: *mut u32, channel: u32) {
-            unsafe { list.cast::<[u32; 3]>().write([id, gain.to_bits(), channel]) };
-        }
-
-        // Only commit fixture pages containing a signature. Execute our
-        // relays with synthetic registers, never any title instructions.
-        unsafe {
-            let size = ROUTE6 + 8;
-            let image = VirtualAlloc(std::ptr::null(), size, MEM_RESERVE, PAGE_READWRITE);
-            assert!(!image.is_null());
-            let base = image as usize;
-            for &(at, bytes) in SIGNATURES {
-                let dst = (base + at) as *mut u8;
-                assert!(
-                    !VirtualAlloc(dst.cast(), bytes.len(), MEM_COMMIT, PAGE_READWRITE).is_null()
-                );
-                std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
-            }
-            let route7 = (base + ROUTE6 + 4) as *mut i32;
-            let original = *route7;
-            *route7 = 0;
-            assert!(!install(base, size));
-            assert_eq!(*((base + REWRITE) as *const u8), 0xbf);
-            *route7 = original;
-            assert!(install(base, size));
-            assert_eq!(*route7, original);
-            let target = |offset: usize, origin: usize| {
-                let disp = std::ptr::read_unaligned((base + offset) as *const i32);
-                (base + origin).wrapping_add_signed(disp as isize)
-            };
-            let relay = target(REGISTER_TAIL + 1, REGISTER_TAIL + 5);
-            let lookup =
-                std::mem::transmute::<usize, extern "system" fn() -> u32>(target(ROUTE6, TABLE));
-            let rewrite_at = target(REWRITE + 1, REWRITE + 5);
-            let select_at = target(SELECT + 2, SELECT + 6);
-            SEND_FN.store(record as *const () as usize, Ordering::Relaxed);
-            for (playing, id, expected) in [(false, 9, 0), (true, 0, 0), (true, 9, 9)] {
-                PLAYING.store(playing, Ordering::Release);
-                ID.store(id, Ordering::Release);
-                let effect: u32;
-                core::arch::asm!("call {relay}", relay = in(reg) rewrite_at, inout("edi") 6u32 => effect);
-                assert_eq!(effect, if expected == 0 { 2 } else { 6 });
-                assert_eq!(lookup(), expected);
-                let mut list = [0u32; 24];
-                core::arch::asm!(
-                    "sub rsp, 32", "lea rax, [rip + 2f]", "mov [rip + {resume}], rax",
-                    "jmp r10", "2: add rsp, 32",
-                    resume = sym RESUME, in("r10") select_at, in("r15d") expected,
-                    in("rdi") list.as_mut_ptr(), in("xmm6") 0.25f32, clobber_abi("system"),
-                );
-                assert_eq!(
-                    list[..3],
-                    if expected == 0 {
-                        [0; 3]
-                    } else {
-                        [id, 0.25f32.to_bits(), 0]
-                    }
-                );
-            }
-            PLAYING.store(false, Ordering::Release);
-            ID.store(0, Ordering::Release);
-            SEND_FN.store(0, Ordering::Relaxed);
-            RESUME.store(0, Ordering::Relaxed);
-            VirtualFree(relay as *mut _, 0, MEM_RELEASE);
-            VirtualFree(image, 0, MEM_RELEASE);
-        }
-    }
-
-    #[test]
-    fn route_six_duplicates_only_the_send_plane_beside_stereo_actuators() {
-        let queue = SpeakerQueue::new();
-        let mut group = [0usize; GROUP_SIZE / 8];
-        let ptr = group.as_mut_ptr() as usize;
-        let mono = std::array::from_fn::<_, FRAME, _>(|i| i as f32 / FRAME as f32);
-        let unrelated = [-0.75f32; FRAME];
-        // SAFETY: private aligned group and live planes. Test both absent
-        // and unrelated data in other channels.
-        unsafe {
-            let width = (ptr + GROUP_CHANNELS) as *mut u32;
-            let planes = (ptr + GROUP_BUFFERS) as *mut *const f32;
-            *planes = mono.as_ptr();
-            *planes.add(2) = unrelated.as_ptr();
-            for channels in [1, 2, 6, 8] {
-                *width = channels;
-                *planes.add(1) = if channels == 6 { std::ptr::null() } else { unrelated.as_ptr() };
-                assert_eq!(capture_mono(ptr, &queue), Some(channels));
-                let mut speaker = [[0.0; 2]; FRAME];
-                assert_eq!(queue.pop_into(&mut speaker), FRAME);
-                let mut output = [0.0; FRAME * 4];
-                interleave(&[[0.25, -0.5]; FRAME], 1.0, &speaker, 1.0, 4, &mut output);
-                for (frame, sample) in output.chunks_exact(4).zip(mono) {
-                    assert_eq!(frame, [sample, sample, 0.25, -0.5]);
-                }
-            }
-            *width = 0;
-            assert_eq!(capture_mono(ptr, &queue), None);
-            *width = 8;
-            *planes = std::ptr::null();
-            assert_eq!(capture_mono(ptr, &queue), None);
-        }
-    }
-
-    #[test]
-    fn pad_registration_checks_both_capacities_and_uses_the_appended_id() {
-        unsafe extern "system" fn create(
-            m: usize,
-            _: *const u8,
-            channels: u32,
-            _: u8,
-            _: u8,
-            _: i32,
-        ) -> usize {
-            unsafe {
-                let count = &mut *((m + GROUP_COUNT) as *mut u32);
-                let address = *((m + GROUPS) as *const usize) + *count as usize * GROUP_SIZE;
-                *count += 1;
-                *((address + GROUP_CHANNELS) as *mut u32) = channels;
-                address
-            }
-        }
-        unsafe extern "system" fn register(m: usize, group: usize) -> usize {
-            unsafe { *((m + REGISTERED) as *mut usize) = group };
-            0
-        }
-        let mut manager = [0usize; REGISTERED_COUNT / 8 + 1];
-        let m = manager.as_mut_ptr() as usize;
-        let mut groups = [0usize; 2 * GROUP_SIZE / 8];
-        let haptics = groups.as_mut_ptr() as usize;
-        // SAFETY: private aligned fixtures for the manager and two groups.
-        unsafe {
-            *((m + GROUP_COUNT) as *mut u32) = 1;
-            *((m + GROUPS) as *mut usize) = haptics;
-            *((m + CAPACITY) as *mut u32) = 1;
-            assert_eq!(create_pad(m, haptics, create, register), None);
-            *((m + CAPACITY) as *mut u32) = 2;
-            *((m + REGISTERED_COUNT) as *mut u32) = REGISTERED_MAX;
-            assert_eq!(create_pad(m, haptics, create, register), None);
-            *((m + REGISTERED_COUNT) as *mut u32) = 0;
-            let pad = haptics + GROUP_SIZE;
-            assert_eq!(create_pad(m, haptics, create, register), None);
-            assert_eq!(manager[REGISTERED / 8], 0);
-            *((m + GROUP_COUNT) as *mut u32) = 1;
-            let samples = [0.0f32; FRAME];
-            *((pad + GROUP_BUFFERS) as *mut *const f32) = samples.as_ptr();
-            assert_eq!(create_pad(m, haptics, create, register), Some((1, pad)));
-            assert_eq!(manager[REGISTERED / 8], pad);
-            assert_eq!(*((pad + GROUP_CHANNELS) as *const u32), 1);
-        }
-    }
-}
-
 /// In front of the mixer's per-group output step.
 unsafe extern "system" fn output_step(group: usize) -> usize {
     #[cfg(all(windows, feature = "diagnostics"))]
@@ -887,17 +258,12 @@ unsafe extern "system" fn output_step(group: usize) -> usize {
         unsafe {
             if pad_haptics_group(base) == Some(group) {
                 take(group, feedback);
-            } else {
-                #[cfg(windows)]
-                speaker::capture(group);
             }
         }
     }
     let original = TRAMPOLINE.load(Ordering::Relaxed);
     // SAFETY: our trampoline executes the displaced prologue and jumps back.
-    unsafe {
-        std::mem::transmute::<usize, unsafe extern "system" fn(usize) -> usize>(original)(group)
-    }
+    unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(usize) -> usize>(original)(group) }
 }
 
 /// Copies the group's frame into the ring.
@@ -907,10 +273,12 @@ unsafe extern "system" fn output_step(group: usize) -> usize {
 unsafe fn take(group: usize, feedback: super::Feedback) {
     // SAFETY: fields of the title's group; its buffers hold FRAME floats each.
     unsafe {
+        let channels = std::ptr::read_volatile((group + GROUP_CHANNELS) as *const u32) as usize;
+        let buffers = (group + GROUP_BUFFERS) as *const *const f32;
         if LOG.load(Ordering::Relaxed) && !DESCRIBED.swap(true, Ordering::Relaxed) {
             tracing::info!(
                 group = format_args!("{group:#x}"),
-                channels = std::ptr::read_volatile((group + GROUP_CHANNELS) as *const u32),
+                channels,
                 output = format_args!(
                     "{:#x}",
                     std::ptr::read_volatile((group + GROUP_OUTPUT) as *const usize)
@@ -919,9 +287,16 @@ unsafe fn take(group: usize, feedback: super::Feedback) {
                 "haptics: first PadHaptics frame"
             );
         }
-        let Some((left, right)) = buffers(group) else {
+        if channels == 0 {
             return;
-        };
+        }
+        let left = *buffers;
+        let right = if channels >= 2 { *buffers.add(1) } else { left };
+        if left.is_null() || right.is_null() {
+            return;
+        }
+        let left = std::slice::from_raw_parts(left, FRAME);
+        let right = std::slice::from_raw_parts(right, FRAME);
         if let Some(ring) = lock().as_mut()
             && feedback.allows()
         {
@@ -1033,7 +408,9 @@ pub(super) fn set_live_mode(mode: &str) -> bool {
         HapticsSetting::Off => {
             LIVE_DISABLED.store(true, Ordering::Release);
             ACTIVE.store(false, Ordering::Release);
-            clear_pending();
+            if let Some(ring) = lock().as_mut() {
+                ring.clear();
+            }
         }
         HapticsSetting::ForceOn => {
             LIVE_DISABLED.store(false, Ordering::Release);
@@ -1053,7 +430,9 @@ pub(super) fn set_live_mode(mode: &str) -> bool {
                 }
             } else {
                 ACTIVE.store(false, Ordering::Release);
-                clear_pending();
+                if let Some(ring) = lock().as_mut() {
+                    ring.clear();
+                }
             }
         }
     }
@@ -1063,8 +442,6 @@ pub(super) fn set_live_mode(mode: &str) -> bool {
 /// Drop mixed audio without tearing down the controller or overriding the
 /// user's choice of haptics backend.
 pub(super) fn clear_pending() {
-    #[cfg(windows)]
-    speaker::set_playing(false);
     if let Some(ring) = lock().as_mut() {
         ring.clear();
     }
@@ -1146,11 +523,8 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
         }
         None => {}
     }
-    LOG.store(
-        super::playstation::env_flag("LARP_HAPTICS_LOG"),
-        Ordering::Relaxed,
-    );
-    if OUTPUT_STEP + OUTPUT_PROLOGUE.len() > size || PAD_HAPTICS_ID + 2 > size {
+    LOG.store(super::playstation::env_flag("LARP_HAPTICS_LOG"), Ordering::Relaxed);
+    if OUTPUT_STEP + OUTPUT_PROLOGUE.len() > size {
         #[cfg(feature = "diagnostics")]
         cadence::on_hook(Err("mixer output step outside the main image"));
         return;
@@ -1166,6 +540,11 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
         );
         return;
     }
+    let jump = |to: usize| -> [u8; 14] {
+        let mut j = [0xff, 0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        j[6..].copy_from_slice(&(to as u64).to_le_bytes());
+        j
+    };
     // SAFETY: a fresh page of our own for the trampoline.
     let trampoline = unsafe {
         VirtualAlloc(
@@ -1184,7 +563,7 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
     // SAFETY: our page: the displaced prologue, then a jump back after it.
     unsafe {
         std::ptr::copy_nonoverlapping(OUTPUT_PROLOGUE.as_ptr(), trampoline, OUTPUT_PROLOGUE.len());
-        let back = absolute_jump(at + OUTPUT_PROLOGUE.len());
+        let back = jump(at + OUTPUT_PROLOGUE.len());
         std::ptr::copy_nonoverlapping(
             back.as_ptr(),
             trampoline.add(OUTPUT_PROLOGUE.len()),
@@ -1195,7 +574,7 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
     TRAMPOLINE.store(trampoline as usize, Ordering::Relaxed);
     IMAGE.store(base, Ordering::Relaxed);
     let mut patch = [0x90u8; OUTPUT_PROLOGUE.len()];
-    patch[..14].copy_from_slice(&absolute_jump(
+    patch[..14].copy_from_slice(&jump(
         output_step as unsafe extern "system" fn(usize) -> usize as usize,
     ));
     let mut old = 0;
@@ -1216,24 +595,6 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
         std::ptr::copy_nonoverlapping(patch.as_ptr(), at as *mut u8, patch.len());
         VirtualProtect(at as *const _, patch.len(), old, &mut old);
     }
-    // Opt-in: route-6 sounds stay in the main mix unless LARP_DS_SPEAKER=1.
-    let enabled = speaker_enabled(std::env::var("LARP_DS_SPEAKER").ok().as_deref());
-    let gain = speaker_gain(std::env::var("LARP_DS_SPEAKER_GAIN_DB").ok().as_deref());
-    SPEAKER_GAIN.store(gain.to_bits(), Ordering::Relaxed);
-    // SAFETY: still at startup. The speaker hooks check their own signatures
-    // and can fail independently of the already-installed actuator hook.
-    let installed = enabled && unsafe { speaker::install(base, size) };
-    if enabled && !installed {
-        tracing::warn!("haptics: Pad speaker hook unavailable, keeping the original audio route");
-    }
-    if LOG.load(Ordering::Relaxed) {
-        tracing::info!(
-            enabled,
-            installed,
-            gain_db = 20.0 * gain.log10(),
-            "haptics: DualSense speaker configuration"
-        );
-    }
     HOOKED.store(true, Ordering::Release);
     #[cfg(feature = "diagnostics")]
     cadence::on_hook(Ok(()));
@@ -1250,10 +611,7 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
 #[cfg(windows)]
 mod player {
     use super::super::Feedback;
-    use super::{
-        ACTIVE, BACKLOG, GAIN, LOG, RATE, SPEAKER_GAIN, SPEAKER_QUEUE, STOPPING, interleave, lock,
-        speaker,
-    };
+    use super::{BACKLOG, GAIN, LOG, RATE, STOPPING, interleave, lock};
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
 
@@ -1313,7 +671,9 @@ mod player {
                 Ok(None) => {}
                 Err(e) => tracing::warn!(error = %e, "haptics: could not list audio endpoints"),
             }
-            super::clear_pending();
+            if let Some(ring) = lock().as_mut() {
+                ring.clear();
+            }
             if STOPPING.load(Ordering::Acquire) {
                 break;
             }
@@ -1329,10 +689,7 @@ mod player {
     /// Picks the first matching DualSense candidate whose probed channel count
     /// is 4, skipping non-DualSense endpoints and any candidate whose probe
     /// fails (e.g. a stale or asleep Bluetooth "Wireless Controller" endpoint).
-    pub(super) fn select_endpoint<D, E, I, F>(
-        candidates: I,
-        mut probe_channels: F,
-    ) -> Option<(D, String)>
+    pub(super) fn select_endpoint<D, E, I, F>(candidates: I, mut probe_channels: F) -> Option<(D, String)>
     where
         I: IntoIterator<Item = (D, String)>,
         F: FnMut(&D, &str) -> Result<u16, E>,
@@ -1345,11 +702,7 @@ mod player {
             match probe_channels(&device, &name) {
                 Ok(4) => return Some((device, name)),
                 Ok(channels) => {
-                    tracing::debug!(
-                        name,
-                        channels,
-                        "haptics: skipping non-4-channel controller endpoint"
-                    );
+                    tracing::debug!(name, channels, "haptics: skipping non-4-channel controller endpoint");
                 }
                 Err(error) => {
                     tracing::debug!(name, %error, "haptics: skipping unavailable controller endpoint");
@@ -1408,10 +761,7 @@ mod player {
             let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
             let format = client.GetMixFormat()?;
             if format.is_null() {
-                tracing::warn!(
-                    name,
-                    "haptics: controller returned null mix format; retrying"
-                );
+                tracing::warn!(name, "haptics: controller returned null mix format; retrying");
                 return Ok(());
             }
             let f = *format;
@@ -1427,10 +777,6 @@ mod player {
             let channels = usize::from(f.nChannels);
             let rate = f.nSamplesPerSec;
             let bits = f.wBitsPerSample;
-            if channels != 4 {
-                CoTaskMemFree(Some(format as *const _));
-                return Ok(());
-            }
             let result =
                 client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, BUFFER_HNS, 0, format, None);
             CoTaskMemFree(Some(format as *const _));
@@ -1459,12 +805,10 @@ mod player {
                 rate,
                 bits,
                 buffer = size,
-                "haptics: opened the controller's USB audio endpoint"
+                "haptics: playing on the controller's channels 3 and 4"
             );
             let target = TARGET_FRAMES.min(size);
             let mut frames = vec![[0f32; 2]; size as usize];
-            let mut speaker_frames = vec![[0f32; 2]; size as usize];
-            let speaker_gain = f32::from_bits(SPEAKER_GAIN.load(Ordering::Relaxed));
             let mut mixed = vec![0f32; size as usize * channels];
             let mut logged = Instant::now();
             let (mut played, mut starved) = (0u64, 0u64);
@@ -1477,7 +821,6 @@ mod player {
                 // already submitted to WASAPI, including a fast mute/unmute.
                 let now = Feedback::current();
                 if now != applied {
-                    speaker::set_playing(false);
                     if applied.enabled() {
                         client.Stop()?;
                         client.Reset()?;
@@ -1487,17 +830,15 @@ mod player {
                     }
                     applied = now;
                 }
-                if !applied.enabled() || !ACTIVE.load(Ordering::Acquire) {
+                if !applied.enabled() {
                     continue;
                 }
-                speaker::set_playing(true);
-                speaker::log_first_frame();
                 let padding = client.GetCurrentPadding()?;
                 if padding >= target {
                     continue;
                 }
                 let want = (target - padding) as usize;
-                let (actuators, stats) = {
+                let (got, stats) = {
                     let mut guard = lock();
                     let Some(ring) = guard.as_mut() else {
                         return Ok(());
@@ -1512,22 +853,13 @@ mod player {
                     }
                     (got, stats)
                 };
-                let speakers = SPEAKER_QUEUE.pop_into(&mut speaker_frames[..want]);
-                let got = actuators.max(speakers);
                 // Nothing to play: let the endpoint run dry (it plays silence)
                 // rather than add latency ahead of the next haptic sound.
                 if got > 0 && applied.allows() {
                     let data = render.GetBuffer(got as u32)?;
                     let gain = f32::from_bits(GAIN.load(Ordering::Relaxed));
                     let out = &mut mixed[..got * channels];
-                    interleave(
-                        &frames[..actuators],
-                        gain,
-                        &speaker_frames[..speakers],
-                        speaker_gain,
-                        channels,
-                        out,
-                    );
+                    interleave(&frames[..got], gain, channels, out);
                     if float {
                         std::ptr::copy_nonoverlapping(out.as_ptr(), data.cast::<f32>(), out.len());
                     } else {
@@ -1592,11 +924,7 @@ mod tests {
         const CHILD: &str = "LARP_TEST_CONTROLLER_FEEDBACK";
         if std::env::var_os(CHILD).is_none() {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    std::thread::current().name().unwrap(),
-                    "--nocapture",
-                ])
+                .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
                 .env(CHILD, "1")
                 .env("LARP_DS_TRIGGERS", "1")
                 .output()
@@ -1623,7 +951,6 @@ mod tests {
         let mut ring = Ring::new(8);
         ring.push(&[1.0], &[1.0]);
         *lock() = Some(ring);
-        SPEAKER_QUEUE.push(&[0.5; FRAME], &[0.5; FRAME]);
         playstation::set_live_trigger_intensity("strong");
         playstation::set_levels(original, 1.0, 1.0);
         let active = playstation::triggers();
@@ -1632,7 +959,6 @@ mod tests {
         apply(0);
         assert_eq!(motors.speeds(), (0, 0));
         assert_eq!(lock().as_ref().unwrap().len, 0);
-        assert_eq!(SPEAKER_QUEUE.pop_into(&mut [[0.0; 2]]), 0);
         assert_eq!(playstation::triggers(), playstation::Triggers::default());
         playstation::set_levels(Feedback::current(), 1.0, 1.0);
         apply(1);
@@ -1670,95 +996,12 @@ mod tests {
     #[test]
     fn interleaves_on_channels_3_and_4() {
         let mut out = [9.0f32; 8];
-        interleave(&[[0.1, -0.2], [0.5, 0.9]], 2.0, &[], 1.0, 4, &mut out);
+        interleave(&[[0.1, -0.2], [0.5, 0.9]], 2.0, 4, &mut out);
         assert_eq!(out, [0.0, 0.0, 0.2, -0.4, 0.0, 0.0, 1.0, 1.0]);
         // Fewer than 4 channels: nothing is played.
         let mut out = [9.0f32; 4];
-        interleave(
-            &[[0.1, 0.2], [0.3, 0.4]],
-            1.0,
-            &[[1.0; 2]],
-            1.0,
-            2,
-            &mut out,
-        );
+        interleave(&[[0.1, 0.2], [0.3, 0.4]], 1.0, 2, &mut out);
         assert_eq!(out, [0.0; 4]);
-    }
-
-    #[test]
-    fn pad_speaker_is_opt_in() {
-        for off in [None, Some(""), Some("0"), Some("off"), Some("auto")] {
-            assert!(!speaker_enabled(off), "{off:?}");
-        }
-        for on in [Some("1"), Some("on")] {
-            assert!(speaker_enabled(on), "{on:?}");
-        }
-    }
-
-    #[test]
-    fn speaker_and_actuators_have_independent_levels_and_lengths() {
-        let mut out = [9.0; 12];
-        let speaker = [[0.25, -2.0], [f32::NAN, f32::INFINITY], [1.0, -0.25]];
-        interleave(&[[0.2, -0.3]], 1.0, &speaker, 2.0, 4, &mut out);
-        assert_eq!(
-            out,
-            [
-                0.5, -1.0, 0.2, -0.3, 0.0, 0.0, 0.0, 0.0, 1.0, -0.5, 0.0, 0.0
-            ]
-        );
-        interleave(&[], 4.0, &speaker[..1], 0.5, 4, &mut out);
-        assert_eq!(out[..4], [0.125, -1.0, 0.0, 0.0]);
-        assert_eq!(out[4..], [0.0; 8]);
-        for input in [None, Some(""), Some("NaN"), Some("inf"), Some("oops")] {
-            assert_eq!(speaker_gain(input), 1.0);
-        }
-        assert_eq!(speaker_gain(Some(" 50 ")), linear_gain(24.0).unwrap());
-        assert_eq!(speaker_gain(Some("-6")), linear_gain(-6.0).unwrap());
-    }
-
-    #[test]
-    fn speaker_queue_bounds_latency_and_preserves_partial_blocks_across_wrap() {
-        let queue = SpeakerQueue::new();
-        let mut out = [[0.0; 2]; FRAME];
-        for i in 0..RING / FRAME {
-            queue.push(&[i as f32; FRAME], &[-(i as f32); FRAME]);
-        }
-        assert_eq!(queue.pop_into(&mut out[..1]), 1);
-        let oldest = ((RING - BACKLOG) / FRAME) as f32;
-        assert_eq!(out[0], [oldest, -oldest]);
-        queue.push(&[0.3; FRAME], &[-0.3; FRAME]);
-        assert_eq!(queue.pop_into(&mut out), FRAME);
-        assert_eq!(out[0], [oldest + 1.0, -oldest - 1.0]);
-        for _ in 1..BACKLOG / FRAME {
-            assert_eq!(queue.pop_into(&mut out), FRAME);
-        }
-        assert_eq!(out, [[0.3, -0.3]; FRAME]);
-        assert_eq!(queue.pop_into(&mut out), 0);
-    }
-
-    #[test]
-    fn absent_buffers_are_silent_and_mono_never_reads_a_second_pointer() {
-        let mut group = [0usize; GROUP_SIZE / 8];
-        let at = group.as_mut_ptr() as usize;
-        let left = [0.25f32; FRAME];
-        let right = [-0.5f32; FRAME];
-        // SAFETY: real, aligned channel arrays live throughout each borrow.
-        unsafe {
-            assert!(buffers(0).is_none());
-            assert!(buffers(at).is_none());
-            let channels = (at + GROUP_CHANNELS) as *mut u32;
-            *channels = 1;
-            assert!(buffers(at).is_none());
-            let pointers = (at + GROUP_BUFFERS) as *mut *const f32;
-            *pointers = left.as_ptr();
-            assert_eq!(buffers(at), Some((&left, &left)));
-            *channels = 2;
-            assert!(buffers(at).is_none());
-            *pointers.add(1) = right.as_ptr();
-            assert_eq!(buffers(at), Some((&left, &right)));
-            *channels = u32::MAX;
-            assert!(buffers(at).is_none());
-        }
     }
 
     #[cfg(windows)]
@@ -1864,10 +1107,7 @@ mod tests {
         assert_eq!(parse_haptics_setting(Some("FALSE")), HapticsSetting::Off);
         assert_eq!(parse_haptics_setting(Some("1")), HapticsSetting::ForceOn);
         assert_eq!(parse_haptics_setting(Some("1 ")), HapticsSetting::ForceOn);
-        assert_eq!(
-            parse_haptics_setting(Some(" true ")),
-            HapticsSetting::ForceOn
-        );
+        assert_eq!(parse_haptics_setting(Some(" true ")), HapticsSetting::ForceOn);
     }
 
     #[test]

@@ -4071,6 +4071,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
+ "futures-util",
  "pin-project-lite",
  "tokio",
 ]
@@ -4458,7 +4459,7 @@ dependencies = [
 
 [[package]]
 name = "water-launcher"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "quick-xml",
@@ -4474,6 +4475,7 @@ dependencies = [
  "tauri-plugin-dialog",
  "tauri-plugin-single-instance",
  "tempfile",
+ "tokio-util",
  "windows 0.61.3",
  "zip",
 ]

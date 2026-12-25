@@ -1,4 +1,3 @@
-// Adapted from VODKA v0.8.0 / larp-more-better v0.7.0, GPL-3.0-or-later
 //! Buffer shader resource views by byte offset.
 //!
 //! `ID3D12Device::CreateShaderResourceView` places a buffer view by element
@@ -19,8 +18,8 @@
 //! error in place of the removal. It needs the Agility SDK's runtime
 //! (`apps/larp` names it to the loader) and a driver that reports
 //! `D3D12_OPTIONS22.CreateByteOffsetViewsSupported`. Where the device has
-//! it every buffer view is made that way. Otherwise views use elements,
-//! with a matching null descriptor for ranges past the runtime's limit.
+//! it every buffer view is made that way; where it has not (vkd3d-proton),
+//! by element as before.
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
@@ -35,10 +34,6 @@ const DEVICE15: GUID = GUID::from_u128(0x76cff76f_1e9b_4450_8cdc_34f1af788e5b);
 const OPTIONS22: D3D12_FEATURE = D3D12_FEATURE(65);
 /// `D3D12_SRV_DIMENSION_BUFFER_BYTE_OFFSET`.
 const BYTE_OFFSET: D3D12_SRV_DIMENSION = D3D12_SRV_DIMENSION(12);
-
-/// Largest byte end Microsoft's runtime takes for a buffer view by element
-/// (0xFFFF_FFC0 is taken, 0xFFFF_FFF0 removes the device).
-const LIMIT: u64 = 0xFFFF_FFC0;
 
 /// `D3D12_SHADER_RESOURCE_VIEW_DESC` with its `D3D12_BUFFER_SRV_BYTE_OFFSET`.
 #[repr(C)]
@@ -106,71 +101,23 @@ fn by_offset(device: &ID3D12Device) -> Option<&'static ByOffset> {
         .as_ref()
 }
 
-/// `Some(end)` when a buffer view by element ends past [`LIMIT`].
-fn element_view_end(first_element: u64, num_elements: u32, element: u64) -> Option<u64> {
-    if element == 0 {
-        return None;
-    }
-    let end = first_element.saturating_add(u64::from(num_elements)).saturating_mul(element);
-    (end > LIMIT).then_some(end)
-}
-
-/// A null buffer view of the same format, stride and flags, one element long
-/// from element 0.
-fn safe_null_buffer_desc(desc: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
-    // SAFETY: the caller's view is a buffer's.
-    let view = unsafe { desc.Anonymous.Buffer };
-    let mut safe = *desc;
-    safe.Anonymous = D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-        Buffer: D3D12_BUFFER_SRV {
-            FirstElement: 0,
-            NumElements: 1,
-            StructureByteStride: view.StructureByteStride,
-            Flags: view.Flags,
-        },
-    };
-    safe
-}
-
 /// The buffer view `desc` (dimension BUFFER) of `buffer` into the slot `at`:
 /// by byte offset where the device has it, else by element. `element` is the
 /// bytes of one of its elements (4 for a raw view, the stride of a
-/// structured one, the format's size of a typed one). A view the runtime
-/// refuses by byte offset leaves the slot as it was, said once. Without byte
-/// offset views (RDNA 2 on Microsoft's runtime, vkd3d-proton) a view by
-/// element ending past the first 4 GiB is written as a null buffer view of
-/// the same kind, said once, in place of removing the device.
+/// structured one, the format's size of a typed one). On refusal, returns
+/// false and the caller must supply a null view before binding the slot.
 pub(crate) fn srv(
     device: &ID3D12Device,
     buffer: &ID3D12Resource,
     desc: &D3D12_SHADER_RESOURCE_VIEW_DESC,
     element: u64,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
-) {
+) -> bool {
     let Some(by_offset) = by_offset(device).filter(|_| element > 0) else {
-        // SAFETY: the caller's view is a buffer's.
-        let view = unsafe { desc.Anonymous.Buffer };
-        if let Some(end) = element_view_end(view.FirstElement, view.NumElements, element) {
-            static SAID: std::sync::Once = std::sync::Once::new();
-            SAID.call_once(|| {
-                tracing::warn!(
-                    end = format_args!("{end:#x}"),
-                    first = view.FirstElement,
-                    count = view.NumElements,
-                    element,
-                    "buffer view by element ending past 4 GiB (no byte offset views on this device): made null"
-                );
-            });
-            let safe = safe_null_buffer_desc(desc);
-            // SAFETY: a null view of the same kind into a slot of a heap of ours.
-            unsafe { device.CreateShaderResourceView(None, Some(&safe), at) };
-            crate::shows::wrote(at, None, "as a null buffer view");
-            return;
-        }
         // SAFETY: a live buffer and a slot of a heap of ours.
         unsafe { device.CreateShaderResourceView(buffer, Some(desc), at) };
         crate::shows::wrote(at, Some(buffer), "as a buffer view");
-        return;
+        return true;
     };
     // SAFETY: the caller's view is a buffer's.
     let view = unsafe { desc.Anonymous.Buffer };
@@ -198,56 +145,9 @@ pub(crate) fn srv(
                 size = format_args!("{:#x}", by_bytes.size),
                 stride = by_bytes.stride,
                 flags = by_bytes.flags.0,
-                "buffer view by byte offset: refused, its slot is left as it was"
+                "buffer view by byte offset: refused, falling back to a null view"
             );
         });
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn element_view_end_limit() {
-        assert_eq!(element_view_end(0, 0x3FFF_FFF0, 4), None);
-        assert_eq!(element_view_end(0, 0x3FFF_FFFC, 4), Some(0xFFFF_FFF0));
-        assert_eq!(element_view_end(LIMIT / 4 - 1, 1, 4), None);
-        assert_eq!(element_view_end(LIMIT / 4, 1, 4), Some(LIMIT + 4));
-        assert_eq!(element_view_end(1 << 30, 1, 4), Some((1 << 32) + 4));
-        assert_eq!(element_view_end(u64::MAX, 1, 16), Some(u64::MAX));
-        assert_eq!(element_view_end(1 << 62, 1, 16), Some(u64::MAX));
-        assert_eq!(element_view_end(1 << 40, 1, 0), None);
-    }
-
-    #[test]
-    fn safe_null_buffer_desc_keeps_kind() {
-        let mut desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
-            Format: DXGI_FORMAT(0),
-            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
-            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-            ..Default::default()
-        };
-        desc.Anonymous.Buffer = D3D12_BUFFER_SRV {
-            FirstElement: 1 << 30,
-            NumElements: 77,
-            StructureByteStride: 48,
-            Flags: D3D12_BUFFER_SRV_FLAG_NONE,
-        };
-        let safe = safe_null_buffer_desc(&desc);
-        // SAFETY: a buffer view.
-        let view = unsafe { safe.Anonymous.Buffer };
-        assert_eq!((view.FirstElement, view.NumElements, view.StructureByteStride), (0, 1, 48));
-        assert_eq!(safe.ViewDimension, D3D12_SRV_DIMENSION_BUFFER);
-        assert_eq!(safe.Shader4ComponentMapping, desc.Shader4ComponentMapping);
-        desc.Format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS;
-        desc.Anonymous.Buffer.StructureByteStride = 0;
-        desc.Anonymous.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
-        let raw = safe_null_buffer_desc(&desc);
-        assert_eq!(raw.Format, desc.Format);
-        // SAFETY: a buffer view.
-        let view = unsafe { raw.Anonymous.Buffer };
-        assert_eq!(view.Flags, D3D12_BUFFER_SRV_FLAG_RAW);
-        assert_eq!((view.FirstElement, view.NumElements, view.StructureByteStride), (0, 1, 0));
-    }
+    made.is_ok()
 }

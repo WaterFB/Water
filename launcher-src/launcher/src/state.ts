@@ -33,15 +33,21 @@ class LauncherState {
   boot!: Bootstrap
   config!: Config
   tab: Tab = 'Play'
+  subTab = ''
   hardware: Hardware | undefined
   hardwarePending = true
   settingsLoaded = false
+  vramObserved?: import('./budget').VramObserved
   values: Values = {}
   definitions = new Map<string, Definition>()
   process: DiagnosticStatus | undefined
   starting = false
   stopping = false
   editingProfile = false
+  runtimeAuto?: ReturnType<typeof import('./runtime-auto').createRuntimeAuto>
+  coreMismatch?: import('./types').CoreMismatch
+  keptCorePair = ''
+  pairingBusy = false
   runtimeBusy = false
   runtimeLoading = false
   runtimeProgress: RuntimeProgress | undefined
@@ -68,6 +74,8 @@ class LauncherState {
   saveFlashTimer: number | undefined
   ready = false
   firstRunPending = false
+  /** The card's starting preset was offered or skipped (first run only). */
+  startingPresetDone = false
   pathStates: Record<keyof Paths, PathCheckState> = {
     gameDir: { state: 'missing', detail: 'Checking…' },
     larpExe: { state: 'missing', detail: 'Checking…' },
@@ -105,6 +113,7 @@ class LauncherState {
   modsBusy = false
   modsRequest = 0
   setupChecks: SetupCheck[] = []
+  recheckCore = false
   setupLoading = false
   setupRevision = 0
   passedChecksOpen = false

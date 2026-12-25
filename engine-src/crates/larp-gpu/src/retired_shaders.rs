@@ -27,9 +27,4 @@ const RETIRED: &[&str] = &[
     "5bd95fdec765c0d6.mesh",
     // #663, #675: the 0.6.0 local light march leaves bright blocks in nightclub fog.
     "6697dff15287e544.compute",
-    // Unverified hand-written PS_BreakableGlassNoCrack replacement: blocks
-    // quad-mask variants and overflows 64-DWORD host root signatures
-    // (root_dwords=65), causing whole vehicle windows/taillights to blank at
-    // view-angle thresholds. Retiring restores the native Wave32 translation.
-    "5630e9f88a7bf24d.pixel",
 ];

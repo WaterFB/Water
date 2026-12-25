@@ -311,6 +311,27 @@ impl Persistent {
         let i = self.tables.partition_point(|t| t.start < table);
         self.tables.get(i).filter(|t| t.start == table).map(|t| t.index)
     }
+
+    /// Whether `[dst, end)` can meet a table at all.
+    #[inline]
+    fn near(&self, dst: u64, end: u64) -> bool {
+        end > self.low && dst < self.high
+    }
+
+    /// The tables `[dst, end)` meets. They are disjoint: from the last that
+    /// begins at or before `dst`.
+    fn met(&self, dst: u64, end: u64) -> impl Iterator<Item = &Table> {
+        let from = self.tables.partition_point(|t| t.start <= dst).saturating_sub(1);
+        self.tables[from..].iter().take_while(move |t| t.start < end).filter(move |t| t.end > dst)
+    }
+
+    /// Moves the count of writes of each table `[dst, end)` meets.
+    #[inline(never)]
+    fn moved(&self, dst: u64, end: u64) {
+        for t in self.met(dst, end) {
+            self.writes[t.index as usize].fetch_add(1, Relaxed);
+        }
+    }
 }
 
 static PERSISTENT: OnceLock<Persistent> = OnceLock::new();
@@ -368,41 +389,82 @@ pub(crate) fn writes(i: u32) -> u64 {
 /// The device is about to write the view descriptors `[dst, dst + len)`
 /// (bytes): in a rewrite of a global table, each persistent table they meet is
 /// kept from draws until the rewrite ends.
+///
+/// Asked for every view the title makes, nearly all of them outside a
+/// rewrite: only the thread's flag is read in the caller, and the frame the
+/// search needs is set up in a function of its own.
+#[inline]
 pub(crate) fn will_write(dst: u64, len: u64) {
-    if !crate::list::tables_rewriting() {
-        return;
+    if crate::list::tables_rewriting() {
+        rewrite_will_write(dst, len);
     }
+}
+
+/// [`will_write`] on a thread that rewrites a global table.
+#[inline(never)]
+fn rewrite_will_write(dst: u64, len: u64) {
     let Some(p) = persistent() else {
         return;
     };
     let end = dst + len;
-    if end <= p.low || dst >= p.high {
-        return;
-    }
-    let from = p.tables.partition_point(|t| t.start <= dst).saturating_sub(1);
-    for t in p.tables[from..].iter().take_while(|t| t.start < end) {
-        if t.end > dst {
-            crate::list::table_writing(t.index);
-        }
+    if p.near(dst, end) {
+        p.met(dst, end).for_each(|t| crate::list::table_writing(t.index));
     }
 }
 
 /// The device wrote the view descriptors `[dst, dst + len)` (bytes): each
 /// persistent table it meets has its count of writes moved.
+#[inline]
 pub(crate) fn written(dst: u64, len: u64) {
     let Some(p) = PERSISTENT.get() else {
         return;
     };
     let end = dst + len;
-    if end <= p.low || dst >= p.high {
-        return;
+    if p.near(dst, end) {
+        p.moved(dst, end);
     }
-    // Tables are disjoint: from the last that begins at or before `dst`.
-    let from = p.tables.partition_point(|t| t.start <= dst).saturating_sub(1);
-    for t in p.tables[from..].iter().take_while(|t| t.start < end) {
-        if t.end > dst {
-            p.writes[t.index as usize].fetch_add(1, Relaxed);
+}
+
+#[cfg(test)]
+mod persistent_tests {
+    use super::*;
+
+    /// Tables 3 and 1 of the title's array, side by side, and 0 after a gap.
+    fn tables() -> Persistent {
+        let table = |start, end, index| Table { start, end, index };
+        Persistent {
+            tables: vec![table(0x1000, 0x1040, 3), table(0x1040, 0x1060, 1), table(0x2000, 0x2080, 0)],
+            layouts: vec![0; 4].into_boxed_slice(),
+            writes: (0..4).map(|_| AtomicU64::new(0)).collect(),
+            low: 0x1000,
+            high: 0x2080,
         }
+    }
+
+    #[test]
+    fn a_write_meets_exactly_the_tables_it_overlaps() {
+        let p = tables();
+        // The definition, for every range of slots over and around them.
+        for dst in (0xFC0..0x20C0u64).step_by(0x20) {
+            for len in [1, 0x20, 0x40, 0x80, 0x1000] {
+                let end = dst + len;
+                let expected: Vec<u32> =
+                    p.tables.iter().filter(|t| t.start < end && t.end > dst).map(|t| t.index).collect();
+                let met: Vec<u32> = p.met(dst, end).map(|t| t.index).collect();
+                assert_eq!(met, expected, "{dst:#x}+{len:#x}");
+                assert!(p.near(dst, end) || expected.is_empty(), "{dst:#x}+{len:#x} passed over");
+            }
+        }
+    }
+
+    #[test]
+    fn each_table_met_has_its_own_count_moved_once() {
+        let p = tables();
+        p.moved(0x1020, 0x1060);
+        p.moved(0x1040, 0x1041);
+        p.moved(0x1800, 0x1820);
+        let counts: Vec<u64> = p.writes.iter().map(|w| w.load(Relaxed)).collect();
+        assert_eq!(counts, [0, 2, 0, 1]);
     }
 }
 
@@ -473,6 +535,50 @@ pub(crate) enum N {
     RootViewsSame,
     RootConstants,
     RootConstantsSame,
+    /// Binds of draws and of dispatches begun, the dispatches of them made
+    /// whole with the pipeline of the dispatch before on their host list, and
+    /// the stages of each that read their tables through lists. These and the
+    /// counts down to [`N::StagesIneligibleUav`] are taken only with the
+    /// card's time (`crate::draw`'s `State::count_bind`).
+    BindsGraphics,
+    BindsCompute,
+    ComputeRepeat,
+    ListStagesGraphics,
+    ListStagesCompute,
+    /// Of the lists built of transient tables ([`N::BuiltTransient`]), those
+    /// for a dispatch, the entries of all, and those of the dispatches'.
+    TransientBuiltCompute,
+    TransientEntries,
+    TransientEntriesCompute,
+    /// Those entries by who reads them: the stage the list was built for,
+    /// only another stage of its pipeline, or neither.
+    DemandStage,
+    DemandPipeline,
+    Unread,
+    /// The unread ones by how the build found their words: carried from the
+    /// list before, else the place of constants, a single slot of the list's
+    /// own, a staged view's slot or the null slot, the place of their bytes.
+    UnreadCarried,
+    UnreadConstants,
+    UnreadSingles,
+    UnreadStaged,
+    UnreadBytes,
+    /// The unread ones again, of tables with `TablePlan::every_slot` for a
+    /// translated stage of the pipeline: it takes a view's slot at a place
+    /// its code computes, so it may read any of them. Not every entry that
+    /// may be read so: raw buffer views and constant buffers picked at such a
+    /// place do not set it, and replacements are left out. So the rest of
+    /// [`N::Unread`] is not proven unread.
+    UnreadComputed,
+    /// Compute stages whose promoted arguments were found in the cache of
+    /// them or not, of the latter those it has for the same tables from
+    /// before an epoch moved, and stages it does not take for their promoted
+    /// unordered access views alone (their other arguments and the tables of
+    /// those are no more than it keeps, each table described).
+    StagesFoundCompute,
+    StagesMissedCompute,
+    StagesEpochMissed,
+    StagesIneligibleUav,
     /// Draws and dispatches dropped for a table nothing described.
     Dropped,
     /// Fills whose layout has +10 or +12 set.
@@ -560,7 +666,7 @@ fn text(v: &[f64; COUNTS]) -> String {
          chunk; {:.1} draws or dispatches dropped for a table nothing described; {:.1} fills whose layout has +10 or +12 \
          set; {:.0} transient lists built from the list of the fill before at their root slot, {:.0} entries carried \
          from it, {:.0} of those lists in its place (no word changed); root arguments at a bind, sent and not sent as \
-         the host list had them: tables {:.0} and {:.0}, views {:.0} and {:.0}, blocks of constants {:.0} and {:.0}{}",
+         the host list had them: tables {:.0} and {:.0}, views {:.0} and {:.0}, blocks of constants {:.0} and {:.0}{}{}",
         at(N::Fills),
         at(N::BuiltTransient),
         at(N::BuiltPersistent),
@@ -587,7 +693,48 @@ fn text(v: &[f64; COUNTS]) -> String {
         at(N::RootViewsSame),
         at(N::RootConstants),
         at(N::RootConstantsSame),
+        bind_text(v),
         carry_check_text(v),
+    )
+}
+
+/// The counts of binds and of who reads what a transient table's list holds,
+/// for [`text`]. Nothing where none was counted: they are taken only with the
+/// card's time, and a diagnostics report without it would say zeros of them.
+fn bind_text(v: &[f64; COUNTS]) -> String {
+    if v[N::BindsGraphics as usize..=N::StagesIneligibleUav as usize].iter().all(|&n| n == 0.0) {
+        return String::new();
+    }
+    let at = |n: N| v[n as usize];
+    format!(
+        "; binds: {:.0} of draws with {:.0} stages that read tables through lists, {:.0} of dispatches with {:.0} such \
+         stages, {:.0} of them with the pipeline of the dispatch before on their list; lists built of transient tables: \
+         {:.0} for dispatches, {:.0} entries in all and {:.0} in those for dispatches; of all these entries {:.0} read by \
+         the stage the list was built for, {:.0} only by another stage of its pipeline, {:.0} by neither; of the unread ones \
+         {:.0} carried, {:.0} constants, {:.0} at single slots, {:.0} staged or null, {:.0} named by their bytes' place, and \
+         at least {:.0} that a computed place may name (every_slot: raw views, constants and replacements not told); promoted arguments of compute stages: {:.0} found, \
+         {:.0} missed ({:.0} of them for an epoch that moved alone), {:.0} not kept for their unordered access views alone",
+        at(N::BindsGraphics),
+        at(N::ListStagesGraphics),
+        at(N::BindsCompute),
+        at(N::ListStagesCompute),
+        at(N::ComputeRepeat),
+        at(N::TransientBuiltCompute),
+        at(N::TransientEntries),
+        at(N::TransientEntriesCompute),
+        at(N::DemandStage),
+        at(N::DemandPipeline),
+        at(N::Unread),
+        at(N::UnreadCarried),
+        at(N::UnreadConstants),
+        at(N::UnreadSingles),
+        at(N::UnreadStaged),
+        at(N::UnreadBytes),
+        at(N::UnreadComputed),
+        at(N::StagesFoundCompute),
+        at(N::StagesMissedCompute),
+        at(N::StagesEpochMissed),
+        at(N::StagesIneligibleUav),
     )
 }
 
@@ -620,4 +767,33 @@ pub(crate) fn report(frames: f64) {
         "descriptor tables from the title's fills (LARP_CARD_TIMES), per frame over {frames:.0} frames: {}",
         text(&since(&SEEN, frames))
     );
+}
+
+#[cfg(test)]
+mod count_tests {
+    use super::*;
+
+    #[test]
+    fn the_report_says_every_count_once() {
+        // No value is part of another, nor of a word of the text.
+        let v: [f64; COUNTS] = std::array::from_fn(|i| (7_000_000 + i) as f64);
+        let said = text(&v);
+        for value in v {
+            assert_eq!(said.matches(&format!("{value:.0}")).count(), 1, "count {}", value - 7e6);
+        }
+    }
+
+    #[test]
+    fn counts_taken_only_with_the_cards_time_are_not_said_without_it() {
+        let timed = N::BindsGraphics as usize..=N::StagesIneligibleUav as usize;
+        // As a diagnostics build counts without the card's time.
+        let mut v: [f64; COUNTS] = std::array::from_fn(|i| if timed.contains(&i) { 0.0 } else { 5.0 });
+        assert_eq!(bind_text(&v), "");
+        assert!(!text(&v).contains("; binds: "));
+        for i in timed {
+            v[i] = 1.0;
+            assert!(text(&v).contains("; binds: "), "count {i}");
+            v[i] = 0.0;
+        }
+    }
 }

@@ -14,16 +14,6 @@
 // - Eliminates 400-iteration single-thread serial reduction loop (uses WaveActiveBitOr sparse wave ballot + InterlockedAdd).
 // - Eliminates 25 serial single-thread global UAV stores (25-thread coalesced parallel write).
 // - Eliminates 30-op 64-bit software division/modulo for tile (x, y) coordinates.
-//
-// Group liveness (the native fix of larp-more-better v0.6.3, GPL-3.0-or-later, by_hash CODE and
-// shadow_classifier_tests): the console stores the group's 25 counts only when thread 0's own
-// tile is live. Under a padded tile-row pitch (dynamic resolution inside a wider tile buffer)
-// thread 0 can lie in the right-margin padding while hundreds of later threads wrap onto live
-// rows: such a group's counts were never stored, the prefix sums over the groups took the
-// stale counts, and CS_WriteRasterClassificationResults (b8f3f7979d6bbc50) put that group's
-// tiles at the wrong list slots (16 x 16 blocks of shadow lost or doubled). Here, as in the
-// native fix, the counts are stored for every group with any live tile (g_any_live, marked by
-// each wave that has one) and for no other.
 
 cbuffer UserData : register(b0, space0)
 {
@@ -80,7 +70,7 @@ uint raw_off(uint base_off, uint off)
 }
 
 groupshared uint g_counts[25];
-groupshared uint g_any_live;
+groupshared uint g_tid0_valid;
 
 [WaveSize(32)]
 [numthreads(1024, 1, 1)]
@@ -104,14 +94,10 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
         return;
     }
 
-    // Parallel clear of the 25-bin groupshared histogram and of the group's live mark.
+    // Parallel clear of the 25-bin groupshared histogram.
     if (tid < 25u)
     {
         g_counts[tid] = 0u;
-    }
-    if (tid == 0u)
-    {
-        g_any_live = 0u;
     }
 
     uint dimBase;
@@ -126,6 +112,11 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
         (tileIdx < totalTiles) &&
         (screenSize.x > (float)(tileX << 4u)) &&
         (screenSize.y > (float)(tileY << 4u));
+
+    if (tid == 0u)
+    {
+        g_tid0_valid = valid ? 1u : 0u;
+    }
 
     // Classify this tile into up to two bins (0..15 and 18..21).
     uint mask = 0u;
@@ -164,12 +155,6 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
 
     GroupMemoryBarrierWithGroupSync();
 
-    // The group is live if any of its tiles is (written after the barrier that orders the clear).
-    if (WaveActiveAnyTrue(valid) && WaveIsFirstLane())
-    {
-        g_any_live = 1u;
-    }
-
     // Sparse wave-level ballot reduction: iterate ONLY over bins active in this 32-lane wave.
     uint waveMask = WaveActiveBitOr(mask);
     while (waveMask != 0u)
@@ -185,8 +170,8 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
 
     GroupMemoryBarrierWithGroupSync();
 
-    // Coalesced 25-thread parallel write of the group's 25 bin counts, for a live group only.
-    if (tid < 25u && g_any_live != 0u)
+    // Coalesced 25-thread parallel write of the group's 25 bin counts.
+    if (tid < 25u && g_tid0_valid != 0u)
     {
         uint outBase;
         RWByteAddressBuffer outBuf = open_rw_raw(tab1, 64u, outBase);

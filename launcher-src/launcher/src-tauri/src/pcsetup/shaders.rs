@@ -1,10 +1,10 @@
 use super::*;
-/// Summary of files inside `shader-replace/` compared against VODKA's own shipped list.
+/// Summary of files inside `shader-replace/` compared against Water's own shipped list.
 #[derive(Debug, Default)]
 pub struct ShaderPackAudit {
     pub vodka_files: usize,
     missing: std::collections::BTreeSet<&'static str>,
-    /// Shader files and pack markers that are not VODKA's (see [`release_shader_name`]).
+    /// Shader files and pack markers that are not Water's (see [`release_shader_name`]).
     pub foreign_files: Vec<PathBuf>,
     pub foreign_dxil: usize,
     pub has_victory_marker: bool,
@@ -46,7 +46,7 @@ pub(crate) fn release_shader_name(name: &str) -> bool {
 }
 
 /// Audits `dir` for foreign shader-pack files (e.g. Victory/ReVictory or LarpCity packs
-/// mixed into VODKA's `shader-replace/`).
+/// mixed into Water's `shader-replace/`).
 pub fn audit_shader_replace(dir: &Path) -> ShaderPackAudit {
     let mut audit = ShaderPackAudit::default();
     let Ok(entries) = fs::read_dir(dir) else {
@@ -149,12 +149,15 @@ pub(crate) fn check_shader_replace(config: &Config, root: &Path) -> Check {
     {
         let missing = audit.missing.len();
         let names = audit.missing.into_iter().collect::<Vec<_>>().join(", ");
+        // @HombaGay420 (#3806): identify the pack scanned for the selected runtime.
         return Check::new(
             "shaders",
             title,
             Status::Warn,
             format!(
-                "Incomplete bundled shader pack ({missing} missing). Restore shader-replace from the matching Water release. Missing files: {names}"
+                "Incomplete bundled shader pack ({missing} missing) in {}. This is the shader-replace folder next to the selected water.exe: \
+                 restore it from the matching Water release, or select the water.exe of the new release in Settings → Launcher → Folders → Water engine. Missing files: {names}",
+                dir.display()
             ),
         );
     }
@@ -216,6 +219,8 @@ mod tests {
             assert_eq!(check.status, Status::Warn);
             assert!(check.detail.contains("1 missing") && check.fix.is_none());
             assert!(check.detail.contains(name.as_str()));
+            // #3799: name the scanned folder, which follows the selected water.exe.
+            assert!(check.detail.contains(&dir.display().to_string()), "{}", check.detail);
             fs::write(dir.join(name), b"fixture").unwrap();
         }
     }
@@ -303,8 +308,8 @@ mod tests {
         let shipped = SHIPPED_SHADERS[0];
         fs::write(dir.join(shipped), b"vodka").unwrap();
         let unrelated = [
-            "vodka.exe",
-            "launcher-config.json",
+            "water.exe",
+            "water-config.json",
             "readme.txt",
             "custom.dxil",
             "user.views",
@@ -335,7 +340,7 @@ mod tests {
         assert!(msg.contains("Removed 2"), "{msg}");
         assert!(
             dir.join(shipped).is_file(),
-            "VODKA's shipped file must remain"
+            "Water's shipped file must remain"
         );
         assert!(!dir.join(".shader-pack-version").exists());
         assert!(!dir.join("a53a7977fe762268.compute.dxil").exists());

@@ -46,7 +46,7 @@ pub(crate) fn nvprofile_probe(gpu: Option<&str>, exe: &Path, root: &Path) -> Opt
 }
 
 /// Silently ensures the NVIDIA driver shader-heap profile is registered for
-/// `vodka.exe` before launching Play; prompts UAC once only when exit code 2
+/// `water.exe` before launching Play; prompts UAC once only when exit code 2
 /// indicates the profile needs administrator privileges to be created/updated.
 pub(crate) fn ensure_nvprofile(exe: &Path, root: &Path, output: &mut Output) {
     let Some(mut probe) = nvprofile_probe(crate::hardware::detect().gpu.as_deref(), exe, root)

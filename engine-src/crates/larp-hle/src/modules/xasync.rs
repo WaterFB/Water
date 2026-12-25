@@ -390,90 +390,59 @@ impl Port {
 /// new one starts whenever more tasks wait than workers idle, so a callback
 /// that blocks on another never starves it. Workers stay for reuse.
 struct Pool {
-    state: Mutex<PoolState>,
+    /// Queued tasks and the number of idle workers.
+    state: Mutex<(VecDeque<ScheduledTask>, usize)>,
     ready: Condvar,
 }
 
-struct PoolState {
-    tasks: VecDeque<ScheduledTask>,
-    idle: usize,
-    // Workers not yet in work(), including launches still in progress.
-    spawning: usize,
-    // Tasks reserved by submitters until their spawn calls return.
-    reserved: usize,
-}
-
-static POOL: Pool = Pool::new();
+static POOL: Pool = Pool {
+    state: Mutex::new((VecDeque::new(), 0)),
+    ready: Condvar::new(),
+};
 
 impl Pool {
-    const fn new() -> Self {
-        Self {
-            state: Mutex::new(PoolState {
-                tasks: VecDeque::new(),
-                idle: 0,
-                spawning: 0,
-                reserved: 0,
-            }),
-            ready: Condvar::new(),
-        }
-    }
-
     fn submit(&'static self, task: ScheduledTask) -> Result<(), ScheduledTask> {
-        self.submit_with(task, || {
-            std::thread::Builder::new().spawn(move || {
-                larp_tracy::thread_name("xasync: worker");
-                super::placement::title_thread();
-                self.work()
-            }).is_ok()
-        })
-    }
-
-    fn submit_with(&self, task: ScheduledTask, spawn: impl FnOnce() -> bool) -> Result<(), ScheduledTask> {
         let mut state = lock(&self.state);
         if task.is_canceled() {
             return Err(task);
         }
-        if state.tasks.len() + state.reserved >= state.idle + state.spawning {
-            // A worker may reach work() before spawn returns. Reserve both
-            // sides so concurrent submitters cannot spend its slot twice.
-            state.spawning += 1;
-            state.reserved += 1;
-            drop(state);
-            let started = spawn();
-            state = lock(&self.state);
-            state.reserved -= 1;
-            if !started {
-                state.spawning -= 1;
+        if state.0.len() >= state.1 {
+            // Refuse before enqueueing on launch failure. A completion can
+            // still use complete_call's inline fallback.
+            let worker = std::thread::Builder::new().spawn(move || {
+                larp_tracy::thread_name("xasync: worker");
+                super::placement::title_thread();
+                self.work()
+            });
+            if worker.is_err() {
                 return Err(task);
             }
-            // Termination may have drained the queue while we were unlocked.
-            if task.is_canceled() {
-                return Err(task);
-            }
+        } else {
+            self.ready.notify_one();
         }
-        state.tasks.push_back(task);
-        drop(state);
-        self.ready.notify_one();
+        state.0.push_back(task);
         Ok(())
     }
 
     fn drain_for(&self, accounting: &Arc<QueueAccounting>) -> Vec<ScheduledTask> {
-        drain_queue_tasks(&mut lock(&self.state).tasks, accounting)
+        let mut state = lock(&self.state);
+        drain_queue_tasks(&mut state.0, accounting)
     }
 
     fn work(&self) {
         let mut state = lock(&self.state);
-        state.spawning -= 1;
         loop {
-            while state.tasks.is_empty() {
-                state.idle += 1;
+            while state.0.is_empty() {
+                state.1 += 1;
                 state = self.ready.wait(state).unwrap_or_else(|e| e.into_inner());
-                state.idle -= 1;
+                state.1 -= 1;
             }
-            let task = state.tasks.pop_front().unwrap();
+            let task = state.0.pop_front();
             drop(state);
-            let canceled = task.is_canceled();
-            task.run(canceled);
+            if let Some(task) = task {
+                let canceled = task.is_canceled();
+                task.run(canceled);
+            }
             state = lock(&self.state);
         }
     }
@@ -492,7 +461,6 @@ struct TermState {
 pub struct Queue {
     ports: [Arc<Port>; 2],
     monitors: Mutex<Vec<(u64, usize, usize)>>,
-    monitor_count: AtomicUsize,
     accounting: Arc<QueueAccounting>,
 }
 
@@ -524,7 +492,6 @@ impl Queue {
         Arc::new(Queue {
             ports,
             monitors: Mutex::default(),
-            monitor_count: AtomicUsize::new(0),
             accounting: QueueAccounting::new(),
         })
     }
@@ -571,9 +538,6 @@ impl Queue {
             return Err(task);
         };
         self.ports[port as usize].submit(task)?;
-        if self.monitor_count.load(Ordering::Acquire) == 0 {
-            return Ok(());
-        }
         // Copied out: a monitor may unregister itself.
         let monitors = lock(&self.monitors).clone();
         if monitors.is_empty() {
@@ -675,12 +639,12 @@ pub fn XTaskQueueCreate(work: u32, completion: u32, out: *mut *const Queue) -> H
 
 /// A port handle points at the port, which its queue keeps alive.
 pub fn XTaskQueueGetPort(handle: *const Queue, port: u32, out: *mut *const c_void) -> HRESULT {
+    if handle.is_null() || port > COMPLETION || out.is_null() {
+        return E_INVALIDARG;
+    }
     let Some(queue) = queue(handle) else {
         return E_INVALIDARG;
     };
-    if port > COMPLETION || out.is_null() {
-        return E_INVALIDARG;
-    }
     // SAFETY: checked non-null.
     unsafe { out.write(Arc::as_ptr(&queue.ports[port as usize]).cast()) };
     S_OK
@@ -854,9 +818,7 @@ pub fn XTaskQueueRegisterMonitor(
         return E_INVALIDARG;
     }
     let id = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
-    let mut monitors = lock(&queue.monitors);
-    monitors.push((id, context as usize, callback as usize));
-    queue.monitor_count.store(monitors.len(), Ordering::Release);
+    lock(&queue.monitors).push((id, context as usize, callback as usize));
     // SAFETY: checked non-null.
     unsafe { token.write(id) };
     S_OK
@@ -864,9 +826,7 @@ pub fn XTaskQueueRegisterMonitor(
 
 pub fn XTaskQueueUnregisterMonitor(handle: *const Queue, token: u64) {
     if let Some(queue) = queue(handle) {
-        let mut monitors = lock(&queue.monitors);
-        monitors.retain(|m| m.0 != token);
-        queue.monitor_count.store(monitors.len(), Ordering::Release);
+        lock(&queue.monitors).retain(|m| m.0 != token);
     }
 }
 
@@ -1769,61 +1729,6 @@ mod tests {
     mod provider_lifetime;
     mod text_entry;
 
-    #[test]
-    fn pool_launch_is_unlocked_and_rolls_back_on_failure_or_termination() {
-        let pool = Pool::new();
-        let owner = QueueAccounting::new();
-        let task = || ScheduledTask {
-            task: Task { context: 0, callback: TaskCallback::Background(Box::new(|| {})) },
-            work: owner.try_acquire_work().unwrap(),
-        };
-        let result = pool.submit_with(task(), || {
-            assert_eq!(pool.state.try_lock().unwrap().spawning, 1);
-            false
-        });
-        assert!(result.is_err());
-        drop(result);
-        assert_eq!(lock(&pool.state).spawning, 0);
-        assert!(lock(&pool.state).tasks.is_empty());
-        assert_eq!(lock(&pool.state).reserved, 0);
-        let result = pool.submit_with(task(), || {
-            // Simulate a worker arriving before spawn returns.
-            let mut state = lock(&pool.state);
-            state.spawning -= 1;
-            state.idle += 1;
-            drop(state);
-            assert!(pool.drain_for(&owner).is_empty());
-            owner.terminated.store(true, Ordering::Release);
-            true
-        });
-        assert!(result.is_err());
-        drop(result);
-        assert_eq!(lock(&pool.state).spawning, 0);
-        assert_eq!(lock(&pool.state).reserved, 0);
-        assert!(lock(&pool.state).tasks.is_empty());
-        assert_eq!(lock(&owner.term).outstanding, 0);
-    }
-
-    #[test]
-    fn unmonitored_delivery_skips_the_monitor_lock() {
-        extern "system" fn noop(_: *mut c_void, _: bool) {}
-        extern "system" fn monitor(_: *mut c_void, _: *const Queue, _: u32) {}
-        let q = Queue::new([Port::new(Mode::Immediate), Port::new(Mode::Manual)]);
-        let handle = Arc::as_ptr(&q);
-        let mut tokens = [0; 2];
-        for token in &mut tokens {
-            assert_eq!(XTaskQueueRegisterMonitor(handle, std::ptr::null_mut(), Some(monitor), token), S_OK);
-        }
-        assert_eq!(q.monitor_count.load(Ordering::Acquire), 2);
-        XTaskQueueUnregisterMonitor(handle, tokens[0]);
-        XTaskQueueUnregisterMonitor(handle, tokens[0]);
-        assert_eq!(q.monitor_count.load(Ordering::Acquire), 1);
-        XTaskQueueUnregisterMonitor(handle, tokens[1]);
-        let _guard = lock(&q.monitors);
-        assert_eq!(q.monitor_count.load(Ordering::Acquire), 0);
-        assert_eq!(q.submit(WORK, 0, Task::new(std::ptr::null_mut(), noop)), S_OK);
-    }
-
     fn manual_queue() -> *const Queue {
         let mut q = std::ptr::null();
         assert_eq!(XTaskQueueCreate(0, 0, &mut q), S_OK);
@@ -2330,5 +2235,89 @@ mod tests {
             assert_eq!(hr, terminal, "round {round}: wait=true must never return E_PENDING");
         }
         XTaskQueueCloseHandle(q);
+    }
+
+    #[test]
+    fn get_port_rejects_null_queue_handle_and_works_with_owned_handles() {
+        extern "system" fn run_cb(ctx: *mut c_void, canceled: bool) {
+            assert!(!canceled);
+            // SAFETY: `AtomicUsize` outlives synchronous dispatch.
+            let count = unsafe { &*ctx.cast::<AtomicUsize>() };
+            count.fetch_add(1, Ordering::Relaxed);
+        }
+
+        let sentinel = 0x1234usize as *const c_void;
+
+        // A null queue handle owns no reference to keep the returned Port alive.
+        for port in [WORK, COMPLETION, COMPLETION + 1] {
+            let mut out = sentinel;
+            assert_eq!(XTaskQueueGetPort(std::ptr::null(), port, &mut out), E_INVALIDARG);
+            assert_eq!(out, sentinel, "out must remain untouched on error");
+        }
+        assert_eq!(
+            XTaskQueueGetPort(std::ptr::null(), WORK, std::ptr::null_mut()),
+            E_INVALIDARG
+        );
+
+        // Negative control: obtaining an owned process-queue handle (without
+        // mutating global PROCESS_QUEUE, which parallel tests share) succeeds.
+        let mut owned = std::ptr::null();
+        assert!(XTaskQueueGetCurrentProcessTaskQueue(&mut owned));
+        assert!(!owned.is_null());
+
+        let mut bad_out = sentinel;
+        assert_eq!(XTaskQueueGetPort(owned, COMPLETION + 1, &mut bad_out), E_INVALIDARG);
+        assert_eq!(bad_out, sentinel);
+        assert_eq!(XTaskQueueGetPort(owned, WORK, std::ptr::null_mut()), E_INVALIDARG);
+
+        let mut work_port = std::ptr::null();
+        let mut comp_port = std::ptr::null();
+        assert_eq!(XTaskQueueGetPort(owned, WORK, &mut work_port), S_OK);
+        assert_eq!(XTaskQueueGetPort(owned, COMPLETION, &mut comp_port), S_OK);
+        assert!(!work_port.is_null());
+        assert!(!comp_port.is_null());
+
+        let mut composite = std::ptr::null();
+        assert_eq!(
+            XTaskQueueCreateComposite(work_port, comp_port, &mut composite),
+            S_OK
+        );
+        assert!(!composite.is_null());
+
+        // Close `owned` now that `composite` holds its own Arc<Port> clones,
+        // and verify querying a port from the live `composite` handle works.
+        XTaskQueueCloseHandle(owned);
+        let mut live_comp_port = std::ptr::null();
+        assert_eq!(XTaskQueueGetPort(composite, COMPLETION, &mut live_comp_port), S_OK);
+        assert_eq!(live_comp_port, comp_port);
+
+        // Verify an explicit manual queue's port survives into a composite queue
+        // and runs dispatched callbacks after the source manual queue handle closes.
+        let manual = manual_queue();
+        let mut manual_work = std::ptr::null();
+        assert_eq!(XTaskQueueGetPort(manual, WORK, &mut manual_work), S_OK);
+        let mut manual_comp = std::ptr::null();
+        assert_eq!(
+            XTaskQueueCreateComposite(manual_work, live_comp_port, &mut manual_comp),
+            S_OK
+        );
+        XTaskQueueCloseHandle(manual);
+
+        let ran = AtomicUsize::new(0);
+        assert_eq!(
+            XTaskQueueSubmitDelayedCallback(
+                manual_comp,
+                WORK,
+                0,
+                std::ptr::from_ref(&ran).cast_mut().cast(),
+                Some(run_cb),
+            ),
+            S_OK
+        );
+        assert!(XTaskQueueDispatch(manual_comp, WORK, 0));
+        assert_eq!(ran.load(Ordering::Relaxed), 1);
+
+        XTaskQueueCloseHandle(manual_comp);
+        XTaskQueueCloseHandle(composite);
     }
 }

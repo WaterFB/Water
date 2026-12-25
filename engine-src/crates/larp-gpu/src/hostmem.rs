@@ -44,7 +44,7 @@
 //! layer's by the panel four times a second ([`now`]).
 
 use std::ffi::c_void;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -171,327 +171,6 @@ static IN_HEAPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// Objects that took no private data, so are not counted (said once).
 static UNTAGGED: AtomicU64 = AtomicU64::new(0);
 
-/// Categories of card memory that sit outside [`Pool`] (the `NoPool!` gap
-/// reported by the F9 overlay and `cardmem` summaries). Kept separate from
-/// [`Pool`] so adding attribution never double-counts or shifts existing
-/// budget/recovery thresholds.
-#[allow(dead_code)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(usize)]
-pub(crate) enum NoPoolKind {
-    /// Driver-owned compiled shader code and state for live PSOs
-    /// (`pipeline/make.rs`, `host.rs`, `rt.rs`, `sharpen.rs`, etc.).
-    Pipelines = 0,
-    /// Third-party upscaler / denoiser / FG runtimes whose allocations are
-    /// opaque to the layer (DLSS SR/RR/FG/NR via NGX, FSR/FSRFG, XeSS/XeFG).
-    ExternalRuntime,
-    /// Shader-visible CBV/SRV/UAV & sampler heaps (`PORTABLE_VIEWS = 1M`,
-    /// `UNCAPPED_VIEWS = 2M`, plus per-pass heaps) and CPU shadow heaps.
-    DescriptorHeaps,
-    /// D3D12 command allocator backing slabs (`allocators.rs`, `dlssfg.rs`,
-    /// `framewarp.rs`, `t4.rs`, etc.).
-    CommandAllocators,
-    /// Timestamp and occlusion query heaps (`cardzones.rs`, `query.rs`,
-    /// `host.rs:15363`, `framewarp.rs:1647`, `dlss/nr/timing.rs:55`).
-    QueryHeaps,
-    /// DXGI swap chain backbuffers (`host.rs:20062`, `present_queue.rs:1042`).
-    SwapChain,
-    /// Overlay VRAM buffer (`overlay.rs:1195`).
-    Overlay,
-    /// Frame Warp field UAV texture (`framewarp/field.rs:226`).
-    FrameWarpField,
-    /// Fallback 1x1 neutral texture (`descriptor/host.rs:6347`).
-    NeutralTexture,
-    /// Other untagged runtime / WDDM metadata allocations.
-    Other,
-}
-
-/// Every [`NoPoolKind`], in discriminant order.
-#[allow(dead_code)]
-pub(crate) const NO_POOL_KINDS: [NoPoolKind; 10] = [
-    NoPoolKind::Pipelines,
-    NoPoolKind::ExternalRuntime,
-    NoPoolKind::DescriptorHeaps,
-    NoPoolKind::CommandAllocators,
-    NoPoolKind::QueryHeaps,
-    NoPoolKind::SwapChain,
-    NoPoolKind::Overlay,
-    NoPoolKind::FrameWarpField,
-    NoPoolKind::NeutralTexture,
-    NoPoolKind::Other,
-];
-const NO_POOL_N: usize = NO_POOL_KINDS.len();
-
-impl NoPoolKind {
-    #[allow(dead_code)]
-    pub(crate) fn name(self) -> &'static str {
-        match self {
-            NoPoolKind::Pipelines => "pipelines/PSO",
-            NoPoolKind::ExternalRuntime => "DLSS/FSR/XeSS",
-            NoPoolKind::DescriptorHeaps => "descriptor heaps",
-            NoPoolKind::CommandAllocators => "cmd allocators",
-            NoPoolKind::QueryHeaps => "query heaps",
-            NoPoolKind::SwapChain => "swap chain",
-            NoPoolKind::Overlay => "overlay VRAM",
-            NoPoolKind::FrameWarpField => "framewarp field",
-            NoPoolKind::NeutralTexture => "neutral texture",
-            NoPoolKind::Other => "other untagged",
-        }
-    }
-}
-
-static NO_POOL_BYTES: [AtomicU64; NO_POOL_N] = [const { AtomicU64::new(0) }; NO_POOL_N];
-static NO_POOL_COUNTS: [AtomicU64; NO_POOL_N] = [const { AtomicU64::new(0) }; NO_POOL_N];
-
-fn sub_sat(counter: &AtomicU64, amount: u64) {
-    let mut cur = counter.load(Ordering::Relaxed);
-    loop {
-        let next = cur.saturating_sub(amount);
-        match counter.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
-            Ok(_) => return,
-            Err(actual) => cur = actual,
-        }
-    }
-}
-
-/// Records `bytes` (and +1 object) into a [`NoPoolKind`] attribution bucket.
-#[allow(dead_code)]
-pub(crate) fn add_nopool(kind: NoPoolKind, bytes: u64) {
-    NO_POOL_BYTES[kind as usize].fetch_add(bytes, Ordering::Relaxed);
-    NO_POOL_COUNTS[kind as usize].fetch_add(1, Ordering::Relaxed);
-}
-
-/// Removes `bytes` (and -1 object, saturating) from a [`NoPoolKind`] bucket.
-#[allow(dead_code)]
-pub(crate) fn sub_nopool(kind: NoPoolKind, bytes: u64) {
-    sub_sat(&NO_POOL_BYTES[kind as usize], bytes);
-    sub_sat(&NO_POOL_COUNTS[kind as usize], 1);
-}
-
-/// Tags a live D3D12 object in a [`NoPoolKind`] bucket until the host destroys
-/// it (via private-data release, matching [`committed`] and [`heap`]).
-#[allow(dead_code)]
-pub(crate) fn tag_nopool(object: &ID3D12Object, kind: NoPoolKind, bytes: u64) {
-    let tag = Box::into_raw(Box::new(NoPoolTag {
-        methods: &NO_POOL_METHODS,
-        refs: AtomicU32::new(1),
-        kind,
-        bytes,
-    }));
-    // SAFETY: a COM object of ours whose first field is its IUnknown vtable;
-    // `from_raw` takes ownership of the initial refcount of 1.
-    let unknown = unsafe { IUnknown::from_raw(tag.cast()) };
-    add_nopool(kind, bytes);
-    // SAFETY: plain call on a live object; released automatically when destroyed.
-    if let Err(e) = unsafe { object.SetPrivateDataInterface(&NO_POOL_KEY, &unknown) }
-        && UNTAGGED.fetch_add(1, Ordering::Relaxed) == 0
-    {
-        tracing::warn!(
-            error = %e,
-            kind = kind.name(),
-            bytes,
-            "memory account: a no-pool host object takes no private data and is not counted (said once; counted)"
-        );
-    }
-}
-
-/// Tags a committed resource into a [`NoPoolKind`] bucket, sizing buffers to
-/// 64 KiB steps and textures via `GetResourceAllocationInfo` (matching
-/// [`committed`]).
-#[allow(dead_code)]
-pub(crate) fn nopool_committed(kind: NoPoolKind, resource: &ID3D12Resource) {
-    // SAFETY: a plain query of a live resource.
-    let desc = unsafe { resource.GetDesc() };
-    let bytes = if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
-        desc.Width.next_multiple_of(64 << 10)
-    } else {
-        let Some(host) = crate::host::host() else { return };
-        // SAFETY: a plain query on a live device.
-        unsafe { host.device.GetResourceAllocationInfo(0, &[desc]).SizeInBytes }
-    };
-    tag_nopool(resource, kind, bytes);
-}
-
-#[repr(C)]
-struct NoPoolTag {
-    methods: &'static Methods,
-    refs: AtomicU32,
-    kind: NoPoolKind,
-    bytes: u64,
-}
-
-static NO_POOL_METHODS: Methods = Methods {
-    query: NoPoolTag::query,
-    add_ref: NoPoolTag::add_ref,
-    release: NoPoolTag::release,
-};
-
-/// Distinct GUID for [`NoPoolTag`] private data so it never collides with [`KEY`].
-const NO_POOL_KEY: GUID = GUID::from_u128(0x7d3a_94f1_2c8b_4e17_a506_8f1c_b4e2_6903);
-
-impl NoPoolTag {
-    unsafe extern "system" fn query(this: *mut c_void, iid: *const GUID, out: *mut *mut c_void) -> HRESULT {
-        if out.is_null() {
-            return windows::Win32::Foundation::E_POINTER;
-        }
-        // SAFETY: caller pointers; `this` is a live `NoPoolTag`.
-        unsafe {
-            if !iid.is_null() && *iid == IUnknown::IID {
-                NoPoolTag::add_ref(this);
-                *out = this;
-                return windows::Win32::Foundation::S_OK;
-            }
-            *out = std::ptr::null_mut();
-        }
-        windows::Win32::Foundation::E_NOINTERFACE
-    }
-
-    unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
-        // SAFETY: a live `NoPoolTag`.
-        unsafe { &*this.cast::<NoPoolTag>() }.refs.fetch_add(1, Ordering::Relaxed) + 1
-    }
-
-    unsafe extern "system" fn release(this: *mut c_void) -> u32 {
-        // SAFETY: a live `NoPoolTag`.
-        let left = unsafe { &*this.cast::<NoPoolTag>() }.refs.fetch_sub(1, Ordering::AcqRel) - 1;
-        if left == 0 {
-            // SAFETY: last reference allocated by `Box::into_raw` in `tag_nopool`.
-            let tag = unsafe { Box::from_raw(this.cast::<NoPoolTag>()) };
-            sub_nopool(tag.kind, tag.bytes);
-        }
-        left
-    }
-}
-
-/// Snapshot of [`NoPoolKind`] attribution counters.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) struct NoPoolBreakdown {
-    pub(crate) bytes: [u64; NO_POOL_N],
-    pub(crate) counts: [u64; NO_POOL_N],
-    pub(crate) untagged_objects: u64,
-}
-
-impl NoPoolBreakdown {
-    pub(crate) fn total_attributed(&self) -> u64 {
-        self.bytes.iter().copied().sum()
-    }
-
-    /// Non-zero buckets sorted largest-first by bytes (ties broken by count).
-    pub(crate) fn largest(&self) -> Vec<(NoPoolKind, u64, u64)> {
-        let mut out: Vec<(NoPoolKind, u64, u64)> = NO_POOL_KINDS
-            .iter()
-            .map(|&k| (k, self.bytes[k as usize], self.counts[k as usize]))
-            .filter(|&(_, b, c)| b > 0 || c > 0)
-            .collect();
-        out.sort_by_key(|&(_, b, c)| std::cmp::Reverse((b, c)));
-        out
-    }
-}
-
-/// Reads the current lock-free [`NoPoolKind`] breakdown.
-pub(crate) fn nopool_snapshot() -> NoPoolBreakdown {
-    let mut bytes = [0u64; NO_POOL_N];
-    let mut counts = [0u64; NO_POOL_N];
-    for i in 0..NO_POOL_N {
-        bytes[i] = NO_POOL_BYTES[i].load(Ordering::Relaxed);
-        counts[i] = NO_POOL_COUNTS[i].load(Ordering::Relaxed);
-    }
-    NoPoolBreakdown {
-        bytes,
-        counts,
-        untagged_objects: UNTAGGED.load(Ordering::Relaxed),
-    }
-}
-
-/// Structured explanation of the `NoPool!` gap (`DXGI local used - named card total`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct NoPoolHint {
-    /// Signed difference: `own_used - account.total(Place::Card)`.
-    pub(crate) no_pool_bytes: i64,
-    /// `no_pool_bytes` remaining after subtracting explicitly tagged [`NoPoolKind`] bytes.
-    pub(crate) unattributed_bytes: i64,
-    /// Free bytes in `heaps.rs` / `card_pool.rs` card heaps (outside D3D12MA).
-    /// Note: `card_pool.rs` live small buffers currently sit here because it
-    /// reports `heap_of_pieces` without per-buffer `piece` calls.
-    pub(crate) non_texheap_free: u64,
-    pub(crate) streamed_free: u64,
-    pub(crate) pipelines: u64,
-    pub(crate) own_budget: u64,
-    pub(crate) breakdown: NoPoolBreakdown,
-}
-
-fn nopool_hint_with(
-    card_total: u64,
-    card_free: u64,
-    streamed_free: u64,
-    own_used: u64,
-    own_budget: u64,
-    pipelines: u64,
-    breakdown: NoPoolBreakdown,
-) -> NoPoolHint {
-    let no_pool_bytes = (own_used as i128 - card_total as i128).clamp(i64::MIN as i128, i64::MAX as i128) as i64;
-    let attributed = breakdown.total_attributed() as i128;
-    let unattributed_bytes = (no_pool_bytes as i128 - attributed).clamp(i64::MIN as i128, i64::MAX as i128) as i64;
-    NoPoolHint {
-        no_pool_bytes,
-        unattributed_bytes,
-        non_texheap_free: card_free.saturating_sub(streamed_free),
-        streamed_free,
-        pipelines,
-        own_budget,
-        breakdown,
-    }
-}
-
-/// Computes a [`NoPoolHint`] from an already-read [`Account`] and DXGI local figures.
-pub(crate) fn nopool_hint(account: &Account, own_used: u64, own_budget: u64, pipelines: u64) -> NoPoolHint {
-    nopool_hint_with(
-        account.total(Place::Card),
-        account.free[Place::Card as usize],
-        account.streamed_free,
-        own_used,
-        own_budget,
-        pipelines,
-        nopool_snapshot(),
-    )
-}
-
-/// Convenience snapshot for `cardmem` summaries.
-#[allow(dead_code)]
-pub(crate) fn nopool_hint_now(own_used: u64, own_budget: u64) -> NoPoolHint {
-    let a = now();
-    let [made, loaded, ..] = crate::pipeline::host_counts();
-    nopool_hint(&a, own_used, own_budget, made + loaded)
-}
-
-impl NoPoolHint {
-    /// Concise diagnostic text explaining what sits in `NoPool!`.
-    pub(crate) fn format_summary(&self) -> String {
-        let mb = |b: u64| b >> 20;
-        let smb = |b: i64| b / (1 << 20);
-        let mut parts: Vec<String> = self
-            .breakdown
-            .largest()
-            .into_iter()
-            .map(|(k, b, c)| format!("{} {} ({c})", k.name(), mb(b)))
-            .collect();
-        if self.pipelines > 0 {
-            parts.push(format!("live pipelines {}", self.pipelines));
-        }
-        parts.push(format!("unattributed {} MB", smb(self.unattributed_bytes)));
-        parts.push(format!(
-            "card heaps free {} (streamed {}, non-texheap/card_pool {})",
-            mb(self.streamed_free + self.non_texheap_free),
-            mb(self.streamed_free),
-            mb(self.non_texheap_free),
-        ));
-        if self.breakdown.untagged_objects > 0 {
-            parts.push(format!("untagged {}", self.breakdown.untagged_objects));
-        }
-        format!(" [no-pool breakdown: {}]", parts.join(", "))
-    }
-}
-
 fn add(pool: Pool, place: Place, bytes: u64) {
     BYTES[pool as usize][place as usize].fetch_add(bytes, Ordering::Relaxed);
 }
@@ -547,9 +226,123 @@ pub(crate) fn piece_back(pool: Pool, place: Place, bytes: u64) {
     IN_HEAPS[place as usize].fetch_sub(bytes, Ordering::Relaxed);
 }
 
+/// Non-owning identities only. A retired layout can disappear minutes
+/// before the final placed resource releases its heap. Never call into the
+/// driver or acquire another lock while holding this table.
+#[derive(Default)]
+struct AliasHeap {
+    heap: usize,
+    tag: usize,
+    bytes: u64,
+    retired: Option<Instant>,
+    layout: u64,
+    candidates: std::collections::HashSet<usize>,
+    inspected: bool,
+}
+
+static ALIASES: Mutex<Vec<AliasHeap>> = Mutex::new(Vec::new());
+
+pub(crate) fn note_alias(resource: &ID3D12Resource, heap: &ID3D12Heap) {
+    let mut aliases = ALIASES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(a) = aliases.iter_mut().find(|a| a.heap == heap.as_raw() as usize)
+        && !a.inspected && a.candidates.len() < 4096
+    {
+        a.candidates.insert(resource.as_raw() as usize);
+    }
+}
+
+pub(crate) fn alias_layout_gone(layout: u64, heaps: &[ID3D12Heap]) {
+    if heaps.is_empty() {
+        return;
+    }
+    let now = Instant::now();
+    let mut aliases = ALIASES.lock().unwrap_or_else(|e| e.into_inner());
+    for a in aliases.iter_mut() {
+        if heaps.iter().any(|h| h.as_raw() as usize == a.heap) {
+            a.layout = layout;
+            a.retired = Some(now);
+        }
+    }
+}
+
+impl AliasHeap {
+    fn inspect_once(&mut self, now: Instant) -> bool {
+        let Some(at) = self.retired else { return false };
+        if self.inspected || now.saturating_duration_since(at).as_secs() < 10 {
+            return false;
+        }
+        self.inspected = true;
+        true
+    }
+}
+
+// Walk slots off the submission thread, once per heap that actually
+// outlives its layout. Never hold the tag table during a slot or COM query.
+fn inspect_retired() {
+    let Ok(mut aliases) = ALIASES.try_lock() else { return };
+    let now = Instant::now();
+    let mut pending = Vec::new();
+    for a in aliases.iter_mut() {
+        if a.inspect_once(now) {
+            pending.push((a.layout, a.heap, a.bytes, std::mem::take(&mut a.candidates)));
+        }
+    }
+    drop(aliases);
+    if pending.is_empty() {
+        return;
+    }
+    let result = std::thread::Builder::new().name("alias-holders".into()).spawn(move || {
+        for (layout, heap, bytes, candidates) in pending {
+            let holders = crate::descriptor::alias_holders(heap, &candidates);
+            let staged = crate::descriptor::stage::alias_waiters(heap, &candidates);
+            // Reject results for an old pointer reused by another layout.
+            let live = ALIASES.lock().unwrap_or_else(|e| e.into_inner()).iter()
+                .any(|a| a.layout == layout && a.heap == heap);
+            if live {
+                tracing::info!(
+                    layout, heap_mb = bytes >> 20, candidates = candidates.len(),
+                    late_objects = ?crate::poolheap::late_objects(layout),
+                    fallbacks = ?crate::poolheap::fallback_counts(),
+                    slot_order = "expired,live,address,dynamic,unpublished",
+                    slots = ?holders.counts, first_heap_slot = ?holders.examples, busy = holders.busy,
+                    staged_waiting_oldest_age_lists_scanned_hits = ?staged,
+                    "alias heap still held ten seconds after layout retirement"
+                );
+                crate::poolheap::revisit_expired(holders.expired);
+            }
+        }
+    });
+    if let Err(error) = result {
+        tracing::warn!(%error, "alias heap holder inspection unavailable");
+    }
+}
+
+/// MiB held for less than 10 s, 10 to 60 s, and at least one minute.
+/// Round once per bucket so small objects contribute to the total.
+pub(crate) fn held_mb(now: Instant, holds: impl Iterator<Item = (Instant, u64)>) -> [u64; 3] {
+    let mut buckets = [0u64; 3];
+    for (since, bytes) in holds {
+        let index = match now.saturating_duration_since(since).as_secs() {
+            0..10 => 0,
+            10..60 => 1,
+            _ => 2,
+        };
+        buckets[index] = buckets[index].saturating_add(bytes);
+    }
+    buckets.map(|b| b >> 20)
+}
+
+fn retired_alias_mb(now: Instant, aliases: &[AliasHeap]) -> [u64; 3] {
+    held_mb(now, aliases.iter().filter_map(|a| Some((a.retired?, a.bytes))))
+}
+
 /// Counts `bytes` at `place` into `pool` until the host destroys `object`.
 fn tag(object: &ID3D12Object, pool: Pool, place: Place, bytes: u64) {
     let tag = Box::into_raw(Box::new(Tag { methods: &METHODS, refs: AtomicU32::new(1), pool, place, bytes }));
+    if pool == Pool::AliasPool {
+        let entry = AliasHeap { heap: object.as_raw() as usize, tag: tag as usize, bytes, ..Default::default() };
+        ALIASES.lock().unwrap_or_else(|e| e.into_inner()).push(entry);
+    }
     // SAFETY: a COM object of ours, its first field its method table; the
     // `IUnknown` made here owns the reference it was made with.
     let unknown = unsafe { IUnknown::from_raw(tag.cast()) };
@@ -617,6 +410,9 @@ impl Tag {
         if left == 0 {
             // SAFETY: the last reference: made by `Box::into_raw` in `tag`.
             let tag = unsafe { Box::from_raw(this.cast::<Tag>()) };
+            if tag.pool == Pool::AliasPool {
+                ALIASES.lock().unwrap_or_else(|e| e.into_inner()).retain(|a| a.tag != this as usize);
+            }
             sub(tag.pool as usize, tag.place as usize, tag.bytes);
         }
         left
@@ -648,6 +444,18 @@ impl Account {
     }
 }
 
+fn free_in_heaps(place: usize) -> u64 {
+    HEAPS[place].load(Ordering::Relaxed).saturating_sub(IN_HEAPS[place].load(Ordering::Relaxed))
+}
+
+/// What the layer took of the PC's memory, and of it the free space of its
+/// heaps: atomics only, where [`now`] can ask the driver for the budget.
+pub(crate) fn pc() -> (u64, u64) {
+    let place = Place::Pc as usize;
+    let free = free_in_heaps(place);
+    (BYTES.iter().map(|pool| pool[place].load(Ordering::Relaxed)).sum::<u64>() + free, free)
+}
+
 /// Reads the account: atomics, and D3D12 Memory Allocator's own counts
 /// (`crate::texheap::bytes`, under the allocator's budget lock, which it
 /// writes only when it asks the system for the budget; no lock of the
@@ -657,8 +465,7 @@ pub(crate) fn now() -> Account {
     for (p, bytes) in pools.iter_mut().zip(&BYTES) {
         *p = [0, 1].map(|i| bytes[i].load(Ordering::Relaxed));
     }
-    let free_of = |i: usize| HEAPS[i].load(Ordering::Relaxed).saturating_sub(IN_HEAPS[i].load(Ordering::Relaxed));
-    let mut free = [free_of(0), free_of(1)];
+    let mut free = [free_in_heaps(0), free_in_heaps(1)];
     let [heaps, taken] = crate::texheap::bytes().unwrap_or_default();
     let streamed_free = heaps.saturating_sub(taken);
     pools[Pool::Streamed as usize][Place::Card as usize] += taken;
@@ -708,9 +515,64 @@ static START: OnceLock<Instant> = OnceLock::new();
 static WRITTEN: AtomicU64 = AtomicU64::new(0);
 static OVER: AtomicBool = AtomicBool::new(false);
 
+const SNAPSHOT_MS: u64 = 120_000;
+static LAST_SNAPSHOT: AtomicU64 = AtomicU64::new(0);
+
+fn snapshot_due(last: &AtomicU64, now: u64) -> bool {
+    let previous = last.load(Ordering::Relaxed);
+    now.saturating_sub(previous) >= SNAPSHOT_MS
+        && last.compare_exchange(previous, now, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+}
+
+/// Only at a pressure transition or from the seconds timer. A busy table
+/// reports None. These subsets overlap their pools and must not be added.
+pub(crate) fn snapshot() -> String {
+    LAST_SNAPSHOT.fetch_max(crate::host::now_ms(), Ordering::Relaxed);
+    let instant = Instant::now();
+    let groups = crate::host::host().and_then(|h| h.video_memory_groups());
+    let card = groups.map(|[own, _]| crate::cardmem::Figures {
+        system: own[0], budget: crate::cardmem::effective_budget(own[0]), used: own[1],
+    });
+    let account = now();
+    let pools = POOLS.map(|pool| {
+        let [local, pc] = account.pools[pool as usize];
+        format!("{pool:?}={}/{}", local >> 20, pc >> 20)
+    }).join(" ");
+    let aliases = ALIASES.try_lock().ok().map(|a| retired_alias_mb(instant, &a));
+    let evicted = crate::resource::evicted_mb(instant);
+    let waiting = crate::poolheap::waiting_counts();
+    let inputs = crate::dlssfg::input_counts();
+    let fallbacks = crate::poolheap::fallback_counts();
+    let [_, paging_refused, _, _] = crate::residency::async_counts();
+    let (started, finished) = crate::host::submissions();
+    format!(
+        "local_mb={:?} effective_budget_mb={:?} target_mb={:?} shared_mb={:?} shared_budget_mb={:?} \
+         pools_mb(local/pc)=[{pools}] free_mb(local/pc)={:?} age_s=[0-10,10-60,60+] \
+         retired_alias_mb={aliases:?} evicted_copy_mb={evicted:?} layouts/late_objects/reset_keys/loose_keys={waiting:?} \
+         alias_busy/late/unlike/refused/no_heap/more_tiles={fallbacks:?} fg_pairs(idle/in_use)={inputs:?} in_flight={} paging_refused_total={paging_refused}",
+        card.map(|f| f.used >> 20), card.map(|f| f.budget >> 20), card.map(|f| f.target() >> 20),
+        groups.map(|[_, shared]| shared[1] >> 20), groups.map(|[_, shared]| shared[0] >> 20),
+        account.free.map(|b| b >> 20), started.saturating_sub(finished),
+    )
+}
+
 /// Once a second (the frame line's): writes the account's line every
 /// [`EVERY`], and at once when the card's use first passes its budget.
 pub(crate) fn second() {
+    inspect_retired();
+    if snapshot_due(&LAST_SNAPSHOT, crate::host::now_ms())
+        && let Some((budget_total, space_total, used, budget)) = crate::pager::pressure_sample()
+    {
+        tracing::info!(
+            level = crate::cardmem::pressure_level(),
+            pool_mb = used >> 20,
+            pool_budget_mb = budget >> 20,
+            budget_refused_total = budget_total,
+            space_refused_total = space_total,
+            memory = %snapshot(),
+            "streaming memory"
+        );
+    }
     let force_info = mem_log_enabled();
     if !force_info && !tracing::enabled!(tracing::Level::DEBUG) {
         return;
@@ -753,18 +615,15 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool, as_info: bool) {
     let system = groups.map_or_else(
         || "the system reports no figures".to_owned(),
         |[own, shared]| {
-            let [made, loaded, ..] = crate::pipeline::host_counts();
-            let hint = nopool_hint(&a, own[1], own[0], made + loaded);
             format!(
                 "the system's count: the card's own memory in use {} of a budget of {}, the PC's shared with the card in \
                  use {} of {}; on the card and in no pool (the runtime's and the driver's, DLSS's, the swap chain, \
-                 pipelines, descriptor heaps): {}{}",
+                 pipelines, descriptor heaps): {}",
                 mb(own[1]),
                 mb(own[0]),
                 mb(shared[1]),
                 mb(shared[0]),
-                hint.no_pool_bytes / (1 << 20),
-                hint.format_summary()
+                (own[1] as i64 - card as i64) / (1 << 20)
             )
         },
     );
@@ -813,92 +672,44 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool, as_info: bool) {
 }
 
 #[cfg(test)]
-mod tests {
+mod snapshot_tests {
     use super::*;
 
     #[test]
-    fn nopool_kinds_have_unique_discriminants_and_names() {
-        for (i, kind) in NO_POOL_KINDS.iter().enumerate() {
-            assert_eq!(*kind as usize, i);
-            assert!(!kind.name().is_empty());
+    fn inspect_only_once_after_ten_seconds_of_retirement() {
+        let mut a = AliasHeap::default();
+        let now = Instant::now();
+        assert!(!a.inspect_once(now));
+        a.retired = Some(now);
+        assert!(!a.inspect_once(now + Duration::from_millis(9999)));
+        assert!(a.inspect_once(now + Duration::from_secs(10)));
+        assert!(!a.inspect_once(now + Duration::from_secs(20)));
+    }
+
+    #[test]
+    fn a_pressure_change_postpones_the_next_periodic_snapshot() {
+        let last = AtomicU64::new(0);
+        assert!(!snapshot_due(&last, SNAPSHOT_MS - 1));
+        assert!(snapshot_due(&last, SNAPSHOT_MS));
+        assert!(!snapshot_due(&last, SNAPSHOT_MS));
+        last.fetch_max(SNAPSHOT_MS + 10, Ordering::Relaxed);
+        assert!(!snapshot_due(&last, 2 * SNAPSHOT_MS));
+        assert!(snapshot_due(&last, 2 * SNAPSHOT_MS + 10));
+    }
+
+    #[test]
+    fn only_retired_live_heaps_count_and_small_holds_round_together() {
+        let start = Instant::now();
+        let now = start + Duration::from_secs(60);
+        let mut heaps = vec![AliasHeap { heap: 1, tag: 1, bytes: 8 << 20, ..Default::default() }];
+        for (tag, age) in [0, 9, 10, 59, 60].into_iter().enumerate() {
+            heaps.push(AliasHeap {
+                heap: tag + 2, tag: tag + 2, bytes: if age == 60 { 2 << 20 } else { 1 << 19 },
+                retired: Some(now - Duration::from_secs(age)), ..Default::default()
+            });
         }
-        assert_eq!(NO_POOL_KINDS.len(), NO_POOL_N);
-    }
-
-    #[test]
-    fn sub_sat_never_underflows() {
-        let c = AtomicU64::new(10);
-        sub_sat(&c, 4);
-        assert_eq!(c.load(Ordering::Relaxed), 6);
-        sub_sat(&c, 99);
-        assert_eq!(c.load(Ordering::Relaxed), 0);
-    }
-
-    #[test]
-    fn nopool_hint_explains_positive_negative_and_attributed_gaps() {
-        let mut breakdown = NoPoolBreakdown::default();
-        breakdown.bytes[NoPoolKind::DescriptorHeaps as usize] = 128 << 20;
-        breakdown.counts[NoPoolKind::DescriptorHeaps as usize] = 2;
-        breakdown.bytes[NoPoolKind::SwapChain as usize] = 64 << 20;
-        breakdown.counts[NoPoolKind::SwapChain as usize] = 3;
-        breakdown.untagged_objects = 1;
-
-        let hint = nopool_hint_with(
-            8 << 30,
-            600 << 20,
-            400 << 20,
-            10 << 30,
-            11 << 30,
-            18_000,
-            breakdown,
-        );
-        assert_eq!(hint.no_pool_bytes, 2 << 30);
-        assert_eq!(hint.unattributed_bytes, (2 << 30) - (192 << 20));
-        assert_eq!(hint.non_texheap_free, 200 << 20);
-        assert_eq!(hint.streamed_free, 400 << 20);
-        let text = hint.format_summary();
-        assert!(text.contains("descriptor heaps 128 (2)"), "{text}");
-        assert!(text.contains("swap chain 64 (3)"), "{text}");
-        assert!(text.contains("live pipelines 18000"), "{text}");
-        assert!(text.contains("non-texheap/card_pool 200"), "{text}");
-        assert!(text.contains("untagged 1"), "{text}");
-        assert!(!text.contains("query heaps"), "{text}");
-
-        // Negative overshoot when tracked sizes exceed DXGI resident bytes.
-        let neg = nopool_hint_with(10 << 30, 100 << 20, 150 << 20, 9 << 30, 10 << 30, 0, NoPoolBreakdown::default());
-        assert_eq!(neg.no_pool_bytes, -(1 << 30));
-        assert_eq!(neg.unattributed_bytes, -(1 << 30));
-        assert_eq!(neg.non_texheap_free, 0);
-        assert!(!neg.format_summary().contains("live pipelines"));
-    }
-
-    #[test]
-    fn nopool_tag_com_lifecycle_updates_counters() {
-        let kind = NoPoolKind::Overlay;
-        let before_b = NO_POOL_BYTES[kind as usize].load(Ordering::Relaxed);
-        let before_c = NO_POOL_COUNTS[kind as usize].load(Ordering::Relaxed);
-
-        let raw = Box::into_raw(Box::new(NoPoolTag {
-            methods: &NO_POOL_METHODS,
-            refs: AtomicU32::new(1),
-            kind,
-            bytes: 4096,
-        }));
-        add_nopool(kind, 4096);
-        assert_eq!(NO_POOL_BYTES[kind as usize].load(Ordering::Relaxed), before_b + 4096);
-        assert_eq!(NO_POOL_COUNTS[kind as usize].load(Ordering::Relaxed), before_c + 1);
-
-        // SAFETY: `raw` is a live `NoPoolTag` we own exclusively.
-        unsafe {
-            let mut queried: *mut c_void = std::ptr::null_mut();
-            assert_eq!(NoPoolTag::query(raw.cast(), &IUnknown::IID, &mut queried), windows::Win32::Foundation::S_OK);
-            assert_eq!(queried, raw.cast());
-            assert_eq!(NoPoolTag::release(queried), 1);
-            // Bytes stay accounted until the final release.
-            assert_eq!(NO_POOL_BYTES[kind as usize].load(Ordering::Relaxed), before_b + 4096);
-            assert_eq!(NoPoolTag::release(raw.cast()), 0);
-        }
-        assert_eq!(NO_POOL_BYTES[kind as usize].load(Ordering::Relaxed), before_b);
-        assert_eq!(NO_POOL_COUNTS[kind as usize].load(Ordering::Relaxed), before_c);
+        assert_eq!(retired_alias_mb(now, &heaps), [1, 1, 2]);
+        heaps.pop();
+        assert_eq!(retired_alias_mb(now, &heaps), [1, 1, 0]);
     }
 }

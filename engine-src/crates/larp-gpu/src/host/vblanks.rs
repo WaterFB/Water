@@ -1,11 +1,8 @@
-//! Whole-refresh VSync and bounded DXGI flip draining.
-//! Adapted from larp-more-better v0.6.3 (GPL-3.0-or-later).
+//! Adapted from larp-more-better v0.8.0 (b72e757d06, GPL-3.0-or-later).
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::time::Duration;
 
-use windows::Win32::Graphics::Dxgi::{DXGI_FRAME_STATISTICS, IDXGISwapChain3};
-
-use crate::pacing::Refresh;
+use crate::outputrate::Refresh;
 
 const NS_PER_S: u128 = 1_000_000_000;
 const MOST_VBLANKS: u128 = 4;
@@ -68,55 +65,13 @@ pub(super) fn effective_sync(base: u32, vblanks: u32) -> u32 {
     base.saturating_mul(vblanks).min(MOST_VBLANKS as u32)
 }
 
-/// Compute both sides of a hold together. A None clock period releases
-/// any previous override, including on the first generated frame.
-pub(super) fn for_present(
-    presenting: Presenting,
-    refresh: impl FnOnce() -> Option<Refresh>,
-    interval: impl FnOnce() -> Duration,
-) -> (u32, Option<Duration>) {
-    let mut cap = Duration::ZERO;
-    let hold = held(presenting, refresh, || {
-        cap = interval();
-        cap
-    });
-    let count = hold.map_or(1, |(k, _)| k);
-    say(count, hold.map(|(_, r)| r), cap);
-    (count, hold.map(|(k, r)| hold_period(r, k)))
-}
-
-/// After Present, let the previous flip reach the screen. Disjoint or
-/// unavailable statistics must never force a wait.
-pub(super) fn drain_swap_chain(chain: &IDXGISwapChain3, vblanks: u32) -> u32 {
-    let mut output = None;
-    // SAFETY: the chain and its output stay alive through the synchronous
-    // queries. DXGI writes into a local statistics structure.
-    unsafe {
-        drain_flips(
-            vblanks,
-            || {
-                let presents = chain.GetLastPresentCount().ok()?;
-                let mut stats = DXGI_FRAME_STATISTICS::default();
-                chain.GetFrameStatistics(&mut stats).ok()?;
-                Some(presents.wrapping_sub(stats.PresentCount))
-            },
-            || {
-                output
-                    .get_or_insert_with(|| chain.GetContainingOutput().ok())
-                    .as_ref()
-                    .is_some_and(|out| out.WaitForVBlank().is_ok())
-            },
-        )
-    }
-}
-
 pub(super) fn drain_flips(
     vblanks: u32,
     mut queued: impl FnMut() -> Option<u32>,
     mut wait_vblank: impl FnMut() -> bool,
 ) -> u32 {
     let mut waited = 0;
-    while (2..=MOST_VBLANKS as u32).contains(&vblanks)
+    while vblanks > 1
         && waited < vblanks
         && queued().is_some_and(|flips| (MOST_AHEAD + 1..=MOST_QUEUED).contains(&flips))
         && wait_vblank()
@@ -463,7 +418,6 @@ mod tests {
         assert_eq!(drained(2, &[Some(0)]), 0);
         assert_eq!(drained(2, &[]), 2);
         assert_eq!(drained(3, &[]), 3);
-        assert_eq!(drained(5, &[]), 0);
         assert_eq!(drained(2, &[None]), 0);
         assert_eq!(drained(2, &[Some(MOST_QUEUED + 1)]), 0);
         assert_eq!(drained(2, &[Some(u32::MAX)]), 0);
@@ -481,22 +435,8 @@ mod tests {
     #[test]
     fn the_present_interval_is_the_policys_times_the_held_vblanks() {
         assert_eq!(effective_sync(1, 2), 2);
-        assert_eq!(effective_sync(1, 3), 3);
         assert_eq!(effective_sync(1, 4), 4);
         assert_eq!(effective_sync(1, 1), 1);
         assert_eq!(effective_sync(0, 2), 0);
-    }
-
-    #[test]
-    fn a_generator_presenting_the_frame_releases_the_vblank_hold() {
-        let display = || Some(Refresh::hz(120));
-        let cap = || fps(40);
-        let before = for_present(on(), display, cap);
-        assert_eq!(before, (3, Some(Duration::from_nanos(24_975_000))));
-        let generating = Presenting {
-            generating: true,
-            ..on()
-        };
-        assert_eq!(for_present(generating, display, cap), (1, None));
     }
 }

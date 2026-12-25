@@ -80,7 +80,7 @@ Raw raw(uint e)
     Raw r;
     bool placed = (e >> 31u) != 0u;
     r.slot = min(placed ? HEAP_VIEW_SLOT : e, NULL_SLOT);
-    r.shift = placed ? (e << 4u) : view_shifts.Load(min(e, 2097151u) << 2u);
+    r.shift = placed ? (e << 4u) : view_shifts.Load(min(min(e, 2097151u) << 2u, MAX_BYTE));
     return r;
 }
 uint raw_at(Raw r, uint off)
@@ -104,13 +104,14 @@ uint raw_add(Raw r, uint off)
 
 // ---- the console's arithmetic ----
 float lmul(float a, float b) { P float r = a * b; return (a == 0.0f || b == 0.0f) ? 0.0f : r; }   // v_mul_legacy_f32
+float rcp_c(float x) { P float r = 1.0f / x; return r; }
 float sat(float x) { P float r = saturate(x); return r; }
 
 // v_med3_f32: with a NaN among the three the least of them (as the translation).
 float med3(float a, float b, float c)
 {
     P float lo = min(a, b);
-    P float r = select(any(isnan(float3(a, b, c))), min(lo, c), max(lo, min(max(a, b), c)));
+    P float r = (isnan(a) || isnan(b) || isnan(c)) ? min(lo, c) : max(lo, min(max(a, b), c));
     return r;
 }
 
@@ -119,9 +120,8 @@ uint mulhi_u32(uint a, uint b) { return uint((uint64_t(a) * uint64_t(b)) >> 32u)
 // The console's unsigned division sequence (0x178-0x224: v_rcp_iflag_f32 of the divisor, two corrections).
 uint udiv_c(uint n, uint d)
 {
-    P float r = 1.0f / float(d);
-    P float estimate = asfloat(0x4f7ffffeu) * r;   // positive, finite divisor
-    uint k = uint(estimate);
+    P float r = rcp_c(float(d));
+    uint k = uint(lmul(asfloat(0x4f7ffffeu), r));
     k += mulhi_u32(k, (0u - d) * k);
     uint q = mulhi_u32(n, k);
     uint rem = n - q * d;
@@ -138,11 +138,9 @@ bool slice_lit(Buffer<float4> cells, uint first)
 {
     uint bits = cell_word(cells, first);
     if (bits == 0u) return false;
-    // Any missing bit already decides the result, regardless of the
-    // preceding words. Only a full low mask needs the buffer walk.
-    if ((bits & 0xfffu) != 0xfffu) return true;
-    for (uint i = 1u; i <= 12u; i++) {
-        if (cell_word(cells, first + i) == 0u) return true;
+    for (uint i = 0u; i < 12u; i++) {
+        uint w = ((bits >> i) & 1u) != 0u ? cell_word(cells, first + i + 1u) : 0u;
+        if (w == 0u) return true;
     }
     return ((bits >> 12u) & 1u) != 0u && cell_word(cells, first + 13u) != 0u;
 }
@@ -185,7 +183,7 @@ void main(uint3 gid : SV_GroupID, uint idx : SV_GroupIndex)
     Raw grid = raw(tbl_a(0x1e0u));
     uint rows = raw_u(grid, 0x510u);     // s16, 0x144
     uint slices = raw_u(grid, 0x514u);   // s17, 0x144
-    uint cell = max(1u, raw_u(grid, 0x518u));     // the divisor, 0x144
+    uint cell = raw_u(grid, 0x518u);     // the divisor, 0x144
 
     // 0x118-0x1fc: the cell of the tile's pixel.
     P float fx = float(x << 3u) + 0.5f;
@@ -200,29 +198,19 @@ void main(uint3 gid : SV_GroupID, uint idx : SV_GroupIndex)
     float deep = f16tof32(asuint(limits.Load(1024).x) & 0xffffu);
     float range = med3(cell_depth.Load(int3(int(cx), int(cy), 0)).y, raw_f(scale, 0x34u), deep);
     float depth = tile_depth.Load(int3(int(x & 0x1fffffffu), int(y & 0x1fffffffu), 0)).x;
-    // Preserve the saturated result for either sign of zero range,
-    // including the console's zero product when depth is zero.
-    bool zeroRange = range == 0.0f;
-    P float divisor = asfloat(asuint(range) | (zeroRange ? asuint(1.0f) : 0u));
-    P float invRange = 1.0f / divisor;
-    float limit = float(select((asuint(range) >> 31u) != 0u, depth < 0.0f, depth > 0.0f));
-    float reach = select(zeroRange, limit, sat(lmul(depth, invRange)));
-    // Saturation makes reach finite, so a zero operand already gives zero.
-    P float scaled = float(slices) * reach;
-    uint last = min(slices - 1u, uint(scaled));
+    float reach = sat(lmul(depth, rcp_c(range)));
+    uint last = min(slices - 1u, uint(lmul(float(slices), reach)));
 
     Buffer<float4> cells = ResourceDescriptorHeap[min(tbl_a(0x2c0u), NULL_SLOT)];
-    bool lit = any_slice_lit(cells, slices * (cx * rows + cy), last);
+    bool lit = any_slice_lit(cells, slices * cx * rows + slices * cy, last);
     uint slot = reserve_slot(frame, raw(tbl_b(0x60u)), lit);
 
     // 0x780-0x794: the entry, the tile's pixel in both halves, in the four components.
-    // The two output descriptors are adjacent in the same table.
-    uint2 outputs = table_lists.Load2(((ud[1].y + 0x80u) >> 5u) << 2u);
-    RWBuffer<float4> entries = ResourceDescriptorHeap[min(outputs.x, NULL_SLOT)];
+    RWBuffer<float4> entries = ResourceDescriptorHeap[min(tbl_b(0x80u), NULL_SLOT)];
     entries[min(slot, MAX_ELEMENT)] = asfloat((y << 19u) | (x << 3u)).xxxx;
 
     // 0x79c: the tile's bit in the output mask.
-    RWTexture2D<uint> out_mask = ResourceDescriptorHeap[min(outputs.y, NULL_SLOT)];
+    RWTexture2D<uint> out_mask = ResourceDescriptorHeap[min(tbl_b(0xa0u), NULL_SLOT)];
     uint was;
     InterlockedOr(out_mask[uint2(x >> 3u, y >> 2u)], bit, was);
 }

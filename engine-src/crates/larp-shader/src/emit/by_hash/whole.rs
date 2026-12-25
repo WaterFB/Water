@@ -263,8 +263,7 @@
     // CS_TraceShadowRays_ScreenSpaceOnlyFullRes (8 x 8 threads: one 8 x 8-pixel tile per console
     // wave), same path. 0x1308-0x1330: `s_bcnt1_i32_b64` of VCC choose the whole tile's path ("some
     // pixel needs a ray", "every pixel is below the cut-off"); a half-wave would choose for its four
-    // rows alone. Measured 2026-12-17 (Wave32 NVIDIA, dxil.dll-valid): WaveWide 8695 insts,
-    // 40 barriers (none in a loop), peak 132 live SSA. LanePairs: 15670 insts, peak 207.
+    // rows alone.
     (0xeb9a_057a_81d1_8c42, Rule::WaveWide),
 
     // VGLALALA/vodka-rdna #39 (c72843e4).
@@ -273,45 +272,6 @@
     // out in 4x4 stair-steps: small square blocks in reflections. Run as the console runs them,
     // every skip kept and the two host waves exchanging, the squares were gone (frontier
     // 96e6ddc, larp PR #4059; via SousaTrashBin/larp 959b4f0).
-    // These two are not the glasses/elevator stall. Measured offline on 2026-12-17 against
-    // shaders.rpf, on a Wave32 NVIDIA host, with every form passing dxil.dll validation (DXIL
-    // as dxc -dumpbin shows it):
-    //   Opaque_SSR  WaveWide      3631 insts, 278 PHIs, 14 barriers, peak 144 live SSA
-    //               LanePairs     9600 insts, 769 PHIs,  0 barriers, peak 255
-    //               WaveWideMade  2935 insts, 188 PHIs,  6 barriers, peak 123
-    //   Alpha       WaveWide      1252 insts,  73 PHIs, 13 barriers, peak  95
-    //               LanePairs     2473 insts, 163 PHIs,  0 barriers, peak 161
-    //               WaveWideMade  1600 insts,  66 PHIs, 15 barriers, peak 112
-    // Under WaveWide no barrier is inside a loop. The loops are a 4-tap load (Alpha), a 4-try
-    // GGX importance-sample retry and the per-lane screen-space march (Opaque_SSR, 81 insts a
-    // step, two `sampleLevel` and one `textureLoad`, 5 loop PHIs). That is not the ShadowMasks
-    // case of `local_wave_body.rs` (~1,249 PHIs, 194 barriers, 52 loop PHIs). LanePairs carries two
-    // console lanes per thread and reaches the register cliff. Their cross-wave values are
-    // the tile's ray-count allocations (DPP and `v_permlanex16` sums, `v_readlane` 32/0, a
-    // first-lane `buffer_atomic_add`), which need all 64 lanes, so no part of them belongs in
-    // `LOCAL_WAVE_BODY`.
     (0x7168_dd78_1ca7_efb9, Rule::WaveWide),
     (0xd2b1_69b8_2f67_ec5b, Rule::WaveWide),
-    // larp-more-better (GPL-3.0-or-later), #67 and #88. Preserve whole-wave
-    // allocation, visibility and rank calculations on 32-lane hosts.
-    (0x0c02_8454_b585_43f0, Rule::LanePairs),
-    (0x2809_db6c_31de_483d, Rule::LanePairs),
-    (0x2889_c213_28c6_9e58, Rule::LanePairs),
-    (0x369c_be90_6ea7_2764, Rule::LanePairs),
-    (0x5567_9a05_4764_9d0b, Rule::LanePairs),
-    (0x5dc3_b259_8662_2949, Rule::LanePairs),
-    (0x89d0_8e56_1897_d4e5, Rule::LanePairs),
-    (0x9d1d_228b_02e5_6a96, Rule::LanePairs),
-    (0xa64f_464c_720e_baed, Rule::LanePairs),
-    (0xa929_1095_52ce_1e84, Rule::LanePairs),
-    (0xbad0_1f53_f532_48e5, Rule::LanePairs),
-    // CSVegetationPtFxOBBGpuSpawn
-    (0xe75a_b410_050a_e3e0, Rule::LanePairs),
-    (0xfd46_5200_3220_8bed, Rule::LanePairs),
-    // Submerged volume transmission with one console wave per 8x8 group
-    (0x926c_46ba_b3b8_6bd6, Rule::WaveWideMade),
-    // ptfx_CS_PreRenderSprite
-    (0xc9da_71da_40af_2e28, Rule::WaveWideMade),
-    // CS_Emit_Static_Cylinder
-    (0xdf3c_f10a_274e_26ca, Rule::WaveWideMade),
 ]

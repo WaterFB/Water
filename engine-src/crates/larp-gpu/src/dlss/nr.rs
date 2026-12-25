@@ -1,4 +1,3 @@
-// Adapted from VODKA v0.7.7 (f87f5a6), GPL-3.0-or-later.
 //! NVIDIA DLSS 5 neural rendering ("DLSS-NR") on the title's finished
 //! picture. Experimental and off by default. Enable via F10 or the launcher.
 //!
@@ -59,11 +58,12 @@ use std::io::{self, Write};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed}};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED;
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
 };
@@ -211,52 +211,11 @@ impl Run {
     }
 }
 
-/// `LARP_NR_DIRECT_LEGACY=1` forces openNR on beside DLSS FG through the MFG
-/// Unlocker or the INT8 DLSS-G hook, at the player's own risk. Unset (or any
-/// other value), the VODKA v0.8.0 #3790 guard holds (`runtime::Evidence::conflict`):
-/// RTX 50 always runs, RTX 40 runs with native 2x DLSS FG and pauses openNR
-/// only for unlocked 3x/4x, RTX 20/30 pause with any unlocked DLSS FG; these
-/// combinations hung the GPU (#2435/#3756, DXGI_ERROR_DEVICE_HUNG).
-/// Tequila 0.4.3 allowed them all by default; RTX 40 native 2x keeps working.
 fn direct_override(value: Option<&str>) -> bool {
-    value.map(str::trim) == Some("1")
+    value == Some("1")
 }
 
-fn guardrails() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::optimization("LARP_NR_GUARDRAILS"))
-}
-
-// The presenter is the first guaranteed runtime-only entry. Keep settings
-// queries, shader preparation and offline probes free of file side effects.
-fn start_session() {
-    static START: std::sync::Once = std::sync::Once::new();
-    START.call_once(|| {
-        if !guardrails() || RUN.get().is_some() {
-            return;
-        }
-        let Some(root) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).filter(|p| p.is_absolute()) else {
-            return give_up("Cannot locate local NR session storage".into());
-        };
-        let dir = root.join("LARP");
-        if let Err(e) = fs::create_dir_all(&dir).and_then(|_| ordinary(&fs::symlink_metadata(&dir)?)) {
-            return session_error("Cannot access the NR session folder", e);
-        }
-        unsafe extern "C" {
-            fn atexit(callback: extern "C" fn()) -> i32;
-        }
-        extern "C" fn close() {
-            clean_exit(0);
-        }
-        // SAFETY: process-lifetime function, registered once before arming.
-        if unsafe { atexit(close) } != 0 {
-            return give_up("Cannot register NR session cleanup".into());
-        }
-        begin_run(dir.join("nr-session.lock"), env!("CARGO_PKG_VERSION"));
-    });
-}
-
-/// Acquire ownership before the first runtime probe.
+/// Before settings are applied, including when the saved preference is off.
 pub fn begin_run(marker: PathBuf, build: &'static str) {
     DIRECT_LEGACY.store(
         direct_override(std::env::var("LARP_NR_DIRECT_LEGACY").ok().as_deref()),
@@ -292,7 +251,12 @@ pub fn clean_exit(code: u32) {
         {
             session_error("Cannot clear the NR session marker", e);
         }
+        if let Some(session) = crate::pipeline::evidence::session() {
+            session.end();
+        }
     }
+    // Last, as it only writes to the log.
+    crate::ram::end();
 }
 
 pub fn ask(on: Option<bool>) {
@@ -306,6 +270,12 @@ pub fn ask(on: Option<bool>) {
 
 pub fn asked() -> bool {
     EPOCH.load(Relaxed) != 0
+}
+
+/// The applied scale is published after evaluation and cleared on
+/// suspension, failure and disable. A pending request has no feature.
+pub(crate) fn reserve_active() -> bool {
+    ACTIVE_SCALE.load(Acquire) != 0 && !CLOSED.load(Relaxed) && GIVEN_UP.get().is_none()
 }
 
 /// The dispatch path only needs an atomic read. Never verify a DLL or ask
@@ -435,7 +405,7 @@ fn failure_status(why: &str) -> String {
 
 // F10 has one 74-column row. The log gives the full warning (#2435, #3756).
 const DIRECT_PAUSE: &str =
-    "openNR paused: unlocked FG GPU hang risk. Force: LARP_NR_DIRECT_LEGACY=1";
+    "openNR paused: MFG Unlocker GPU hang risk. Force: LARP_NR_DIRECT_LEGACY=1";
 
 /// The latest frame determines status. A cumulative count cannot establish
 /// that a new resolution or a resumed scene actually evaluated.
@@ -488,11 +458,11 @@ fn give_up(why: String) {
 
 /// How our passes read and write the title's picture.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Picture {
+pub(crate) struct Picture {
     /// HDR10: PQ over BT.2020.
     hdr: bool,
     /// The format our passes view the picture in.
-    view: DXGI_FORMAT,
+    pub(crate) view: DXGI_FORMAT,
     /// That view decodes sRGB itself.
     srgb_view: bool,
     /// The resolved picture's format: the view's without sRGB (an
@@ -504,7 +474,7 @@ struct Picture {
 /// The picture's resource format as our passes take it, where they can:
 /// 8 or 10 bits a channel, and HDR10 (`hdr`, the swap chain's colour
 /// space) only in 10 bits.
-fn picture(resource: DXGI_FORMAT, hdr: bool) -> Option<Picture> {
+pub(crate) fn picture(resource: DXGI_FORMAT, hdr: bool) -> Option<Picture> {
     let (view, srgb_view) = match resource.0 {
         27 | 28 => (28, false),
         29 => (29, true),
@@ -529,7 +499,7 @@ fn picture(resource: DXGI_FORMAT, hdr: bool) -> Option<Picture> {
     })
 }
 
-fn valid_surface(
+pub(crate) fn valid_surface(
     desc: &D3D12_RESOURCE_DESC,
     size: [u32; 2],
     format: DXGI_FORMAT,
@@ -580,17 +550,6 @@ fn fits_budget(memory: Option<crate::cardmem::Figures>, size: [u32; 2], work: [u
             >= pixels(size)
                 .saturating_mul(4)
                 .saturating_add(pixels(work).saturating_mul(8))
-}
-
-/// [`fits_budget`] with [`RESUME_MARGIN`] to spare past the textures' own
-/// need: what a pause for memory waits for before NR comes back, so the
-/// textures it makes again do not put the card straight back at its budget.
-fn fits_to_resume(memory: Option<crate::cardmem::Figures>, size: [u32; 2], work: [u32; 2]) -> bool {
-    fits_budget(
-        memory.map(|f| crate::cardmem::Figures { used: f.used.saturating_add(RESUME_MARGIN), ..f }),
-        size,
-        work,
-    )
 }
 
 fn fresh_dispatch(serial: u64, last: u64) -> bool {
@@ -663,7 +622,7 @@ struct Pass {
     step: u32,
 }
 
-const SHADER: &str = include_str!("nr/shader.hlsl");
+const SHADER: &str = concat!(include_str!("../transfer.hlsl"), "\n", include_str!("nr/shader.hlsl"));
 
 /// The shader's constants, as its `Params`.
 #[repr(C)]
@@ -892,7 +851,7 @@ impl Pass {
 /// A title texture a list of ours reads, held until that list
 /// has run (the title may let go of it before then), and let go of then
 /// the way the host lets go of what its lists name ([`crate::host::retire`]).
-struct Held(Option<ID3D12Resource>);
+pub(crate) struct Held(pub(crate) Option<ID3D12Resource>);
 
 impl Drop for Held {
     fn drop(&mut self) {
@@ -949,9 +908,8 @@ fn pause(reason: u32) {
         match reason {
             MEMORY => tracing::warn!("DLSS neural rendering: paused for GPU memory pressure"),
             DIRECT => tracing::warn!(
-                "DLSS neural rendering: openNR paused to avoid a known GPU hang with unlocked DLSS FG \
-                 (MFG Unlocker or the INT8 DLSS-G hook; RTX 40 3x/4x, RTX 20/30 any) (#2435/#3756). \
-                 Native 2x on RTX 40 and all of RTX 50 keep running. Set LARP_NR_DIRECT_LEGACY=1 at your own risk."
+                "DLSS neural rendering: openNR paused to avoid a known GPU hang with DLSS FG \
+                 and MFG Unlocker (#2435/#3756). Set LARP_NR_DIRECT_LEGACY=1 at your own risk."
             ),
             _ => tracing::info!("DLSS neural rendering: resuming with fresh guides"),
         }
@@ -981,62 +939,19 @@ fn pressured(level: u32, memory: Option<crate::cardmem::Figures>) -> bool {
     level >= 3 || memory.is_some_and(|f| f.over_budget())
 }
 
-/// Pressured frames in a row NR rides out with its feature and textures
-/// kept, before it pauses for memory: a card hovering at its budget (RTX 50
-/// and 12 GB cards at 4K) crosses it for a frame or two, and tearing NR down
-/// and making it again for each crossing shows as enhanced and plain frames
-/// taking turns.
-const PRESSURE_FRAMES: u16 = 3;
-/// Room past the NR textures' own need ([`fits_budget`]) a pause for memory
-/// waits for before resuming ([`fits_to_resume`]), and how far past its
-/// budget the card must be for NR to pause at once ([`severe`]).
-const RESUME_MARGIN: u64 = 128 << 20;
-
-/// Over the budget by more than [`RESUME_MARGIN`]: no frames are ridden out.
-fn severe(memory: Option<crate::cardmem::Figures>) -> bool {
-    memory.is_some_and(|f| f.budget != 0 && f.used > f.budget.saturating_add(RESUME_MARGIN))
-}
-
-/// Pressured frames in a row, each frame counted once ([`PRESSURE_FRAMES`]).
-#[derive(Clone, Copy, Default)]
-struct Strain {
-    frames: u16,
-    last: Option<u64>,
-}
-
-impl Strain {
-    const NEW: Self = Self { frames: 0, last: None };
-
-    fn observe(&mut self, frame: u64, bad: bool) -> u16 {
-        if !bad {
-            self.frames = 0;
-        } else if self.last != Some(frame) {
-            self.frames = self.frames.saturating_add(1);
-        }
-        self.last = Some(frame);
-        self.frames
-    }
-}
-
 struct Presenter {
     state: Option<State>,
     recovery: Option<Recovery>,
-    strain: Strain,
 }
 
 static STATE: Mutex<Presenter> = Mutex::new(Presenter {
     state: None,
     recovery: None,
-    strain: Strain::NEW,
 });
 
 impl Presenter {
-    /// Whether NR stays paused for memory this frame. `running`: NR's
-    /// feature and textures are made (they are kept through a short crossing
-    /// of the budget, and a pause resumes only once they are let go).
     fn memory_blocked(
         &mut self,
-        running: bool,
         frame: u64,
         level: u32,
         memory: Option<crate::cardmem::Figures>,
@@ -1044,24 +959,13 @@ impl Presenter {
         work: [u32; 2],
     ) -> bool {
         let bad = pressured(level, memory);
-        let strained = self.strain.observe(frame, bad);
-        // While NR runs, a short crossing keeps its feature and textures; one
-        // that lasts, or goes far past the budget, pauses it.
-        if bad
-            && self.recovery.is_none()
-            && running
-            && strained < PRESSURE_FRAMES
-            && !severe(memory)
-        {
-            return false;
-        }
         if bad {
             self.recovery.get_or_insert_default();
         }
         let Some(recovery) = &mut self.recovery else {
             return false;
         };
-        let good = !bad && !running && fits_to_resume(memory, size, work);
+        let good = !bad && self.state.is_none() && fits_budget(memory, size, work);
         if recovery.observe(frame, good) {
             self.recovery = None;
             return false;
@@ -1091,30 +995,7 @@ fn reap_completed<T>(finished: u64, retiring: &mut Vec<(u64, T)>) -> Option<u64>
     Some(finished)
 }
 
-// VODKA #2752 (658fe2e), GPL-3.0-or-later. Diagnostics must never
-// wait on a thread doing session I/O. Return an owned value so we also
-// release the lock before entering logging or the host failure handler.
-fn try_snapshot<T, U>(lock: &Mutex<T>, copy: impl FnOnce(&T) -> U) -> Option<U> {
-    let guard = lock.try_lock().ok()?;
-    Some(copy(&guard))
-}
-
 impl State {
-    fn submission_failure(&self, reason: std::fmt::Arguments<'_>) -> ! {
-        let armed = RUN.get().and_then(|run| try_snapshot(run, |r| r.armed));
-        tracing::error!(
-            sent = self.sent,
-            serial = self.last_serial,
-            epoch = self.epoch,
-            retiring = self.retiring.len(),
-            lists = self.lists.len(),
-            ?armed,
-            "DLSS neural rendering: {reason}"
-        );
-        // Preserve the host's device reason, crash handler and dump policy.
-        crate::host::fail(format_args!("DLSS neural rendering: {reason}"))
-    }
-
     fn new(host: &Host) -> Option<State> {
         // SAFETY: plain object creation.
         let fence = unsafe {
@@ -1146,8 +1027,8 @@ impl State {
         // SAFETY: our fence.
         let finished = unsafe { self.fence.GetCompletedValue() };
         let Some(finished) = reap_completed(finished, &mut self.retiring) else {
-            self.submission_failure(format_args!(
-                "device removed while checking the submission fence"
+            crate::host::fail_hr(DXGI_ERROR_DEVICE_REMOVED, format_args!(
+                "DLSS neural rendering: device removed while checking the submission fence"
             ));
         };
         if let Some(timer) = &mut self.timer {
@@ -1234,8 +1115,8 @@ impl State {
         // The queue may have accepted the list before signalling failed:
         // what it names cannot be let go without the fence.
         if let Err(error) = host.run_own_over_picture(&own.list, &self.fence, self.sent + 1) {
-            self.submission_failure(format_args!(
-                "a submitted list could not be tracked ({error})"
+            crate::host::fail_hr(error.code(), format_args!(
+                "DLSS neural rendering: a submitted list could not be tracked ({error})"
             ));
         }
         self.sent += 1;
@@ -1245,7 +1126,7 @@ impl State {
 }
 
 /// A texture of ours for a picture of `width` by `height` in `format`.
-fn texture(
+pub(crate) fn texture(
     host: &Host,
     [width, height]: [u32; 2],
     format: DXGI_FORMAT,
@@ -1429,7 +1310,6 @@ pub(crate) fn present(
     size: [u32; 2],
     format: DXGI_FORMAT,
 ) -> Option<Arc<HostTexture>> {
-    start_session();
     if !asked() || CLOSED.load(Relaxed) || GIVEN_UP.get().is_some() || !crate::dlss::on() {
         if NEEDS_CLEANUP.load(Relaxed) || PAUSE.load(Relaxed) != 0 {
             let mut presenter = held(&STATE);
@@ -1442,9 +1322,7 @@ pub(crate) fn present(
     }
     let mut presenter = held(&STATE);
     let frame = crate::frame::current();
-    let running = presenter.state.is_some();
-    if guardrails() && presenter.memory_blocked(
-        running,
+    if presenter.memory_blocked(
         frame,
         crate::cardmem::pressure_level(),
         crate::cardmem::figures(),
@@ -1609,11 +1487,7 @@ fn evaluate(
         s.retire_made();
         s.reap();
         if !fits_budget(crate::cardmem::fresh_figures(), size, work) {
-            return if guardrails() {
-                pause(MEMORY)
-            } else {
-                give_up("Insufficient local GPU memory for Neural Rendering".into())
-            };
+            return pause(MEMORY);
         }
         let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
         let textures = (|| {
@@ -1638,13 +1512,11 @@ fn evaluate(
         // Made on a list of its own: it is evaluated only once that list
         // has run, so this frame is shown as it is.
         if s.session.is_none() {
-            if guardrails() {
-                let Some(run) = RUN.get() else {
-                    return give_up("Cannot own the NR session lock".into());
-                };
-                if let Err(e) = held(run).arm(&evidence.describe()) {
-                    return session_error("Cannot persist the NR session marker", e);
-                }
+            let Some(run) = RUN.get() else {
+                return give_up("Cannot own the NR session lock".into());
+            };
+            if let Err(e) = held(run).arm(&evidence.describe()) {
+                return session_error("Cannot persist the NR session marker", e);
             }
             match runtime::Backend::open(host) {
                 Ok(Some(session)) => s.session = Some(Arc::new(session)),
@@ -1890,14 +1762,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn direct_route_is_forced_only_by_an_explicit_one() {
+    fn only_the_exact_direct_override_is_accepted() {
+        assert!(DIRECT_PAUSE.len() <= 74);
+        assert!(DIRECT_PAUSE.contains("MFG Unlocker GPU hang risk"));
+        assert!(DIRECT_PAUSE.contains("LARP_NR_DIRECT_LEGACY=1"));
         assert!(direct_override(Some("1")));
-        assert!(direct_override(Some(" 1 ")));
-        for value in [None, Some(""), Some("0"), Some(" 0 "), Some("true"), Some("on")] {
+        for value in [None, Some(" 1 "), Some("true"), Some("on"), Some("0")] {
             assert!(!direct_override(value));
         }
-        assert!(DIRECT_PAUSE.contains("LARP_NR_DIRECT_LEGACY=1"));
-        assert!(DIRECT_PAUSE.chars().count() <= 74, "one F10 row");
     }
 
     fn with_marker(test: impl FnOnce(PathBuf)) {
@@ -2032,90 +1904,35 @@ mod tests {
         let mut p = Presenter {
             state: None,
             recovery: None,
-            strain: Strain::NEW,
         };
         let size = [128, 128];
         let need = 128 * 128 * 12;
-        let fit = figures(need + RESUME_MARGIN + 1, 1);
-        assert!(!p.memory_blocked(false, 0, 2, None, size, size));
-        assert!(!p.memory_blocked(false, 0, 2, figures(1, 1), size, size));
-        assert!(p.memory_blocked(false, 0, 2, figures(1, 2), size, size));
+        let fit = figures(need + 1, 1);
+        assert!(!p.memory_blocked(0, 2, None, size, size));
+        assert!(!p.memory_blocked(0, 2, figures(1, 1), size, size));
+        assert!(p.memory_blocked(0, 2, figures(1, 2), size, size));
         for level in [3, 4] {
-            assert!(p.memory_blocked(false, 0, level, fit, size, size));
+            assert!(p.memory_blocked(0, level, fit, size, size));
         }
         for frame in 1..=299 {
-            assert!(p.memory_blocked(false, frame, 2, fit, size, size));
-            assert!(p.memory_blocked(false, frame, 2, fit, size, size));
+            assert!(p.memory_blocked(frame, 2, fit, size, size));
+            assert!(p.memory_blocked(frame, 2, fit, size, size));
         }
         assert_eq!(p.recovery.as_ref().unwrap().good, 299);
-        assert!(p.memory_blocked(false, 299, 3, fit, size, size));
-        assert!(p.memory_blocked(false, 299, 2, fit, size, size));
+        assert!(p.memory_blocked(299, 3, fit, size, size));
+        assert!(p.memory_blocked(299, 2, fit, size, size));
         assert_eq!(p.recovery.as_ref().unwrap().good, 0);
-        // Room for the textures alone, with no margin, is not enough to resume.
-        for bad in [None, figures(0, 0), figures(1, 1), figures(need, 1), figures(need + 1, 1)] {
-            assert!(p.memory_blocked(false, 300, 2, bad, size, size));
+        for bad in [None, figures(0, 0), figures(1, 1), figures(need, 1)] {
+            assert!(p.memory_blocked(300, 2, bad, size, size));
         }
-        assert!(p.memory_blocked(false, 301, 2, fit, size, size));
-        assert!(p.memory_blocked(false, 302, 2, fit, [256, 128], size));
+        assert!(p.memory_blocked(301, 2, fit, size, size));
+        assert!(p.memory_blocked(302, 2, fit, [256, 128], size));
         assert_eq!(p.recovery.as_ref().unwrap().good, 0);
         for frame in 303..602 {
-            assert!(p.memory_blocked(false, frame, 2, fit, size, size));
+            assert!(p.memory_blocked(frame, 2, fit, size, size));
         }
-        assert!(!p.memory_blocked(false, 602, 2, fit, size, size));
+        assert!(!p.memory_blocked(602, 2, fit, size, size));
         assert!(p.recovery.is_none());
-    }
-
-    #[test]
-    fn running_nr_rides_out_short_pressure_and_pauses_on_lasting_or_severe() {
-        let mut p = Presenter {
-            state: None,
-            recovery: None,
-            strain: Strain::NEW,
-        };
-        let size = [128, 128];
-        let need = 128 * 128 * 12;
-        let budget = 1 << 30;
-        let calm = figures(budget, budget / 2);
-        let over = figures(budget, budget + 1);
-        // Hovering at the budget: one or two frames over in a row, with
-        // calm frames between, never tear NR down.
-        for round in 0..100u64 {
-            let at = round * 3;
-            assert!(!p.memory_blocked(true, at, 0, over, size, size));
-            assert!(!p.memory_blocked(true, at + 1, 0, over, size, size));
-            assert!(!p.memory_blocked(true, at + 2, 0, calm, size, size));
-        }
-        assert!(p.recovery.is_none());
-        // A repeated look in one frame counts that frame once.
-        for _ in 0..5 {
-            assert!(!p.memory_blocked(true, 1000, 3, calm, size, size));
-        }
-        assert!(!p.memory_blocked(true, 1001, 3, calm, size, size));
-        // The third pressured frame in a row pauses.
-        assert!(p.memory_blocked(true, 1002, 3, calm, size, size));
-        assert!(p.recovery.is_some());
-        // While paused, the textures still being let go never count as good.
-        assert!(p.memory_blocked(true, 1003, 0, calm, size, size));
-        assert_eq!(p.recovery.as_ref().unwrap().good, 0);
-
-        // Far past the budget pauses at once.
-        let mut p = Presenter {
-            state: None,
-            recovery: None,
-            strain: Strain::NEW,
-        };
-        assert!(p.memory_blocked(true, 0, 0, figures(budget, budget + RESUME_MARGIN + 1), size, size));
-        assert!(severe(figures(budget, budget + RESUME_MARGIN + 1)));
-        assert!(!severe(figures(budget, budget + RESUME_MARGIN)));
-        assert!(!severe(figures(0, 1)));
-        assert!(!severe(None));
-
-        // Resuming wants the margin past the textures' need, so making them
-        // again cannot put the card straight back at its budget.
-        assert!(!fits_to_resume(figures(need + RESUME_MARGIN - 1, 0), size, size));
-        assert!(fits_to_resume(figures(need + RESUME_MARGIN, 0), size, size));
-        assert!(fits_budget(figures(need + 1, 0), size, size));
-        assert!(!fits_to_resume(None, size, size));
     }
 
     #[test]
@@ -2123,16 +1940,6 @@ mod tests {
         assert!(!fresh_dispatch(0, 1));
         assert!(!fresh_dispatch(7, 7));
         assert!(fresh_dispatch(8, 7));
-    }
-
-    #[test]
-    fn failure_snapshot_skips_busy_session_and_unlocks_before_reporting() {
-        let lock = Mutex::new(17);
-        let held = lock.lock().unwrap();
-        assert_eq!(try_snapshot(&lock, |n| *n), None);
-        drop(held);
-        assert_eq!(try_snapshot(&lock, |n| *n), Some(17));
-        assert!(lock.try_lock().is_ok());
     }
 
     #[test]
@@ -2341,8 +2148,11 @@ mod tests {
         assert!(asked());
         assert_eq!(epoch(), 0, "no probe has passed");
         EPOCH.store(PENDING + 1, Relaxed);
+        assert!(!reserve_active());
         ACTIVE_SCALE.store(0.75_f32.to_bits(), Relaxed);
+        assert!(reserve_active());
         suspend();
+        assert!(!reserve_active());
         assert!(asked(), "disabling the upscaler preserves the preference");
         assert_eq!(epoch(), 0, "stale guides cannot be reused");
         assert_eq!(ACTIVE_SCALE.load(Relaxed), 0);

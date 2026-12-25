@@ -27,7 +27,7 @@
 //! upload) and, where it differs, the whole member goes up to the card
 //! ahead of the next submission ([`closing`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, RwLock};
 #[cfg(feature = "diagnostics")]
@@ -100,8 +100,8 @@ pub(crate) struct Readback {
     copy: Mutex<Weak<Shadow>>,
     /// Read-back buffers with the submission that last used each.
     buffers: Mutex<Vec<(ID3D12Resource, u64)>>,
-    /// Only the number outstanding matters here. Each copy carries its own frame.
-    in_air: AtomicU64,
+    /// The frames the copies in the air were sent in, oldest first.
+    in_air: Mutex<VecDeque<u64>>,
     /// The frame the last landed copy was sent in, plus one (0: none).
     landed_sent: AtomicU64,
     /// Copies sent (not the check's compares).
@@ -336,7 +336,7 @@ pub(crate) fn created(start: usize, len: usize, coherent: bool) {
         #[cfg(feature = "diagnostics")]
         copy: Mutex::new(Weak::new()),
         buffers: Mutex::default(),
-        in_air: AtomicU64::new(0),
+        in_air: Mutex::default(),
         landed_sent: AtomicU64::new(0),
         sent: AtomicU64::new(0),
         seq: AtomicU64::new(0),
@@ -433,9 +433,7 @@ impl Writes {
 }
 
 /// One object's ranges to copy behind a submission, sharing a read-back buffer.
-pub(crate) struct Back {
-    /// Set when recorded so the same allocation can travel to the relay.
-    frame: u64,
+pub(super) struct Copy {
     rb: Arc<Readback>,
     /// Holds the card buffer until the copy has run.
     shadow: Arc<Shadow>,
@@ -448,10 +446,17 @@ pub(crate) struct Back {
     verify: Option<([u8; 32], u64, u64)>,
 }
 
-impl Back {
+impl Copy {
     fn bytes(&self) -> u64 {
         self.ranges.iter().map(|&(from, to)| (to - from) as u64).sum()
     }
+}
+
+/// A copy recorded behind a submission, landed once it has run.
+pub(crate) struct Back {
+    copy: Copy,
+    /// The frame it was sent in.
+    frame: u64,
 }
 
 /// The ranges of readback objects the lists of `runs` declared written
@@ -459,7 +464,7 @@ impl Back {
 /// read-back buffer per object; with the check,
 /// the compares asked for at reads of objects this submission does not
 /// write.
-pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Back> {
+pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> {
     if !ANY.load(Ordering::Acquire) {
         return Vec::new();
     }
@@ -493,8 +498,7 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Back> 
             add(NO_BUFFER, 1);
             continue;
         };
-        out.push(Back {
-            frame: 0,
+        out.push(Copy {
             rb,
             shadow,
             buffer,
@@ -518,45 +522,43 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Back> 
                 continue;
             };
             let len = rb.len;
-            out.push(Back {
-                frame: 0, rb, shadow, buffer, ranges: vec![(0, len)], verify: Some(v),
-            });
+            out.push(Copy { rb, shadow, buffer, ranges: vec![(0, len)], verify: Some(v) });
         }
     }
     out
 }
 
 /// Records `copies` on `list`, behind what the submission's shaders wrote.
-pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Back]) {
+pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Copy]) {
     if copies.is_empty() {
         return;
     }
-    // SAFETY: an open list; the card buffers and read-back buffers are live
-    // (the copies hold them); each range lies inside both (the read-back
-    // buffer has the object's size, the card buffer at least that).
-    unsafe {
-        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
+    crate::barriers::around_buffer_reads(list, copies.iter().map(|c| &c.shadow.buffer), || {
         for c in copies {
             for &(from, to) in &c.ranges {
-                list.CopyBufferRegion(&c.buffer, from as u64, &c.shadow.buffer, from as u64, (to - from) as u64);
+                // SAFETY: an open list; the card buffers and read-back buffers
+                // are live (the copies hold them); each range lies inside both
+                // (the read-back buffer has the object's size, the card buffer
+                // at least that).
+                unsafe { list.CopyBufferRegion(&c.buffer, from as u64, &c.shadow.buffer, from as u64, (to - from) as u64) };
             }
         }
-    }
+    });
 }
 
 /// The list holding `copies` could not be recorded.
-pub(super) fn not_recorded(copies: &[Back]) {
+pub(super) fn not_recorded(copies: &[Copy]) {
     add(NO_LIST, copies.len() as u64);
 }
 
 /// `copies` are recorded behind the submission `last` ends, sent in
 /// `frame`: they land with it ([`land`]).
-pub(super) fn recorded(last: &HostList, mut copies: Vec<Back>, frame: u64) {
+pub(super) fn recorded(last: &HostList, copies: Vec<Copy>, frame: u64) {
     if copies.is_empty() {
         return;
     }
-    for c in &mut copies {
-        c.frame = frame;
+    let mut backs = Vec::with_capacity(copies.len());
+    for c in copies {
         #[cfg(feature = "diagnostics")]
         let compare = c.verify.is_some();
         #[cfg(not(feature = "diagnostics"))]
@@ -568,10 +570,11 @@ pub(super) fn recorded(last: &HostList, mut copies: Vec<Back>, frame: u64) {
             add(COPIES, 1);
             add(COPY_BYTES, c.bytes());
             c.rb.sent.fetch_add(1, Relaxed);
-            c.rb.in_air.fetch_add(1, Ordering::Release);
+            c.rb.in_air.lock().unwrap_or_else(|e| e.into_inner()).push_back(frame);
         }
+        backs.push(Back { copy: c, frame });
     }
-    last.defer_readback_backs(copies);
+    last.defer_readback_backs(backs);
 }
 
 /// The hash of the object's title memory now; `None` if not readable.
@@ -591,18 +594,18 @@ fn title_hash(rb: &Readback) -> Option<[u8; 32]> {
 pub(crate) fn land(backs: Vec<Back>) {
     let _zone = larp_tracy::zone!("copies back: readback objects land");
     let frame = crate::frame::current();
-    let mut latency = super::Latency::default();
-    let mut landed = 0;
-    let mut bytes = 0;
-    for c in backs {
+    for back in backs {
+        let c = &back.copy;
         let rb = &c.rb;
         #[cfg(feature = "diagnostics")]
         if let Some(v) = c.verify {
-            verify(&c, v);
+            verify(c, v);
             continue;
         }
-        rb.in_air.fetch_sub(1, Ordering::AcqRel);
-        latency.record(frame, c.frame);
+        rb.in_air.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+        let waited = frame.saturating_sub(back.frame);
+        add(LATENCY_FRAMES, waited);
+        EVER[LATENCY_MOST].fetch_max(waited, Relaxed);
         let alive = rb.lock_alive();
         if !*alive {
             add(GONE, 1);
@@ -621,7 +624,6 @@ pub(crate) fn land(backs: Vec<Back>) {
         for &(from, to) in &c.ranges {
             let at = rb.start + from;
             let len = to - from;
-            bytes += len as u64;
             crate::watch::our_write(at, len, || {
                 // SAFETY: this interval lies in the mapped range and was copied by the GPU.
                 crate::host::write_mapped(at as *mut u8, unsafe { data.cast::<u8>().add(from) }, len);
@@ -639,18 +641,11 @@ pub(crate) fn land(backs: Vec<Back>) {
         // The whole object as the layer leaves it: what a lock's close and
         // the check compare title memory with.
         rb.finish_land(direct_hash.or_else(|| title_hash(rb)));
-        rb.landed_sent.store(c.frame + 1, Relaxed);
+        rb.landed_sent.store(back.frame + 1, Relaxed);
         #[cfg(feature = "diagnostics")]
         rb.landings.fetch_add(1, Relaxed);
-        landed += 1;
-    }
-    if landed != 0 {
-        add(LANDED, landed);
-        add(LANDED_BYTES, bytes);
-    }
-    if latency.most != 0 {
-        add(LATENCY_FRAMES, latency.total);
-        EVER[LATENCY_MOST].fetch_max(latency.most, Relaxed);
+        add(LANDED, 1);
+        add(LANDED_BYTES, c.bytes());
     }
 }
 
@@ -678,24 +673,24 @@ pub(crate) fn locked(rb: &Readback, read: bool) {
         });
         return;
     }
-    let in_air = rb.in_air.load(Ordering::Acquire) != 0;
+    let in_air = rb.in_air.lock().unwrap_or_else(|e| e.into_inner()).front().copied();
     let landed = rb.landed_sent.load(Relaxed);
     let frame = crate::frame::current();
     let found = match (landed, in_air) {
-        (0, false) => {
+        (0, None) => {
             add(READ_NEVER, 1);
             3
         }
-        (0, true) => {
+        (0, Some(_)) => {
             add(READ_NOTHING, 1);
             2
         }
-        (_, true) => {
+        (_, Some(_)) => {
             let age = frame.saturating_sub(landed - 1).clamp(1, 3);
             add(READ_IN_AIR + age as usize - 1, 1);
             1
         }
-        (_, false) => {
+        (_, None) => {
             add(READ_CURRENT, 1);
             0
         }
@@ -703,7 +698,7 @@ pub(crate) fn locked(rb: &Readback, read: bool) {
     #[cfg(feature = "diagnostics")]
     {
         rb.reads[found].fetch_add(1, Relaxed);
-        check(rb, !in_air, frame);
+        check(rb, in_air.is_none(), frame);
     }
     #[cfg(not(feature = "diagnostics"))]
     let _ = found;
@@ -729,7 +724,7 @@ pub(crate) fn closing(rb: &Readback) {
     add(CPU_WRITE_BYTES, rb.len as u64);
     #[cfg(feature = "diagnostics")]
     rb.cpu_writes.fetch_add(1, Relaxed);
-    if rb.in_air.load(Ordering::Acquire) != 0 {
+    if !rb.in_air.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
         add(CPU_WRITES_IN_AIR, 1);
     }
     if !crate::shadow::readback_written(rb.start as u64) {
@@ -784,7 +779,7 @@ fn check(rb: &Readback, nothing_in_air: bool, frame: u64) {
 /// A copy that only compares: the card's bytes, unchanged by any landing,
 /// upload or copy sent since the read, against title memory's hash then.
 #[cfg(feature = "diagnostics")]
-fn verify(copy: &Back, (hash, seq, sent): ([u8; 32], u64, u64)) {
+fn verify(copy: &Copy, (hash, seq, sent): ([u8; 32], u64, u64)) {
     let rb = &copy.rb;
     if !*rb.lock_alive() || rb.seq.load(Ordering::Acquire) != seq || rb.sent.load(Relaxed) != sent {
         add(VERIFY_SKIPPED, 1);

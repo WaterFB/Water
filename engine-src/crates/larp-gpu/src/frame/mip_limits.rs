@@ -35,8 +35,7 @@ pub(super) fn frame() {
     }
     // Serialize origin samples and live cap changes with the pacing clock.
     let mut clock = super::clock();
-    // Tequila keeps one clock per event kind, all on the same interval.
-    let target = clock.timer.as_ref().map_or(Duration::ZERO, |c| c[0].interval);
+    let target = clock.timer.as_ref().map_or(Duration::ZERO, |c| c.interval);
     let quarters = sample(
         &mut clock.mip_sample,
         Instant::now(),

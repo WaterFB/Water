@@ -46,9 +46,9 @@ pub(super) fn unpack(archive_file: File, rollback: Option<&str>) -> Result<Packa
             rel.display()
         );
         remaining -= bytes.len() as u64;
-        if rel == Path::new("vodka.exe")
+        if rel == Path::new("water.exe")
             || rel == Path::new("larp.exe")
-            || rel == Path::new("vodka-launcher.exe")
+            || rel == Path::new("water-launcher.exe")
         {
             ensure!(
                 !bytes.is_empty(),
@@ -56,10 +56,10 @@ pub(super) fn unpack(archive_file: File, rollback: Option<&str>) -> Result<Packa
                 rel.display()
             );
         }
-        if rel == Path::new("vodka-launcher.exe") {
+        if rel == Path::new("water-launcher.exe") {
             launcher_bytes = Some(bytes);
         } else {
-            if rel == Path::new("vodka.exe") {
+            if rel == Path::new("water.exe") {
                 installed_vodka_exe = true;
             }
             entries.push((rel, bytes));
@@ -75,13 +75,13 @@ pub(super) fn unpack(archive_file: File, rollback: Option<&str>) -> Result<Packa
     );
     ensure!(
         !installed_vodka_exe || launcher_bytes.is_some(),
-        "Downloaded VODKA release is missing vodka-launcher.exe"
+        "Downloaded Water release is missing water-launcher.exe"
     );
 
-    // Replace vodka.exe first so if an external game process holds a lock we abort cleanly
+    // Replace water.exe first so if an external game process holds a lock we abort cleanly
     // before touching shader-replace/ or the launcher executable.
     let core = if installed_vodka_exe {
-        "vodka.exe"
+        "water.exe"
     } else {
         "larp.exe"
     };
@@ -90,7 +90,7 @@ pub(super) fn unpack(archive_file: File, rollback: Option<&str>) -> Result<Packa
     if let Some(tag) = rollback {
         ensure!(
             installed_vodka_exe && !paths.contains("larp.exe"),
-            "This release predates paired VODKA builds"
+            "This release predates paired Water builds"
         );
         let launcher = launcher_bytes
             .as_deref()
@@ -297,7 +297,7 @@ impl<'a> Journal<'a> {
             let path = append_suffix(dest, ".old");
             ensure!(
                 metadata(&path)?.is_none(),
-                "A launcher backup already exists at {}. Close all VODKA windows, wait for the old launcher to exit, then reopen VODKA and retry.",
+                "A launcher backup already exists at {}. Close all Water windows, wait for the old launcher to exit, then reopen Water and retry.",
                 path.display()
             );
             path
@@ -406,29 +406,29 @@ impl<'a> Journal<'a> {
     }
 }
 
-// Older packages always install vodka.exe. With a custom runner name they
+// Older packages always install water.exe. With a custom runner name they
 // would leave the configured runtime unchanged and downgrade only the launcher.
 // Read the saved path without Config::load, which may migrate and rewrite it.
 pub(super) fn rollback_root(base: &Path, current: &Path, selected: &Path) -> Result<PathBuf> {
     let core = if selected.as_os_str().is_empty() {
-        current.with_file_name("vodka.exe")
+        current.with_file_name("water.exe")
     } else {
         selected.to_owned()
     };
     ensure!(
         core.file_name()
-            .is_some_and(|n| n.eq_ignore_ascii_case("vodka.exe")),
-        "Select the VODKA executable (vodka.exe)"
+            .is_some_and(|n| n.eq_ignore_ascii_case("water.exe")),
+        "Select the Water executable (water.exe)"
     );
     crate::config::validate_path("larpExe", &core)?;
-    let file = base.join("launcher-config.json");
+    let file = base.join("water-config.json");
     let saved = if file.try_exists()? {
         let bytes = fs::read(&file)?;
         // Earlier launchers read the raw JSON. A BOM makes them fall back
         // to first-run paths, potentially selecting the wrong game saves.
         ensure!(
             !bytes.starts_with(b"\xef\xbb\xbf"),
-            "Older launchers cannot read this configuration. Change and save a launcher setting, reopen VODKA, then retry the rollback."
+            "Older launchers cannot read this configuration. Change and save a launcher setting, reopen Water, then retry the rollback."
         );
         let cfg: Config = serde_json::from_slice(&bytes)
             .with_context(|| format!("Reading {}", file.display()))?;
@@ -439,15 +439,15 @@ pub(super) fn rollback_root(base: &Path, current: &Path, selected: &Path) -> Res
     // With no saved path only the adjacent runner is implied. In particular,
     // losing a previously verified external selection must cancel the install.
     let expected = if saved.as_os_str().is_empty() {
-        current.with_file_name("vodka.exe")
+        current.with_file_name("water.exe")
     } else {
         saved
     };
     ensure!(
         expected.is_absolute() && expected.canonicalize().ok() == Some(core.canonicalize()?),
-        "The VODKA path changed. Reopen the launcher before rolling back."
+        "The Water path changed. Reopen the launcher before rolling back."
     );
-    Ok(core.parent().context("Missing VODKA directory")?.to_owned())
+    Ok(core.parent().context("Missing Water directory")?.to_owned())
 }
 
 pub(super) fn apply(
@@ -472,7 +472,7 @@ pub(super) fn apply(
             let dest = root.join(rel);
             staged.push((stage(&dest, bytes)?, dest, bytes));
         }
-        let canonical = root.join("vodka-launcher.exe");
+        let canonical = root.join("water-launcher.exe");
         let mut launchers = Vec::new();
         let mut target = current;
         if let (Some(current), Some(bytes)) = (current, &package.launcher) {
@@ -510,7 +510,7 @@ mod tests {
     fn package() -> Package {
         Package {
             entries: vec![
-                ("vodka.exe".into(), b"new core".to_vec()),
+                ("water.exe".into(), b"new core".to_vec()),
                 ("scripts/get-runtimes.ps1".into(), b"new script".to_vec()),
                 (
                     "shader-replace/0123456789abcdef.pixel.dxil".into(),
@@ -526,9 +526,9 @@ mod tests {
     fn rollback_targets_the_configured_core_without_migrating_settings() {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path();
-        let current = base.join("vodka-launcher.exe");
-        let sibling = base.join("vodka.exe");
-        let chosen = base.join("separate/vodka.exe");
+        let current = base.join("water-launcher.exe");
+        let sibling = base.join("water.exe");
+        let chosen = base.join("separate/water.exe");
         let other = base.join("game.exe");
         fs::create_dir(base.join("separate")).unwrap();
         for path in [&sibling, &chosen, &other] {
@@ -536,8 +536,8 @@ mod tests {
         }
         assert_eq!(rollback_root(base, &current, Path::new("")).unwrap(), base);
         assert!(rollback_root(base, &current, &other).is_err());
-        assert!(rollback_root(base, &current, Path::new("vodka.exe")).is_err());
-        let file = base.join("launcher-config.json");
+        assert!(rollback_root(base, &current, Path::new("water.exe")).is_err());
+        let file = base.join("water-config.json");
         let mut before = b"\xef\xbb\xbf".to_vec();
         serde_json::to_writer(
             &mut before,
@@ -548,7 +548,7 @@ mod tests {
         .unwrap();
         fs::write(&file, &before).unwrap();
         let err = rollback_root(base, &current, &chosen).unwrap_err();
-        assert!(err.to_string().contains("reopen VODKA"));
+        assert!(err.to_string().contains("reopen Water"));
         assert_eq!(fs::read(&file).unwrap(), before);
         let before = &before[3..];
         fs::write(&file, before).unwrap();
@@ -594,8 +594,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let current = root.join("portable.exe");
-        let canonical = root.join("vodka-launcher.exe");
-        let core = root.join("vodka.exe");
+        let canonical = root.join("water-launcher.exe");
+        let core = root.join("water.exe");
         let shaders = root.join("shader-replace");
         fs::write(&current, b"portable").unwrap();
         fs::write(&canonical, b"installed").unwrap();
@@ -609,14 +609,14 @@ mod tests {
         assert!(error.to_string().contains("Not a directory"));
         assert_eq!(fs::read(&shaders).unwrap(), b"obstruction");
         fs::remove_file(&shaders).unwrap();
-        assert!(attempt().unwrap_err().to_string().contains("vodka.exe"));
+        assert!(attempt().unwrap_err().to_string().contains("water.exe"));
         assert_eq!(fs::read(&core).unwrap(), b"original");
         drop(locked);
 
         let locked = deny_rename(&canonical);
         for _ in 0..2 {
             let err = attempt().unwrap_err();
-            assert!(err.to_string().contains("vodka-launcher.exe"));
+            assert!(err.to_string().contains("water-launcher.exe"));
             assert_eq!(fs::read(&core).unwrap(), b"original");
             assert_eq!(fs::read(&canonical).unwrap(), b"installed");
             assert_eq!(fs::read(&current).unwrap(), b"portable");
@@ -636,7 +636,7 @@ mod tests {
     #[test]
     fn missing_staged_file_after_backup_restores_the_original() {
         let dir = tempfile::tempdir().unwrap();
-        let dest = dir.path().join("vodka.exe");
+        let dest = dir.path().join("water.exe");
         fs::write(&dest, b"original").unwrap();
         let mut journal = Journal {
             backups: tempfile::tempdir_in(dir.path()).unwrap(),
@@ -674,7 +674,7 @@ mod tests {
     fn failed_launch_preserves_files_replaced_by_another_process() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        let current = root.join("vodka-launcher.exe");
+        let current = root.join("water-launcher.exe");
         let script = root.join("scripts/get-runtimes.ps1");
         let shader = root.join("shader-replace/0123456789abcdef.pixel.dxil");
         fs::write(&current, b"original launcher").unwrap();
@@ -717,10 +717,10 @@ mod tests {
     fn rollback_accepts_an_already_removed_new_file() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        let current = root.join("vodka-launcher.exe");
+        let current = root.join("water-launcher.exe");
         fs::write(&current, b"old").unwrap();
         let err = apply(package(), root, Some(&current), |_| {
-            fs::remove_file(root.join("vodka.exe"))?;
+            fs::remove_file(root.join("water.exe"))?;
             bail!("launch failed")
         })
         .unwrap_err();
@@ -742,11 +742,11 @@ mod tests {
     fn check_blocked_restore(separate: bool, lock_original: bool) {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        let core = root.join("vodka.exe");
+        let core = root.join("water.exe");
         let portable = tempfile::tempdir().unwrap();
         let launcher_dir = if separate { portable.path() } else { root };
-        let current = launcher_dir.join("vodka-launcher.exe");
-        let previous = b"MZ...VODKA-BUILD-ID:123456789abc-20261212000000;launcher-config.json";
+        let current = launcher_dir.join("water-launcher.exe");
+        let previous = b"MZ...VODKA-BUILD-ID:123456789abc-20261212000000;water-config.json";
         fs::write(&current, previous).unwrap();
         fs::write(&core, b"original").unwrap();
         let mut locks = None;
@@ -791,9 +791,9 @@ mod tests {
             let current = root.join("renamed.exe");
             let old = append_suffix(&current, ".old");
             let original = [
-                "vodka.exe",
+                "water.exe",
                 "renamed.exe",
-                "vodka-launcher.exe",
+                "water-launcher.exe",
                 "shader-replace/adc5c689b0552cc2.mesh.dxil",
                 "mods/sample.dll",
                 "cache/file",
@@ -819,7 +819,7 @@ mod tests {
             assert_eq!(old.exists(), blocked);
             if blocked {
                 assert_eq!(fs::read(&old).unwrap(), b"previous");
-                assert!(error.unwrap_err().to_string().contains("reopen VODKA"));
+                assert!(error.unwrap_err().to_string().contains("reopen Water"));
             }
             for name in original {
                 assert_eq!(fs::read(root.join(name)).unwrap(), name.as_bytes());
@@ -837,7 +837,7 @@ mod tests {
     fn successful_install_preserves_unrelated_shader_and_user_state() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        let current = root.join("vodka-launcher.exe");
+        let current = root.join("water-launcher.exe");
         fs::write(&current, b"old launcher").unwrap();
         let custom = [
             "shader-replace/1111222233334444.pixel.dxil",
@@ -845,7 +845,7 @@ mod tests {
             "larp.exe",
             "mods/vise.dll",
             "cache/test",
-            "launcher-config.json",
+            "water-config.json",
             "saves/slot",
         ];
         for name in custom {
@@ -886,11 +886,11 @@ mod tests {
         // Keep the fixture hermetic: validate the launch target, never run it.
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        let current = root.join("vodka-launcher.exe");
-        let core = root.join("vodka.exe");
+        let current = root.join("water-launcher.exe");
+        let core = root.join("water.exe");
         fs::write(&current, b"previous launcher").unwrap();
         fs::write(&core, b"previous runtime").unwrap();
-        let config = root.join("launcher-config.json");
+        let config = root.join("water-config.json");
         fs::write(&config, b"preserve me").unwrap();
         apply(package, root, Some(&current), |target| {
             ensure!(target == current, "Wrong restart path");

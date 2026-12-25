@@ -59,28 +59,22 @@ use std::sync::atomic::{AtomicU64, Ordering::Acquire, Ordering::Relaxed, Orderin
 /// size from address 0.
 const SPAN: usize = 64 << 10;
 
-/// CPU-mapped card memory for the fed heap (`LARP_HEAP_DIRECT`; adapted from
-/// VGLALALA/vodka-rdna#79, @ddxsuperman). Off by default in the Water port
-/// build (Trial 27): the parallel `written_sharded` copy path measured better
-/// on this 6C/12T CPU-bound city run. `LARP_HEAP_DIRECT=1|on|true|yes|auto`
-/// writes announcements in place. Without GPU upload heaps the heap is fed
-/// through the copy queue whatever this says ([`mapped_heap_allowed`]). Read
-/// once.
+/// Opt-in CPU-mapped card memory (`LARP_HEAP_DIRECT=1|on|true|auto`;
+/// adapted from VGLALALA/vodka-rdna#79, @ddxsuperman). Defaults off because
+/// the parallel `written_sharded` path measured higher mean/1%-low FPS and
+/// lower P95/P99 latency on 6C/12T CPU-bound city runs. Read once.
 pub(crate) fn wanted() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| requested(std::env::var("LARP_HEAP_DIRECT").ok().as_deref()))
 }
 
-/// On only if `value` turns it on (`1`, `on`, `true`, `yes`, `auto`; any
-/// case). Unset or any other word: off.
 fn requested(value: Option<&str>) -> bool {
     value.is_some_and(|v| {
         let v = v.trim();
         v == "1"
+            || v.eq_ignore_ascii_case("auto")
             || v.eq_ignore_ascii_case("on")
             || v.eq_ignore_ascii_case("true")
-            || v.eq_ignore_ascii_case("yes")
-            || v.eq_ignore_ascii_case("auto")
     })
 }
 
@@ -180,74 +174,6 @@ impl Marks {
             }
         }
     }
-}
-
-/// The stripes of the announcements captured in the feed's scratch and not
-/// yet flushed into queued copies (`Feed::pending_small`), one bit each.
-/// Under the feed's lock.
-///
-/// A pending scratch write has no `COPY` mark until its flush queues it
-/// ([`queued`]). Before this, every in-place candidate flushed the whole
-/// scratch first just to mark it, so the scratch was cut into one copy per
-/// candidate and nothing in it merged (C-O12: 1,633 copies a frame, 4.8
-/// sends). With the stripes held here, a candidate in a held stripe is
-/// queued behind the scratch, exactly as the flush's `PENDING` mark would
-/// have decided, and a candidate in no held stripe is written in place
-/// with the scratch left whole, since it touches none of its bytes. The
-/// scratch is flushed once, at the drain (or at its cap), and its touching
-/// and overlapping writes go up as one copy. Same 64 KiB stripes as the
-/// marks; nothing here is finer than them.
-pub(super) struct Held {
-    words: Vec<u64>,
-    /// Words `[lo, hi)` that may have bits set: a clear touches only these.
-    lo: usize,
-    hi: usize,
-}
-
-impl Held {
-    pub(super) const fn new() -> Held {
-        Held { words: Vec::new(), lo: usize::MAX, hi: 0 }
-    }
-
-    /// Heap offsets `[from, to)` (`from < to`) are in the scratch.
-    pub(super) fn hold(&mut self, from: usize, to: usize) {
-        let stripes = stripes_of(from, to);
-        let (first, last) = (*stripes.start() / 64, *stripes.end() / 64);
-        if self.words.len() <= last {
-            self.words.resize(last + 1, 0);
-        }
-        for s in stripes {
-            self.words[s / 64] |= 1 << (s % 64);
-        }
-        self.lo = self.lo.min(first);
-        self.hi = self.hi.max(last + 1);
-    }
-
-    /// Whether heap offsets `[from, to)` (`from < to`) share a stripe with
-    /// the scratch.
-    pub(super) fn holds(&self, from: usize, to: usize) -> bool {
-        if self.lo >= self.hi {
-            return false;
-        }
-        stripes_of(from, to).any(|s| self.words.get(s / 64).is_some_and(|w| w & (1 << (s % 64)) != 0))
-    }
-
-    /// The scratch is empty.
-    pub(super) fn clear(&mut self) {
-        if self.lo < self.hi {
-            self.words[self.lo..self.hi].fill(0);
-        }
-        self.lo = usize::MAX;
-        self.hi = 0;
-    }
-}
-
-/// An in-place candidate `[from, to)` queued behind the feed's scratch
-/// ([`Held`]): counted as a pending copy into its stripe, as the flush's
-/// mark would have counted it.
-pub(super) fn held_back(from: usize, to: usize) {
-    COUNTS[2].fetch_add(1, Relaxed);
-    COUNTS[3].fetch_add((to - from) as u64, Relaxed);
 }
 
 static MARKS: OnceLock<Marks> = OnceLock::new();
@@ -417,19 +343,13 @@ pub(super) fn write_order() -> std::sync::MutexGuard<'static, ()> {
     WRITE_ORDER.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// `wait_written`'s busy budget before it falls back to 1 ms sleeps.
-const WAIT_SPINS: u32 = 256;
-const WAIT_YIELDS: u32 = 16;
-
 /// Waits until the writes in place of `epoch` (decided before its cut) have
 /// their bytes in the card buffer: a short spin, then yields, then 1 ms sleep
 /// backoff to avoid Windows priority-inversion starvation. The feed's lock is
-/// not held. The spin and yield budgets stay short (a write in place is a
-/// small memcpy) so a submit cut does not burn a P-core while a preempted
-/// writer waits to get back on a core.
+/// not held.
 pub(super) fn wait_written(epoch: u64) {
     let writing = &WRITING[(epoch & 1) as usize];
-    for _ in 0..WAIT_SPINS {
+    for _ in 0..2_000 {
         if writing.load(Acquire) == 0 {
             return;
         }
@@ -437,7 +357,7 @@ pub(super) fn wait_written(epoch: u64) {
     }
     let mut yields = 0u32;
     while writing.load(Acquire) != 0 {
-        if yields < WAIT_YIELDS {
+        if yields < 256 {
             yields += 1;
             std::thread::yield_now();
         } else {
@@ -469,121 +389,7 @@ pub(super) fn line(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Held, Marks, PENDING, SPAN, Verdict, mapped_heap_allowed, may_write};
-
-    #[test]
-    fn held_stripes_cover_every_stripe_a_scratch_write_touches() {
-        let mut held = Held::new();
-        assert!(!held.holds(0, 1), "empty holds nothing");
-        held.hold(SPAN - 8, SPAN + 8);
-        assert!(held.holds(0, 1) && held.holds(SPAN, SPAN + 1) && held.holds(2 * SPAN - 1, 2 * SPAN));
-        assert!(!held.holds(2 * SPAN, 2 * SPAN + 4), "the next stripe is free");
-        // Past 64 stripes (a second word), and a range over the word's edge.
-        held.hold(64 * SPAN - 1, 64 * SPAN + 1);
-        assert!(held.holds(63 * SPAN, 63 * SPAN + 1) && held.holds(64 * SPAN + 9, 64 * SPAN + 10));
-        assert!(!held.holds(65 * SPAN, 65 * SPAN + 1));
-        // Far past anything held: no word there, not held.
-        assert!(!held.holds(1000 * SPAN, 1000 * SPAN + 1));
-        // A candidate over several stripes is held by any of them.
-        assert!(held.holds(10 * SPAN, 64 * SPAN));
-        held.clear();
-        for s in [0, 1, 63, 64, 65, 1000] {
-            assert!(!held.holds(s * SPAN, s * SPAN + 1), "cleared stripe {s}");
-        }
-        // Reusable after a clear.
-        held.hold(3 * SPAN, 3 * SPAN + 1);
-        assert!(held.holds(3 * SPAN, 3 * SPAN + 1) && !held.holds(0, 1));
-    }
-
-    /// Two feeds over the same announcements, sends and finishes: the one
-    /// before C-O12 flushed its scratch (marking every write in it queued)
-    /// before testing an in-place candidate; the other holds the scratch's
-    /// stripes ([`Held`]) and flushes it at the send alone. Every decision,
-    /// in place or queued, is the same, and so are the marks at each send;
-    /// the second cuts its scratch into far fewer flushes.
-    #[test]
-    fn holding_the_scratch_decides_as_flushing_it_before_every_candidate_did() {
-        let heap = 6 * SPAN;
-        let (old, new) = (Marks::new(heap), Marks::new(heap));
-        old.sent([(0, heap as u64)].into_iter(), 0);
-        new.sent([(0, heap as u64)].into_iter(), 0);
-        let mut held = Held::new();
-        let (mut old_pending, mut old_queued, mut new_pending) = (Vec::new(), Vec::new(), Vec::new());
-        let (mut old_flushes, mut new_flushes, mut in_place, mut queued) = (0u32, 0u32, 0u32, 0u32);
-        let (mut cut, mut finished) = (0u64, 0u64);
-        let mut x = 0x9E37_79B9_7F4A_7C15u64;
-        for _ in 0..50_000 {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            match x % 32 {
-                // A send: the scratch flushed, every queued copy taken by the cut.
-                0 => {
-                    cut += 1;
-                    for &(a, b) in &old_pending {
-                        old.queued(a, b);
-                    }
-                    old_flushes += u32::from(!old_pending.is_empty());
-                    old_queued.append(&mut old_pending);
-                    old.sent(old_queued.iter().map(|&(a, b)| (a as u64, (b - a) as u64)), cut);
-                    for &(a, b) in &new_pending {
-                        new.queued(a, b);
-                    }
-                    new_flushes += u32::from(!new_pending.is_empty());
-                    new.sent(new_pending.iter().map(|&(a, b)| (a as u64, (b - a) as u64)), cut);
-                    old_queued.clear();
-                    new_pending.clear();
-                    held.clear();
-                    for s in 0..old.copy.len() {
-                        assert_eq!(old.copy[s].load(std::sync::atomic::Ordering::Relaxed), new.copy[s].load(std::sync::atomic::Ordering::Relaxed));
-                        assert_eq!(old.direct[s].load(std::sync::atomic::Ordering::Relaxed), new.direct[s].load(std::sync::atomic::Ordering::Relaxed));
-                    }
-                }
-                1 | 2 => finished = cut,
-                3 => finished = finished.max(cut.saturating_sub(1)),
-                _ => {
-                    let len = 1 + (x >> 8) as usize % 4096;
-                    let a = (x >> 24) as usize % (heap - len);
-                    let b = a + len;
-                    // Before: a candidate failing the test with a scratch is
-                    // queued; otherwise the scratch is flushed, then tested.
-                    let old_in_place = if !old_pending.is_empty() && old.check(a, b, finished, cut) != Verdict::InPlace {
-                        false
-                    } else {
-                        if !old_pending.is_empty() {
-                            for &(p, q) in &old_pending {
-                                old.queued(p, q);
-                            }
-                            old_flushes += 1;
-                            old_queued.append(&mut old_pending);
-                        }
-                        old.check(a, b, finished, cut) == Verdict::InPlace
-                    };
-                    if old_in_place {
-                        old.wrote(a, b, cut);
-                    } else {
-                        old_pending.push((a, b));
-                    }
-                    // Now: a held stripe queues it; else the same test.
-                    let new_in_place = !held.holds(a, b) && new.check(a, b, finished, cut) == Verdict::InPlace;
-                    if new_in_place {
-                        new.wrote(a, b, cut);
-                    } else {
-                        new_pending.push((a, b));
-                        held.hold(a, b);
-                    }
-                    assert_eq!(old_in_place, new_in_place, "announcement [{a:#x}, {b:#x}) at cut {cut}, finished {finished}");
-                    if new_in_place {
-                        in_place += 1;
-                    } else {
-                        queued += 1;
-                    }
-                }
-            }
-        }
-        assert!(in_place > 1000 && queued > 1000, "both outcomes exercised: {in_place} in place, {queued} queued");
-        assert!(new_flushes * 2 < old_flushes, "flushes: {new_flushes} now, {old_flushes} before");
-    }
+    use super::{Marks, PENDING, SPAN, Verdict, mapped_heap_allowed, may_write};
 
     #[test]
     fn extending_a_staged_copy_marks_the_next_stripe_until_completion() {
@@ -712,20 +518,14 @@ mod tests {
     }
 
     #[test]
-    fn direct_is_off_by_default_and_takes_its_opt_in() {
-        assert!(!super::requested(None), "unset: off");
-        for value in ["auto", "1", "on", " TRUE ", "yes"] {
+    fn direct_is_opt_in_by_default() {
+        assert!(!super::requested(None));
+        for value in ["auto", "1", "on", " TRUE "] {
             assert!(super::requested(Some(value)), "{value}");
         }
-        for value in ["0", "off", " false ", "OFF", "no", " No ", "maybe"] {
+        for value in ["0", "off", " false ", "OFF", "unknown"] {
             assert!(!super::requested(Some(value)), "{value}");
         }
-    }
-
-    #[test]
-    fn direct_switch_follows_its_variable() {
-        let asked = std::env::var("LARP_HEAP_DIRECT").ok();
-        assert_eq!(super::wanted(), super::requested(asked.as_deref()));
     }
 
     #[test]

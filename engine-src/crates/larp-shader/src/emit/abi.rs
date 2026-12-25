@@ -24,29 +24,6 @@ use std::sync::OnceLock;
 
 use crate::ir::Block;
 
-/// `LARP_COMPACT_TABLES` (on by default): three or more promoted table SRVs
-/// on consecutive registers share one table (one root DWORD) instead of a
-/// table each. Only promoted tables are touched, so with table promotion
-/// off (Tequila's default) nothing changes. From the Tequila 0.2.0 waves
-/// branch (nerofrizzy, 86cb4e1, GPL-3.0); its root-budget trim is not taken.
-pub(crate) fn compact_bundle(views: &[(u8, u8, u32, u8)], existing: u8, allow_raw: bool) -> u8 {
-    static COMPACT: OnceLock<bool> = OnceLock::new();
-    let views = if allow_raw {
-        views
-    } else {
-        &views[views.partition_point(|view| view.3 == 11)..]
-    };
-    if (3..=MOST_BUNDLED).contains(&views.len())
-        && bundle_mode() != Bundle::Off
-        && *COMPACT.get_or_init(|| super::lower::env_switch_on("LARP_COMPACT_TABLES"))
-        && usize::from(views.last().unwrap().0) + 1 == usize::from(views[0].0) + views.len()
-    {
-        existing.max(views.len() as u8)
-    } else {
-        existing
-    }
-}
-
 /// What one use inside a loop counts for, per loop level: a binding read in
 /// an inner loop is read that much more often than one read once.
 pub(crate) const LOOP_BOOST: u64 = 8;
@@ -166,7 +143,7 @@ impl Plan {
 pub(crate) fn stage_weight(stage: crate::native::HwStage, kind: Kind) -> u64 {
     use crate::native::HwStage::*;
     match (stage, kind) {
-        (Ps, Kind::View { shape: 1..=7, .. }) => 6,
+        (Ps, Kind::View { shape: 1..=7 | 9, .. }) => 6,
         (Ms, Kind::ConstRaw { .. } | Kind::Raw) => 6,
         (Cs, Kind::Raw | Kind::Uav { .. }) => 5,
         (_, Kind::Samplers { .. }) => 2,
@@ -227,8 +204,8 @@ pub(crate) fn plan<'a>(candidates: &'a [Candidate], limits: Limits) -> Plan {
     let mut bundle_raw = false;
     let mut uav_table_reserved = false;
     // In `Bundle::Overflow`, non-view bindings (root CBVs, root SRVs, UAV table,
-    // sampler tables) cannot share the SRV bundle, whereas texture views — and
-    // if still short, raw table SRVs — can share one 1-DWORD SRV descriptor
+    // sampler tables) cannot share the SRV bundle, whereas texture views and
+    // raw table SRVs (if needed) can share one 1-DWORD SRV descriptor
     // table (`t0..`, space2) at zero extra shader cost. Reclaim lowest-weight
     // individual view tables first, then fold raw tables into the same bundle.
     let reclaim = |need: u32,
@@ -601,17 +578,6 @@ mod tests {
 
     fn view(n: u32, weight: u64) -> Candidate {
         cand((0, n), Kind::View { shape: 2, props1: 0x409 }, weight)
-    }
-
-    #[test]
-    fn compact_tables_keep_sparse_registers_separate() {
-        let mut views = [(0, 0, 10, 11), (1, 2, 3, 2), (2, 2, 4, 7)];
-        if bundle_mode() != Bundle::Off && super::super::lower::env_switch_on("LARP_COMPACT_TABLES") {
-            assert_eq!(compact_bundle(&views, 0, true), 3);
-            assert_eq!(compact_bundle(&views, 0, false), 0);
-        }
-        views[2].0 = 4;
-        assert_eq!(compact_bundle(&views, 2, true), 2);
     }
 
     fn limits(budget: u32, bundle: Bundle) -> Limits {

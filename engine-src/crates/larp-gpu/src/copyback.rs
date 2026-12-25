@@ -41,10 +41,10 @@
 //! title memory with what the layer last left there: a CPU write (the vfx
 //! triangle collection's seed) goes up whole to the card.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 #[cfg(feature = "diagnostics")]
 use std::sync::Mutex;
-use std::sync::{Arc, OnceLock};
 
 use crate::host::{Host, HostList, SubmissionTail};
 use crate::resource::HostTexture;
@@ -68,105 +68,7 @@ pub(crate) fn writes(state: u32) -> bool {
 
 /// A copy into a texture's readback buffer recorded behind a submission,
 /// sent in that frame: counted once the submission has run ([`ran`]).
-pub(crate) struct Back {
-    buffer: Arc<buffers::Kept>,
-    // An owed first copy need not be referenced by any title list.
-    _source: Arc<HostTexture>,
-    frame: u64,
-}
-
-// ----- Inline copies back (`LARP_COPYBACK_INLINE`) -----
-//
-// Ported in spirit from larp-more-better v0.6.3's tail recording
-// (`crate::host` `SubmissionTail`, GPL-3.0-or-later): the copies back of a
-// submission go at the tail of the submission's last title list while its
-// native recording is still open, instead of in a list of their own behind
-// it (`HostList::open_behind`, one more list, and for a list that ends at a
-// value write one more `ExecuteCommandLists` and signal, a bubble on the
-// card each).
-
-/// `LARP_COPYBACK_INLINE` (default on; `0` / `off` turns it off): a
-/// submission whose last sent title list is still parked open
-/// (`LARP_DEFER_CLOSE`) but cannot take the submission's maintenance (it
-/// ends at a bottom-of-pipe value write, so its fence mark follows it) keeps
-/// that list open for the copies back and the card compare, which are
-/// recorded at its tail when nothing else was put behind it. Off: such a
-/// submission's copies back go in a list of their own ([`HostList::open_behind`]).
-pub(crate) fn inline() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    crate::perf_flags::env_bool(&ON, "LARP_COPYBACK_INLINE", "copies back at the tail of the last open title list")
-}
-
-/// Whether a title list just put in a submission may be kept open for the
-/// submission's copies back ([`inline`] on, `on`): it was sent (`sent`), it
-/// occurs once in the submission (`unique`, else its tail would run at its
-/// first place too), it is not timed list by list (`separate`), and its
-/// native recording is still open on its own allocator (`parked`; a closed
-/// list cannot be appended to). Same queue and same allocator hold by
-/// construction: the list is one of the submission's runs, and appending
-/// records on the lease the list already has.
-pub(crate) fn may_take_inline(on: bool, sent: bool, unique: bool, separate: bool, parked: bool) -> bool {
-    on && sent && unique && !separate && parked
-}
-
-/// Whether a list kept by [`may_take_inline`] at place `at` (the length of
-/// the submission's lists just after it) is still the end of the
-/// submission when the copies back are recorded: no list went behind it
-/// (`lists`), no maintenance is waiting to be recorded behind it
-/// (`prelude_pending`), and no other tail was opened (`tail_open`).
-/// Otherwise the copies back go where they went before and the list closes.
-pub(crate) fn inline_still_last(at: usize, lists: usize, prelude_pending: bool, tail_open: bool) -> bool {
-    !tail_open && !prelude_pending && at == lists
-}
-
-/// Whether the maintenance waiting to be recorded behind a list kept by
-/// [`may_take_inline`] at place `at` goes at that list's tail
-/// (`prelude_pending`: the preludes and folded barriers of later runs that
-/// sent no list), so that it no longer keeps the copies back out of it
-/// ([`inline_still_last`]): the list is still the end of the submission
-/// (`lists`), and no title list was left open to take the maintenance
-/// (`title_tail`). Recording it there is what a title tail does with it
-/// (`can_append_prelude` in `crate::host`): same queue, same order, behind
-/// the list's own commands. Of the list's value write only the fence mark it
-/// counts from moves, to the submission's last signal, as it does for the
-/// copies back.
-#[allow(dead_code)]
-pub(crate) fn absorbs_trailing(title_tail: bool, prelude_pending: bool, at: usize, lists: usize) -> bool {
-    !title_tail && prelude_pending && at == lists
-}
-
-/// Where a submission's copies back were recorded: at the tail of a title
-/// list, in a trailing maintenance list it shares, in a list of their own.
-const TAIL_TITLE: usize = 0;
-const TAIL_PRELUDE: usize = 1;
-const TAIL_OWN: usize = 2;
-/// Of [`TAIL_TITLE`], those kept open by [`inline`] alone.
-const TAIL_INLINE: usize = 3;
-/// Lists kept open by [`inline`] that took the trailing maintenance too
-/// ([`absorbs_trailing`]).
-const TAIL_ABSORBED: usize = 4;
-const TAIL_KINDS: usize = 5;
-static TAILS: [AtomicU64; TAIL_KINDS] = [const { AtomicU64::new(0) }; TAIL_KINDS];
-
-/// A title list kept open by [`inline`] took a submission's tail.
-pub(crate) fn inlined() {
-    TAILS[TAIL_INLINE].fetch_add(1, Relaxed);
-}
-
-/// A title list kept open by [`inline`] took the trailing maintenance
-/// ([`absorbs_trailing`]).
-#[allow(dead_code)]
-pub(crate) fn absorbed() {
-    TAILS[TAIL_ABSORBED].fetch_add(1, Relaxed);
-}
-
-fn tail_kind(tail: &SubmissionTail<'_>) -> usize {
-    match tail {
-        SubmissionTail::Title(_) => TAIL_TITLE,
-        SubmissionTail::Prelude(..) => TAIL_PRELUDE,
-        SubmissionTail::CopyBack(..) => TAIL_OWN,
-    }
-}
+pub(crate) struct Back(Arc<buffers::Kept>, u64);
 
 // ----- Counts -----
 
@@ -306,69 +208,6 @@ pub(crate) fn mapped(
 
 // ----- The copies -----
 
-/// Ranges in order, those that overlap or touch as one.
-pub(crate) fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
-    // Each list is sorted. Collapse runs that touch in either direction
-    // before sorting. A descending start can bridge a gap to an earlier
-    // interval, so recheck the remaining runs. Keep isolated point markers.
-    let mut ordered = true;
-    ranges.dedup_by(|next, last| {
-        if next.0 < last.0 {
-            ordered = false;
-            if next.1 < last.0 {
-                return false;
-            }
-            last.0 = next.0;
-        } else if next.0 > last.1 {
-            return false;
-        }
-        last.1 = last.1.max(next.1);
-        true
-    });
-    if ordered || ranges.len() == 1 {
-        return ranges;
-    }
-    ranges.sort_unstable_by_key(|r| r.0);
-    ranges.dedup_by(|next, last| {
-        if next.0 > last.1 {
-            return false;
-        }
-        last.1 = last.1.max(next.1);
-        true
-    });
-    ranges
-}
-
-/// Scan every list once for both types of copy. Retain the texture writers
-/// in submission order for written(), falling back to all lists if the
-/// inline storage fills. Even then we must finish collecting buffer writes.
-fn scan_writers<'a, 's, T>(
-    runs: &'s [&'a T],
-    writers: &'s mut smallvec::SmallVec<[&'a T; 16]>,
-    mut inspect: impl FnMut(&'a T) -> bool,
-) -> &'s [&'a T] {
-    for &run in runs {
-        if inspect(run) && writers.len() < writers.capacity() {
-            writers.push(run);
-        }
-    }
-    if writers.len() == writers.capacity() { runs } else { writers }
-}
-
-/// Bracket each source once while retaining every distinct mapped destination.
-/// Avoid hashing the common one- or two-source submission.
-fn unique_sources<K, T>(work: &[(K, Arc<T>)]) -> impl Iterator<Item = &Arc<T>> {
-    let mut seen = crate::host::FastSet::default();
-    work.iter().enumerate().filter_map(move |(i, (_, copy))| {
-        let first = if work.len() <= 8 {
-            !work[..i].iter().any(|(_, prior)| Arc::ptr_eq(prior, copy))
-        } else {
-            seen.insert(Arc::as_ptr(copy) as usize)
-        };
-        first.then_some(copy)
-    })
-}
-
 /// Records into the tail of submission `number` of `runs` to copy each texture
 /// read through a readback buffer that their lists wrote (and each asked
 /// for since the last submission) into its buffer (`buffers`), and the
@@ -386,35 +225,10 @@ pub(crate) fn behind<'a>(
     tail: &mut Option<SubmissionTail<'a>>,
 ) {
     let Some(&last) = runs.last() else { return };
-    // One list-lock pass for both kinds of work. A texture can be owed
-    // its first copy even on an otherwise empty submission. will_copy
-    // checks that debt too, including retries from a failed recording.
-    let mut textures = smallvec::SmallVec::new();
-    let mut texture_runs = smallvec::SmallVec::new();
-    let mut writers = smallvec::SmallVec::<[&HostList; 8]>::new();
-    let texture_writers = scan_writers(runs, &mut texture_runs, |run| {
-        let before = textures.len();
-        if run.copyback_candidates(&mut textures) {
-            writers.push(run);
-        }
-        textures.len() != before
-    });
-    // written() takes the deferred lock again for each list it visits.
-    // A list with no keys cannot supply a source, even for an owed copy.
-    let kept = if buffers::will_copy(&textures) {
-        buffers::written(texture_writers)
-    } else {
-        Vec::new()
-    };
-    // readbacks::copies groups all lists by live object generation and
-    // clips before joined(). The same intervals drive GPU copies and CPU
-    // landing, so neither side can overwrite a gap between writes.
-    // Diagnostics may have a pending verification without a writer.
-    let buffer_copies = if writers.is_empty() && !cfg!(feature = "diagnostics") {
-        Vec::new()
-    } else {
-        readbacks::copies(host, &writers, number)
-    };
+    // The textures read through a buffer that the runs' lists wrote.
+    let kept = buffers::written(runs);
+    // The readback objects the runs' lists wrote, and the check's compares.
+    let buffer_copies = readbacks::copies(host, runs, number);
     if kept.is_empty() && buffer_copies.is_empty() {
         return;
     }
@@ -426,77 +240,48 @@ pub(crate) fn behind<'a>(
         readbacks::not_recorded(&buffer_copies);
         return;
     };
-    TAILS[tail_kind(tail)].fetch_add(1, Relaxed);
     let frame = crate::frame::current();
+    // Every host texture copied, once.
+    let mut sources: Vec<&Arc<HostTexture>> = Vec::new();
+    for (_, copy) in &kept {
+        if !sources.iter().any(|s| Arc::ptr_eq(s, copy)) {
+            sources.push(copy);
+        }
+    }
     // Behind the runs' lists each is in the layouts they leave it in
     // (`crate::host` applied them as it took the lists): taken to where a
     // copy reads it, where those do not hold that, and back.
     let mut to = Vec::new();
     let mut from = Vec::new();
-    for copy in unique_sources(&kept) {
+    for copy in &sources {
         let (there, back) = crate::barriers::bracket(copy, crate::barriers::ACCESS_COPY_SOURCE);
-        if there.is_empty() {
-            continue;
+        if !there.is_empty() {
+            moved.push(Arc::as_ptr(copy) as usize);
         }
-        moved.push(Arc::as_ptr(copy) as usize);
-        if to.is_empty() {
-            // Reuse the first bracket directly for the common single source.
-            (to, from) = (there, back);
-        } else {
-            to.extend(there);
-            from.extend(back);
-        }
+        to.extend(there);
+        from.extend(back);
     }
     tail.mark("layer: copies back behind the lists");
     let list = tail.list();
     // The textures are live (the runs and the work hold them).
     crate::barriers::record_textures(list, &to);
-    // Keep the buffer UAV dependency ahead of both sets of staging copies.
-    // This leaves CopyBufferRegion and CopyTextureRegion contiguous, with
-    // no layout restore or global UAV barrier between them. Both still
-    // complete in the original submission's final fence group.
-    // One call for the submission. record emits one UAV wait for all
-    // nonempty ranges, then one CopyBufferRegion per joined interval.
-    if !buffer_copies.is_empty() {
-        readbacks::record(list, &buffer_copies);
-    }
     buffers::record(list, &kept);
     crate::barriers::record_textures(list, &from);
+    readbacks::record(list, &buffer_copies);
     tail.finish_mark();
     readbacks::recorded(last, buffer_copies, frame);
     buffers::sent(&kept, frame);
     if !kept.is_empty() {
-        last.defer_texture_backs(kept.into_iter().map(|(buffer, source)| Back { buffer, _source: source, frame }).collect());
+        last.defer_texture_backs(kept.into_iter().map(|(k, _)| Back(k, frame)).collect());
     }
 }
 
-/// Accumulate locally so the relay updates shared counters once per batch.
-#[derive(Default)]
-struct Latency {
-    total: u64,
-    most: u64,
-}
-
-impl Latency {
-    fn record(&mut self, now: u64, sent: u64) {
-        let waited = now.saturating_sub(sent);
-        self.total = self.total.wrapping_add(waited);
-        self.most = self.most.max(waited);
-    }
-}
-
-/// Keep both resources alive through completion, including owed first copies.
+/// The copies into textures' readback buffers of a submission that has
+/// run: counted (`buffers::ran`); nothing else is done with them.
 pub(crate) fn ran(backs: Vec<Back>) {
-    let now = crate::frame::current();
-    let mut latency = Latency::default();
-    let count = backs.len() as u64;
-    for back in backs {
-        latency.record(now, back.frame);
-        #[cfg(feature = "diagnostics")]
-        buffers::ran(&back.buffer, back.frame);
-        drop(back.buffer);
+    for Back(k, sent) in backs {
+        buffers::ran(&k, sent);
     }
-    buffers::landed(count, latency);
 }
 
 // ----- The check -----
@@ -587,24 +372,6 @@ pub(crate) fn report(frames: f64) {
         ever[MAP_REFUSED],
         ever[MAP_OFFSET],
     );
-    {
-        static LAST_TAILS: Mutex<[u64; TAIL_KINDS]> = Mutex::new([0; TAIL_KINDS]);
-        let now: [u64; TAIL_KINDS] = std::array::from_fn(|i| TAILS[i].load(Relaxed));
-        let mut last = LAST_TAILS.lock().unwrap_or_else(|e| e.into_inner());
-        let t: [f64; TAIL_KINDS] = std::array::from_fn(|i| (now[i] - last[i]) as f64 / frames);
-        *last = now;
-        tracing::debug!(
-            "  copies back per frame: at the tail of a title list {:.2} (kept open for them, LARP_COPYBACK_INLINE {}: \
-             {:.2}, of them taking the trailing maintenance too {:.2}), in a trailing maintenance list {:.2}, in a \
-             list of their own {:.2}",
-            t[TAIL_TITLE],
-            if inline() { "on" } else { "off" },
-            t[TAIL_INLINE],
-            t[TAIL_ABSORBED],
-            t[TAIL_PRELUDE],
-            t[TAIL_OWN],
-        );
-    }
     buffers::report(frames);
     readbacks::report(frames);
     tracing::debug!(
@@ -617,153 +384,4 @@ pub(crate) fn report(frames: f64) {
         ever[WATER_READS + 1],
         ever[WATER_READS],
     );
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn copyback_latency_retains_the_oldest_flight_and_counts_each_copy() {
-        let mut latency = super::Latency::default();
-        for sent in [9, 6, 9, 11] {
-            latency.record(10, sent);
-        }
-        assert_eq!((latency.total, latency.most), (6, 4));
-    }
-
-    #[test]
-    fn copyback_scans_all_lists_but_revisits_only_texture_writers_within_capacity() {
-        let ids: Vec<_> = (0..40).collect();
-        let runs: Vec<_> = ids.iter().collect();
-        for n in [0, 3, 15, 16, 20] {
-            let mut visited = Vec::new();
-            let mut scratch = smallvec::SmallVec::new();
-            let selected = scan_writers(&runs, &mut scratch, |&id| {
-                visited.push(id);
-                id % 2 == 0 && id / 2 < n
-            });
-            assert_eq!(visited, ids);
-            if n < 16 {
-                assert!(selected.iter().copied().copied().eq((0..n).map(|i| i * 2)));
-            } else {
-                assert_eq!(selected, runs);
-            }
-            assert!(!scratch.spilled());
-        }
-    }
-
-    #[test]
-    fn copyback_joins_across_lists_in_place_and_preserves_single_byte_gaps() {
-        let spans = vec![(20, 28), (8, 10), (10, 15), (8, 10), (16, 22), (9, 11)];
-        let storage = spans.as_ptr();
-        let merged = joined(spans);
-        assert_eq!(merged.as_ptr(), storage);
-        assert_eq!(merged, [(8, 15), (16, 28)]);
-        assert!(joined(Vec::new()).is_empty());
-    }
-
-    #[test]
-    fn joins_descending_bridges_without_losing_touch_markers_or_overflowing() {
-        let top = usize::MAX;
-        for ranges in [
-            vec![(0, 1), (8, 12), (6, 8), (1, 6)],
-            vec![(8, 12), (8, 10), (8, 9), (0, 8)],
-            vec![(1, 6), (0, 1), (2, 12), (11, 12)],
-        ] {
-            assert_eq!(joined(ranges), [(0, 12)]);
-        }
-        assert_eq!(
-            joined(vec![(top, top), (3, 3), (7, 9), (top - 2, top), (9, 9), (3, 3)]),
-            [(3, 3), (7, 9), (top - 2, top)]
-        );
-    }
-
-    #[test]
-    fn copyback_coverage_matches_each_declared_byte() {
-        for seed in 0..128usize {
-            let ranges: Vec<_> = (0..32).map(|i| {
-                let start = (seed * 37 + i * 19) % 240;
-                (start, start + (seed ^ i) % 13)
-            }).collect();
-            let mut expected = [false; 256];
-            for &(lo, hi) in &ranges {
-                expected[lo..hi].fill(true);
-            }
-            let mut actual = [false; 256];
-            for (lo, hi) in joined(ranges.into_iter().filter(|(lo, hi)| lo < hi).collect()) {
-                assert!(lo < hi && !actual[lo..hi].contains(&true));
-                actual[lo..hi].fill(true);
-            }
-            assert_eq!(actual, expected);
-        }
-    }
-
-    #[test]
-    fn copyback_inline_needs_a_sent_unique_untimed_open_list_and_the_switch() {
-        assert!(may_take_inline(true, true, true, false, true));
-        // Off: the list closes as before and the copies go in their own list.
-        assert!(!may_take_inline(false, true, true, false, true));
-        // A list left out of the submission has no place to append to.
-        assert!(!may_take_inline(true, false, true, false, true));
-        // A list that occurs twice would run its tail at its first place too.
-        assert!(!may_take_inline(true, true, false, false, true));
-        // Timed list by list (diagnostics): each list stays a group of its own.
-        assert!(!may_take_inline(true, true, true, true, true));
-        // Already closed (not parked, or closed by the close worker): fall back.
-        assert!(!may_take_inline(true, true, true, false, false));
-    }
-
-    #[test]
-    fn copyback_inline_falls_back_once_anything_follows_the_kept_list() {
-        // Still the submission's end: the copies go at its tail.
-        assert!(inline_still_last(5, 5, false, false));
-        // A later list (or a maintenance list flushed behind it) was put in.
-        assert!(!inline_still_last(5, 6, false, false));
-        // Maintenance waits to be recorded behind it: it must come first.
-        assert!(!inline_still_last(5, 5, true, false));
-        // A shared trailing maintenance list already takes the copies.
-        assert!(!inline_still_last(5, 5, false, true));
-    }
-
-    #[test]
-    fn trailing_maintenance_joins_the_kept_list_only_while_it_is_the_end() {
-        // Preludes of later runs that sent no list wait behind the kept list.
-        assert!(absorbs_trailing(false, true, 5, 5));
-        // Once they are taken the kept list is still last and takes the copies back.
-        assert!(inline_still_last(5, 5, false, false));
-        // Nothing waits: nothing to take; the copies go there as before.
-        assert!(!absorbs_trailing(false, false, 5, 5));
-        // A list was put in behind it: it is no longer the end.
-        assert!(!absorbs_trailing(false, true, 5, 6));
-        // A title list left open takes the maintenance itself.
-        assert!(!absorbs_trailing(true, true, 5, 5));
-    }
-
-    #[test]
-    fn an_inlined_value_write_list_ends_the_submission_in_one_group() {
-        // The submission's group ends (`ends`) as `crate::host` keeps them:
-        // a mark at the list's end is dropped when it is the last list.
-        let groups = |lists: usize, ends: &[usize]| {
-            let kept: Vec<usize> = ends.iter().copied().filter(|&e| e < lists).collect();
-            kept.len() + 1
-        };
-        // Before: [title .. value write | copies back], two calls and signals.
-        assert_eq!(groups(4, &[3]), 2);
-        // Inline: the copies at the write list's tail, one call and signal.
-        assert_eq!(groups(3, &[3]), 1);
-    }
-
-    #[test]
-    fn copies_sharing_a_source_keep_all_destinations_and_one_bracket() {
-        let a = Arc::new(1);
-        let b = Arc::new(1);
-        for n in [2, 8, 9, 64] {
-            let work: Vec<_> = (0..n).map(|i| (i, if i == 1 { b.clone() } else { a.clone() })).collect();
-            let sources: Vec<_> = unique_sources(&work).collect();
-            assert_eq!(sources.len(), 2);
-            assert!(Arc::ptr_eq(sources[0], &a) && Arc::ptr_eq(sources[1], &b));
-            assert_eq!(work.len(), n);
-        }
-    }
 }

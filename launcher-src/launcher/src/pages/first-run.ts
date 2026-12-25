@@ -1,3 +1,4 @@
+import { applyStartingPreset, graphicsPresets, lowVramCard, matchesPreset } from '../graphics-presets'
 import { renderRunnerSetup, requiredSetupFailure, runnerBlocked } from '../runner-settings'
 import type { ImportResult } from '../api/saves'
 import { backendText } from '../backend-text'
@@ -6,14 +7,13 @@ import { renderNoticeActions, setNotice } from '../feedback'
 import { t } from '../i18n'
 import { saveConfig } from '../persistence'
 import { shadersReady } from '../preparation'
-import { el, isBusyProcess, tx } from '../render'
+import { compactGpuName, el, isBusyProcess, tx } from '../render'
 import { state } from '../state'
 import { esc } from '../ui'
 import { views } from '../views'
 import { refineFailureNotice } from './logs'
 import { importSaveSource, refreshSaveSources } from './saves'
 import { saveDate, slotCount } from './saves/confirm'
-import './first-run.css'
 
 type SetupPath = 'gameDir' | 'larpExe'
 type Step = 'done' | 'now' | 'later'
@@ -78,11 +78,16 @@ function setupBlocked(action: string): boolean {
   if (!state.firstRunPending || state.updateInstalling || state.setupBusy || finishing) return true
   if (action === 'finish' || action === 'skip') return false
   if ((action === 'gameDir' || action === 'larpExe') && state.pathStates[action].detail === 'Checking…') return true
-  return isBusyProcess() || state.runtimeBusy || (action === 'prepare' && state.modsBusy)
+  return isBusyProcess() || state.runtimeBusy || (action === 'prepare' && (state.modsBusy || !!state.runtimeAuto?.active))
 }
 
 // Starting a process or opening a picker can lock the controls without remounting Play.
 export function updateFirstRunActions(): void {
+  if (state.ready && !state.startingPresetDone) {
+    applyStartingPreset()
+    // The choice was not known when this step was drawn.
+    if (state.startingPresetDone) return views.renderPane()
+  }
   // A failure received on another page already has a shell notice. Only retire
   // that exact notice once the recovery actions are mounted here.
   if (state.shaderResult?.notice && state.shaderResult.notice === state.notice && el('setup-shader-recovery')) setNotice()
@@ -105,12 +110,12 @@ function pathStep(key: SetupPath, current: boolean): string {
   const fixed = !game && facts && !facts.pickers.some(([id]) => id === key)
   const file = game && facts?.pickers.some(([id, type]) => id === key && type === 'fileOrDirectory')
   const path = (game && state.config.linux?.gameFile) || state.config.paths[key]
-  const title = file ? t('Choose your game folder or file') : game ? t('Choose your game folder') : done ? t('Engine found') : t('Water engine')
+  const title = file ? t('Choose your game folder or file') : game ? t('Choose your game folder') : done ? t('Water engine found') : t('Water engine')
   const error = pathError?.key === key ? pathError.message : check.state === 'error' ? check.detail : ''
   const detail = done
     ? `<small><bdi dir="ltr" class="save-path">${esc(path)}</bdi>${check.version ? ' · ' + tx('Version {0}', check.version) : ''}</small>`
     : checking ? `<small>${tx('Checking…')}</small>`
-    : error ? '' : `<small>${file ? tx('Choose the game executable or its folder') : game ? tx('Select the folder where the game is installed.') : tx('Choose water.exe (the Water engine) from your engine folder.')}</small>`
+    : error ? '' : `<small>${file ? tx('Choose the game executable or its folder') : game ? tx('Select the folder where the game is installed.') : tx('Choose water.exe in the engine folder of Water.')}</small>`
   if (fixed && !done) {
     return step(2, current ? 'now' : 'later', title, checking ? detail : errorLine(error || t('Check the bundled core and extract the complete archive.')),
       facts.runtimeDir && !checking ? `<button type="button" class="btn sm" data-runner-action="repair"${runnerBlocked() ? ' disabled' : ''}>${tx('Use bundled core')}</button>` : '')
@@ -128,8 +133,27 @@ function pathIssue(key: 'dataDir' | 'cacheDir'): string {
   if (check.state === 'ok' || check.detail === 'Checking…') return ''
   const description = key === 'dataDir' ? t('Data directory: {0}', backendText(check.detail)) : t('Cache directory: {0}', backendText(check.detail))
   return `<div class="setup-extra-issue">${errorLine(description)}
-    <button type="button" class="link-btn" data-jump-settings="folders" data-focus-path="${key}">${tx('Fix in Settings')}</button>
+    <button type="button" class="link-btn" data-jump-settings="launcher" data-focus-path="${key}">${tx('Fix in Settings')}</button>
   </div>`
+}
+
+function presetStep(): string {
+  const title = t('Quality preset')
+  if (!state.startingPresetDone) {
+    return step(3, 'later', title, `<small>${tx('Water picks one when it knows your graphics card.')}</small>`)
+  }
+  const presets = graphicsPresets()
+  const current = presets.find(matchesPreset)
+  const gpu = compactGpuName(state.hardware?.gpu)
+  return step(3, 'done', title, `<small>${tx('Picked for your {0}. You can change it at any time.', gpu)}</small>
+    ${lowVramCard() && current?.id !== 'low-vram' ? `<small>${tx('If the game stutters or runs out of memory, choose Low VRAM (6 GB).')}</small>` : ''}`, `
+    <div class="select-wrap">
+      <select class="select-native" id="setup-preset" aria-label="${esc(title)}"${setupBlocked('import') ? ' disabled' : ''}>
+        ${current ? '' : `<option value="" selected disabled>${tx('Custom')}</option>`}
+        ${presets.map(item => `<option value="${item.id}"${item === current ? ' selected' : ''}>${tx(item.label)}</option>`).join('')}
+      </select>
+      <span class="select-chevron">${icons.chevron}</span>
+    </div>`)
 }
 
 function savesStep(): string {
@@ -138,14 +162,14 @@ function savesStep(): string {
   if (!state.ready) {
     const issue = pathIssue('dataDir')
     const current = state.pathStates.gameDir.state === 'ok' && state.pathStates.larpExe.state === 'ok'
-    return step(3, current && issue ? 'now' : 'later', title, issue || `<small>${tx('Optional')}</small>`)
+    return step(4, current && issue ? 'now' : 'later', title, issue || `<small>${tx('Optional')}</small>`)
   }
   if (saves?.destination === dataDir) {
     const result = saves.result
     const summary = result
       ? tx('Imported {0}.', slotCount(result.slots)) + (result.backupId ? ' ' + tx('A backup was kept.') : '')
       : tx('Skipped. Import later from Saves.')
-    return step(3, 'done', title, `<small role="status">${summary}</small>`)
+    return step(4, 'done', title, `<small role="status">${summary}</small>`)
   }
   const sources = state.saveSources?.filter(src => src.dataDir !== dataDir) ?? []
   const disabled = setupBlocked('import') ? ' disabled' : ''
@@ -175,7 +199,7 @@ function savesStep(): string {
   } else {
     detail = `<small>${tx('No other saves found.')}</small>`
   }
-  return step(3, 'now', title, detail + later + (error ? errorLine(error) : ''), actions)
+  return step(4, 'now', title, detail + later + (error ? errorLine(error) : ''), actions)
 }
 
 function shaderStep(): string {
@@ -205,7 +229,7 @@ function shaderStep(): string {
       ${icons.shaders}${tx('Prepare')}
     </button>` : ''}` : ''
   const status = current || needsCache ? 'now' : 'later'
-  return step(4, prepared && !issue ? 'done' : status, t('Prepare shaders'), issue || detail, actions)
+  return step(5, prepared && !issue ? 'done' : status, t('Prepare shaders'), issue || detail, actions)
 }
 
 function pcNote(): string {
@@ -219,10 +243,12 @@ function pcNote(): string {
 }
 
 export function renderFirstRunSetup(): string {
-  return `<section class="onboarding-card guided-setup" aria-label="${tx('Set up Water')}">
+  return `<section class="onboarding-card guided-setup" aria-labelledby="setup-title">
+    <div class="page-head"><div><h1 id="setup-title">${tx('Set up Water')}</h1><p>${esc(firstRunSubtitle())}</p></div></div>
     <ol class="setup-steps">
       ${pathStep('gameDir', true)}
       ${pathStep('larpExe', state.pathStates.gameDir.state === 'ok')}
+      ${presetStep()}
       ${savesStep()}
       ${shaderStep()}
     </ol>

@@ -1,0 +1,37 @@
+html, body {
+  margin: 0;
+  background: #04121f;
+}
+
+.boot-splash {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  display: grid;
+  place-items: center;
+  background: var(--bg, #04121f);
+}
+
+.boot-splash-lockup {
+  display: grid;
+  justify-items: center;
+  gap: 16px;
+  user-select: none;
+  pointer-events: none;
+}
+
+.boot-splash-mark { width: 112px; height: 112px; }
+
+.boot-splash-word {
+  font: 600 34px/1 Bahnschrift, "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif;
+  color: var(--fg, #e6f4fb);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .boot-splash.is-playing .boot-splash-mark { animation: settle .36s cubic-bezier(.2, .7, .3, 1) both; }
+  .boot-splash.is-dismissing { opacity: 0; transition: opacity .16s; }
+}
+
+@keyframes settle {
+  from { opacity: 0; transform: translateY(-14px); }
+}

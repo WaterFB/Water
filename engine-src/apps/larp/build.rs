@@ -41,17 +41,14 @@ fn main() {
     build_id();
 }
 
-/// Embeds `TEQUILA_BUILD_ID` (fallback `VODKA_BUILD_ID`, else `<CARGO_PKG_VERSION>-dev`)
-/// as `BUILD_ID` in `main.rs`.
+/// Embeds `VODKA_BUILD_ID` (set by `scripts/build-release.ps1` to the commit
+/// and a per-build nonce; `dev` otherwise) as `BUILD_ID` in `main.rs`. The
+/// release script looks for that exact text in the executable it packages,
+/// so it cannot ship an executable left over from an earlier build.
 fn build_id() {
-    println!("cargo:rerun-if-env-changed=TEQUILA_BUILD_ID");
     println!("cargo:rerun-if-env-changed=VODKA_BUILD_ID");
-    let id = std::env::var("TEQUILA_BUILD_ID")
-        .ok()
-        .filter(|v| !v.is_empty())
-        .or_else(|| std::env::var("VODKA_BUILD_ID").ok().filter(|v| !v.is_empty()));
-    let fallback = concat!(env!("CARGO_PKG_VERSION"), "-dev");
-    println!("cargo:rustc-env=TEQUILA_BUILD_ID={}", id.as_deref().unwrap_or(fallback));
+    let id = std::env::var("VODKA_BUILD_ID").ok().filter(|v| !v.is_empty());
+    println!("cargo:rustc-env=VODKA_BUILD_ID={}", id.as_deref().unwrap_or("dev"));
 }
 
 /// A replacement's stage names and dxc's target profiles.

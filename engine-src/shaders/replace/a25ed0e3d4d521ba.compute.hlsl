@@ -31,8 +31,9 @@ uint table_word(uint table_base, uint byte_off)
     return t_tables.Load(((table_base + byte_off) >> 5u) << 2u);
 }
 
-ByteAddressBuffer open_raw(uint w, out uint base_off)
+ByteAddressBuffer open_raw(uint table_base, uint byte_off, out uint base_off)
 {
+    uint w = table_word(table_base, byte_off);
     bool hi = (w >> 31u) != 0u;
     base_off = hi ? (w << 4u) : t_shifts.Load(min(w, SHIFT_MAX_SLOT) << 2u);
     uint slot = min(hi ? HEAP_VIEW_SLOT : w, NULL_VIEW_SLOT);
@@ -46,19 +47,7 @@ uint raw_off(uint base_off, uint off)
     return min((sum < base_off) ? off : sum, RAW_MAX_OFFSET);
 }
 
-// Pack the 64 interior cells and 96 face cells into the same 216 words.
-// For a 4x4x2 warp, 8*x + 34*y covers the 16 even banks and adding
-// 7 for the next plane covers the odd banks. Each stencil read just
-// translates this pattern. Edges and corners are never addressed.
-static const int strideX = 8, strideY = 34, strideZ = 7;
 groupshared float g_tile[216];
-
-uint tile_index(int3 p)
-{
-    // Local coordinates 0..3, with exactly one coordinate allowed at -1 or 4.
-    // The extrema are (0,-1,0) -> 0 and (3,4,3) -> 215.
-    return uint(strideY + p.x * strideX + p.y * strideY + p.z * strideZ);
-}
 
 [WaveSize(32)]
 [numthreads(4, 4, 4)]
@@ -72,25 +61,25 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     const int3 local = int3(gtid);
     const int3 p = baseCoord + local;
 
-    // 1. Load interior voxel (pressure + divergence) and store into the shared tile.
+    // 1. Load interior voxel (pressure + divergence) and store into flat 6x6x6 LDS tile.
     float2 centerVal = srcTex[p].xy;
     float centerP = centerVal.x;
-    const uint centerIdx = tile_index(local);
+    const uint centerIdx = (gtid.x + 1u) * 36u + (gtid.y + 1u) * 6u + (gtid.z + 1u);
     g_tile[centerIdx] = centerP;
 
-    // 2. Load Z halo faces (first 32 threads cover Z- and Z+ 4x4 faces).
+    // 2. Load X and Y halo faces (all 64 threads cover the 4x4x4 = 64 face cells).
+    int hx = (gtid.y < 2u) ? local.x : ((gtid.y < 3u) ? -1 : 4);
+    int hy = (gtid.y < 2u) ? ((gtid.y == 0u) ? -1 : 4) : local.x;
+    g_tile[uint(hx + 1) * 36u + uint(hy + 1) * 6u + (gtid.z + 1u)] =
+        srcTex[baseCoord + int3(hx, hy, local.z)].x;
+
+    // 3. Load Z halo faces (first 32 threads cover Z- and Z+ 4x4 faces).
     if (gtid.z < 2u)
     {
-        int3 zFace = int3(local.xy, local.z * 5 - 1);
-        g_tile[tile_index(zFace)] = srcTex[baseCoord + zFace].x;
+        int hz = (gtid.z == 0u) ? -1 : 4;
+        g_tile[(gtid.x + 1u) * 36u + (gtid.y + 1u) * 6u + uint(hz + 1)] =
+            srcTex[baseCoord + int3(local.x, local.y, hz)].x;
     }
-
-    // 3. Load X and Y halo faces (all 64 threads cover the 4x4x4 = 64 face cells).
-    int side = (gtid.y & 1u) ? 4 : -1;
-    int hx = (gtid.y < 2u) ? local.x : side;
-    int hy = (gtid.y < 2u) ? side : local.x;
-    int3 face = int3(hx, hy, local.z);
-    g_tile[tile_index(face)] = srcTex[baseCoord + face].x;
 
     // Single Wave32-safe group sync after all disjoint interior + halo stores.
     GroupMemoryBarrierWithGroupSync();
@@ -101,21 +90,20 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         return;
     }
 
-    // Both views are needed only for non-solid cells. Their list entries are adjacent.
-    uint2 views = t_tables.Load2((tab1 >> 5u) << 2u);
-    RWTexture3D<float4> dstTex = ResourceDescriptorHeap[min(views.y, NULL_VIEW_SLOT)];
+    // Issue dstTex + paramBuf loads early so texture/buffer latency overlaps with LDS stencil math.
+    RWTexture3D<float4> dstTex = ResourceDescriptorHeap[min(table_word(tab1, 32u), NULL_VIEW_SLOT)];
     float dstY = dstTex[p].y;
 
     uint paramBase;
-    ByteAddressBuffer paramBuf = open_raw(views.x, paramBase);
+    ByteAddressBuffer paramBuf = open_raw(tab1, 0u, paramBase);
     float h = asfloat(paramBuf.Load(raw_off(paramBase, 168u)));
 
-    float nXm = g_tile[centerIdx - strideX];
-    float nXp = g_tile[centerIdx + strideX];
-    float nYm = g_tile[centerIdx - strideY];
-    float nYp = g_tile[centerIdx + strideY];
-    float nZm = g_tile[centerIdx - strideZ];
-    float nZp = g_tile[centerIdx + strideZ];
+    float nXm = g_tile[centerIdx - 36u];
+    float nXp = g_tile[centerIdx + 36u];
+    float nYm = g_tile[centerIdx - 6u];
+    float nYp = g_tile[centerIdx + 6u];
+    float nZm = g_tile[centerIdx - 1u];
+    float nZp = g_tile[centerIdx + 1u];
 
     float sum =
         (isnan(nXm) ? centerP : nXm) +

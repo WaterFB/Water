@@ -36,3 +36,11 @@ export function createDesktopShortcut(): Promise<CreateShortcutResult> {
 export function removeDesktopShortcut(): Promise<RemoveShortcutResult> {
   return invoke<RemoveShortcutResult>('remove_desktop_shortcut')
 }
+
+export function createLauncherShortcut(): Promise<CreateShortcutResult> {
+  return invoke<CreateShortcutResult>('create_launcher_shortcut')
+}
+
+export function removeLauncherShortcut(): Promise<RemoveShortcutResult> {
+  return invoke<RemoveShortcutResult>('remove_launcher_shortcut')
+}

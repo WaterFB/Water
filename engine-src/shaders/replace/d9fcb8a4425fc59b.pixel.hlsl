@@ -49,6 +49,8 @@
 // sampling; every lane of a quad takes the same path, so the gradients are defined.
 #pragma dxc diagnostic ignored "-Winline-asm"
 
+#include "view_heap_layout.hlsli"
+
 cbuffer UserData : register(b0, space0)
 {
     uint4 ud[5];
@@ -225,9 +227,9 @@ PSOutput main(PSInput i)
     const float by = mul_kept(nstr, mul_kept(bsign, cy));
     const float bz = mul_kept(nstr, mul_kept(bsign, cz));
 
-    Texture2D<float4> tex_alb  = ResourceDescriptorHeap[id_alb & TITLE_INDEX_MASK];
-    Texture2D<float4> tex_spec = ResourceDescriptorHeap[id_spec & TITLE_INDEX_MASK];
-    Texture2D<float4> tex_nrm  = ResourceDescriptorHeap[id_nrm & TITLE_INDEX_MASK];
+    Texture2D<float4> tex_alb  = ResourceDescriptorHeap[min(WaveReadLaneFirst(id_alb & TITLE_INDEX_MASK), TITLE_LIMIT)];
+    Texture2D<float4> tex_spec = ResourceDescriptorHeap[min(WaveReadLaneFirst(id_spec & TITLE_INDEX_MASK), TITLE_LIMIT)];
+    Texture2D<float4> tex_nrm  = ResourceDescriptorHeap[min(WaveReadLaneFirst(id_nrm & TITLE_INDEX_MASK), TITLE_LIMIT)];
     SamplerState samp_alb = SamplerDescriptorHeap[82];
     SamplerState samp_mat = SamplerDescriptorHeap[67];
 

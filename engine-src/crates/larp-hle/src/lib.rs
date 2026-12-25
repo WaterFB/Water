@@ -11,24 +11,15 @@
 //! Resolution order for every import: an implementation in [`modules`],
 //! then the host if [`HostPolicy`] allows that DLL, then `Missing`.
 
-// Adapted from larp-more-better v0.6.3 (GPL-3.0-or-later): guards freed composite child
-// entities against null-vtable dereferences (`LARP_CHILD_GUARD=0` disables).
-pub mod crashguard;
+pub mod beer;
 pub mod firstperson;
 mod host;
-pub mod joinwake;
 pub mod modules;
 pub mod mouselook;
 pub mod native_actions;
 pub mod population;
 mod registry;
 pub mod rainrange;
-// Adapted from larp-more-better v0.6.3 (GPL-3.0-or-later): stops the title's 16-bit record-set
-// cap truncation from writing below its buffer (`LARP_RECSET_GUARD=1|report|0`).
-pub mod recguard;
-// Adapted from larp-more-better v0.6.3 (GPL-3.0-or-later): always-on Q3 ray-tracing guards (NaN
-// roughness/remap vectors, SR_UPSCALE/GI tier sync, SR_DESTROY double free) and opt-in RT tuning.
-pub mod rtultra;
 pub mod runtime;
 pub mod settings;
 // Ported from larpcity/larp v1.3.0 (#3179): rescues the title's spatial audio setup when the

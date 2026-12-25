@@ -19,7 +19,7 @@
 use crate::copystat::CommandTiming;
 #[cfg(feature = "diagnostics")]
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 /// Set once the four are in place (see [`hooked`]).
 static HOOKED: AtomicBool = AtomicBool::new(false);
@@ -30,105 +30,6 @@ static CONSOLE_PREBUILD: AtomicUsize = AtomicUsize::new(0);
 /// Whether the calls are hooked: only then are host structures built.
 pub(crate) fn hooked() -> bool {
     HOOKED.load(Ordering::Relaxed)
-}
-
-// Far-structure V-buffer gather barriers (`LARP_GATHER_BARRIERS=auto|on|off`).
-// Adapted from VODKA v0.8.0 / larp-more-better v0.7.0 (`bvh.rs`, commit 862f596), GPL-3.0-or-later.
-// Full barriers before and after the two gathers that trace the far
-// structures: needed on AMD/Intel (RDNA 2 RT GI / V-buffer corruption),
-// redundant on NVIDIA, where auto leaves them out.
-//
-// Coordinator hook (draw.rs, not owned here): around direct and indirect compute
-// dispatches, `crate::bvh::far_gather_barriers(&stage.shader.hash, stage.plan.structures)`
-// and record a full UAV barrier where `before` / `after` say; register
-// `LARP_GATHER_BARRIERS` in `pipeline/manifest.rs` `RUNTIME_ONLY`.
-
-/// The primary V-buffer gather that also traces the far structures.
-pub const PRIMARY_GATHER_WITH_FAR: &str = "3592426e3e9142d8";
-/// The irradiance gather that also traces the far structures.
-pub const IRRADIANCE_GATHER_WITH_FAR: &str = "b58eb3ca6ee46427";
-const NVIDIA_VENDOR: u32 = 0x10de;
-
-/// Full UAV barriers to record around a far-structure gather ([`far_gather_barriers`]).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct GatherBarriers {
-    /// A full UAV barrier before the dispatch.
-    pub before: bool,
-    /// A full UAV barrier after the dispatch.
-    pub after: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum GatherBarrierMode {
-    Auto,
-    On,
-    Off,
-}
-
-fn gather_barrier_mode(value: Option<&std::ffi::OsStr>) -> GatherBarrierMode {
-    let Some(value) = value else { return GatherBarrierMode::Auto };
-    let said = value.to_string_lossy();
-    let said = said.trim();
-    let is = |words: &[&str]| words.iter().any(|w| w.eq_ignore_ascii_case(said));
-    if is(&["1", "on", "true", "yes"]) {
-        GatherBarrierMode::On
-    } else if is(&["0", "off", "false", "no"]) {
-        GatherBarrierMode::Off
-    } else {
-        if !said.is_empty() && !said.eq_ignore_ascii_case("auto") {
-            tracing::warn!(value = said, "LARP_GATHER_BARRIERS: not auto, on or off; auto");
-        }
-        GatherBarrierMode::Auto
-    }
-}
-
-fn gather_barriers_wanted(mode: GatherBarrierMode, vendor: Option<u32>) -> bool {
-    match mode {
-        GatherBarrierMode::On => true,
-        GatherBarrierMode::Off => false,
-        GatherBarrierMode::Auto => vendor != Some(NVIDIA_VENDOR),
-    }
-}
-
-fn is_far_gather(hash: &str) -> bool {
-    matches!(hash, PRIMARY_GATHER_WITH_FAR | IRRADIANCE_GATHER_WITH_FAR)
-}
-
-fn gather_barriers_with(hash: &str, traces_host_structures: bool, wanted: bool) -> GatherBarriers {
-    let around = wanted && traces_host_structures && is_far_gather(hash);
-    GatherBarriers { before: around, after: around }
-}
-
-fn gather_barriers_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let mode = gather_barrier_mode(std::env::var_os("LARP_GATHER_BARRIERS").as_deref());
-        // Only asked while recording a gather, so the host device exists.
-        let vendor = if mode == GatherBarrierMode::Auto {
-            crate::host::host().and_then(crate::host::Host::nr_adapter).map(|a| a.VendorId)
-        } else {
-            None
-        };
-        let on = gather_barriers_wanted(mode, vendor);
-        tracing::info!(
-            on,
-            ?mode,
-            vendor = format_args!("{:#06x}", vendor.unwrap_or(0)),
-            "host ray tracing: full barriers around the far-structure V-buffer gathers \
-             (LARP_GATHER_BARRIERS=auto|on|off; auto is on for every card that is not NVIDIA)"
-        );
-        on
-    })
-}
-
-/// The barriers around a compute program `hash` that traces host
-/// structures when `traces_host_structures`: none for any other program,
-/// and none for the gathers on NVIDIA under `auto` (the default).
-pub fn far_gather_barriers(hash: &str, traces_host_structures: bool) -> GatherBarriers {
-    if !traces_host_structures || !is_far_gather(hash) {
-        return GatherBarriers::default();
-    }
-    gather_barriers_with(hash, traces_host_structures, gather_barriers_enabled())
 }
 
 /// Reads a `T` of title memory at `at` (any title address); None if it is
@@ -162,40 +63,27 @@ pub(crate) fn packed_indices(ib: u64) -> u64 {
     // A piece's address is not memory: its system copy is read
     // (`crate::pieces`).
     let ib = crate::pieces::readable(ib, 12, crate::pieces::Reader::PackedIndices);
-    let Some([d0, d1]) = read::<[u32; 2]>(ib) else {
+    let (Some(d0), Some(d1)) = (read::<u32>(ib), read::<u32>(ib + 4)) else {
         return 0;
     };
-    packed_len_read(d0, d1, |offset, records| {
-        ib.checked_add(12 + offset as u64).is_some_and(|at| read_records(at as *const u8, records))
-    })
+    packed_len_read(d0, d1, |records| read_records((ib + 12) as *const u8, records))
 }
 
 /// [`packed_indices`] for header dwords `d0`, `d1`, its block records read
 /// by `read` into this thread's scratch ([`with_records_scratch`]). Records
 /// that cannot be read, whatever part of them `read` wrote before it failed,
 /// are not used: the furthest placement is then the format's furthest.
-fn packed_len_read(d0: u32, d1: u32, mut read: impl FnMut(usize, &mut [u8]) -> bool) -> u64 {
-    const _: () = assert!(RECORDS_SCRATCH_KEEP.is_multiple_of(16));
-    let len = (d0 & 0x1FFFF) as usize * 16;
-    if len == 0 {
-        return packed_indices_end(d0, d1, 0x1FFFF);
-    }
-    // Scan whole records in bounded chunks. Even a 2 MiB outlier reuses
-    // the same allocation, and any failed chunk invalidates the entire scan.
-    with_records_scratch(len.min(RECORDS_SCRATCH_KEEP), |scratch| {
-        let mut furthest = 0;
-        for offset in (0..len).step_by(scratch.len()) {
-            let n = (len - offset).min(scratch.len());
-            if !read(offset, &mut scratch[..n]) {
-                return packed_indices_end(d0, d1, 0x1FFFF);
-            }
-            furthest = furthest.max(furthest_record(&scratch[..n]));
-        }
-        packed_indices_end(d0, d1, furthest)
+fn packed_len_read(d0: u32, d1: u32, read: impl FnOnce(&mut [u8]) -> bool) -> u64 {
+    let len = (u64::from(d0 & 0x1FFFF) * 16) as usize;
+    with_records_scratch(len, |records| {
+        let read = len != 0 && read(records);
+        packed_indices_len(d0, d1, if read { records } else { &[] })
     })
 }
 
-/// Maximum chunk size and retained capacity of [`RECORDS_SCRATCH`].
+/// Retained capacity of [`RECORDS_SCRATCH`] between calls: a geometry with
+/// more block records (up to 2 MiB) borrows a larger buffer once and gives
+/// the excess back, so an outlier does not pin it on every builder thread.
 const RECORDS_SCRATCH_KEEP: usize = 256 << 10;
 
 thread_local! {
@@ -246,26 +134,20 @@ fn read_records_with(
 /// [`packed_indices`]'s arithmetic, for header dwords `d0`, `d1` and the
 /// block records read (none: there are none or they could not be read,
 /// and the furthest placement is the format's furthest).
-#[cfg(test)]
 fn packed_indices_len(d0: u32, d1: u32, records: &[u8]) -> u64 {
-    packed_indices_end(d0, d1, if records.is_empty() { 0x1FFFF } else { furthest_record(records) })
-}
-
-fn packed_indices_end(d0: u32, d1: u32, furthest: u64) -> u64 {
     let blocks = u64::from(d0 & 0x1FFFF);
     let triangles = 12 + 16 * blocks;
     let indices = triangles + 4 * u64::from(d1);
-    indices + 2 * furthest + 256 + 4
-}
-
-fn furthest_record(records: &[u8]) -> u64 {
     let mut furthest = 0u64;
     for r in records.chunks_exact(16) {
         let x = u32::from_le_bytes([r[0], r[1], r[2], r[3]]);
         let y = u32::from_le_bytes([r[4], r[5], r[6], r[7]]);
         furthest = furthest.max(u64::from(((x << 2) & 0x1_0000) | (y & 0xFFFF)));
     }
-    furthest
+    if records.is_empty() {
+        furthest = 0x1FFFF;
+    }
+    indices + 2 * furthest + 256 + 4
 }
 
 /// The address a view of a ray-tracing structure names, for a shader that takes it as
@@ -369,36 +251,56 @@ pub fn arena_at(global: usize, failures: Option<usize>) {
     FAILURES.store(failures.unwrap_or(0), Ordering::Release);
 }
 
-/// The title's owns (+0xC0) and size (+0x48) calls use one arena snapshot.
-/// None means outside the arena; Some(0) is inside, but not handed out.
-/// Both entries take a title lock: call with no layer locks held. Cache the
-/// pair together per thread so concurrent misses cannot mix two vtables.
-pub(crate) fn arena_range(at: u64) -> Option<u64> {
-    thread_local! {
-        static ENTRIES: std::cell::Cell<(u64, u64, u64)> = const { std::cell::Cell::new((0, 0, 0)) };
-    }
+/// The title's arena object and its vtable entry at `slot`; `None` without one (not known for
+/// this build, none made yet, or after the device's end).
+#[inline]
+fn arena_entry(slot: u64) -> Option<(u64, u64)> {
+    static CACHED_ARENA: AtomicU64 = AtomicU64::new(0);
+    static CACHED_48: AtomicU64 = AtomicU64::new(0);
+    static CACHED_C0: AtomicU64 = AtomicU64::new(0);
     let global = ARENA.load(Ordering::Acquire) as u64;
     let arena = read::<u64>(global).filter(|&a| a != 0)?;
-    let (cached, mut owns, mut size) = ENTRIES.get();
-    if cached != arena {
-        let vtable = read::<u64>(arena).filter(|&v| v != 0)?;
-        owns = read::<u64>(vtable.checked_add(0xC0)?).filter(|&f| f != 0)?;
-        size = read::<u64>(vtable.checked_add(0x48)?).unwrap_or(0);
-        if size != 0 {
-            ENTRIES.set((arena, owns, size));
+    if CACHED_ARENA.load(Ordering::Acquire) == arena {
+        let cached = match slot {
+            0x48 => CACHED_48.load(Ordering::Relaxed),
+            0xC0 => CACHED_C0.load(Ordering::Relaxed),
+            _ => 0,
+        };
+        if cached != 0 {
+            return Some((arena, cached));
         }
     }
-    // SAFETY: the title's allocator's owns entry, called as xmem_free_bvh calls it.
-    let owns: extern "system" fn(u64, u64) -> u8 = unsafe { std::mem::transmute(owns as usize) };
-    if owns(arena, at) == 0 {
-        return None;
+    let vtable = read::<u64>(arena)?;
+    let entry = read::<u64>(vtable + slot).filter(|&f| f != 0)?;
+    if slot == 0x48 || slot == 0xC0 {
+        let e48 = if slot == 0x48 { entry } else { read::<u64>(vtable + 0x48).unwrap_or(0) };
+        let ec0 = if slot == 0xC0 { entry } else { read::<u64>(vtable + 0xC0).unwrap_or(0) };
+        CACHED_48.store(e48, Ordering::Relaxed);
+        CACHED_C0.store(ec0, Ordering::Relaxed);
+        CACHED_ARENA.store(arena, Ordering::Release);
     }
-    if size == 0 {
-        return Some(0);
-    }
+    Some((arena, entry))
+}
+
+/// The size of the range the title's structure arena handed out at `at` (on its 256 bytes), 0
+/// for an address it did not hand out or without an arena. By the allocator's own size entry
+/// (its vtable's +0x48, (this, address)), which takes a lock of the title's: call it with no
+/// lock of the layer held.
+pub(crate) fn handed_out(at: u64) -> u64 {
+    let Some((arena, entry)) = arena_entry(0x48) else { return 0 };
     // SAFETY: the title's allocator's size entry, called as the title calls it.
-    let size: extern "system" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(size as usize) };
-    Some(size(arena, at))
+    let size: extern "system" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(entry as usize) };
+    size(arena, at)
+}
+
+/// Whether `at` lies in the title's structure arena's block (its vtable's +0xC0, (this,
+/// address), what `xmem_free_bvh` asks); false without an arena. A title lock, as
+/// [`handed_out`].
+pub(crate) fn in_arena(at: u64) -> bool {
+    let Some((arena, entry)) = arena_entry(0xC0) else { return false };
+    // SAFETY: the title's allocator's owns entry, called as `xmem_free_bvh` calls it.
+    let owns: extern "system" fn(u64, u64) -> u8 = unsafe { std::mem::transmute(entry as usize) };
+    owns(arena, at) != 0
 }
 
 /// The title's count of failed allocations of structure memory since its start (the larger of
@@ -410,8 +312,7 @@ pub(crate) fn alloc_failures() -> Option<u64> {
     if at == 0 {
         return None;
     }
-    let [a, b] = read::<[u64; 2]>(at)?;
-    Some(a.max(b))
+    Some(read::<u64>(at)?.max(read::<u64>(at + 8)?))
 }
 
 /// Binds since the last report of each program that walks structures ([`walker_bound`]).
@@ -475,10 +376,10 @@ const WALKERS: [(&str, &str); 13] = [
 /// structures (diagnostics). `by`: the commands' time by what they ran (`copystat.rs`).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn timing_line(by: &[(String, CommandTiming)], frames: f64) {
-    fn hash_of(what: &str) -> Option<&str> {
+    let hash_of = |what: &str| -> Option<String> {
         let at = what.find("[compute ")? + "[compute ".len();
-        what.get(at..at + 16)
-    }
+        Some(what[at..].chars().take(16).collect())
+    };
     let mut all = CommandTiming::default();
     let mut walks: Vec<(&'static str, CommandTiming)> = Vec::new();
     for (what, timing) in by {
@@ -516,62 +417,6 @@ mod tests {
         RECORDS_SCRATCH, RECORDS_SCRATCH_KEEP, packed_indices, packed_indices_len, packed_len_read, read_records,
         read_records_with, with_records_scratch,
     };
-    use super::{
-        GatherBarrierMode, GatherBarriers, IRRADIANCE_GATHER_WITH_FAR, PRIMARY_GATHER_WITH_FAR, gather_barrier_mode,
-        gather_barriers_wanted, gather_barriers_with,
-    };
-    use std::ffi::OsStr;
-
-    const AROUND: GatherBarriers = GatherBarriers { before: true, after: true };
-    const NONE: GatherBarriers = GatherBarriers { before: false, after: false };
-
-    #[test]
-    fn gather_barrier_switch_reads_auto_on_and_off_words() {
-        for auto in [None, Some(""), Some("auto"), Some(" AUTO "), Some("maybe")] {
-            assert_eq!(gather_barrier_mode(auto.map(OsStr::new)), GatherBarrierMode::Auto, "{auto:?}");
-        }
-        for on in ["1", "on", "ON", "true", "yes", " on\r\n"] {
-            assert_eq!(gather_barrier_mode(Some(OsStr::new(on))), GatherBarrierMode::On, "{on:?}");
-        }
-        for off in ["0", "off", "OFF", "false", "no", "\toff "] {
-            assert_eq!(gather_barrier_mode(Some(OsStr::new(off))), GatherBarrierMode::Off, "{off:?}");
-        }
-    }
-
-    #[test]
-    fn auto_gather_barriers_are_on_for_every_card_but_nvidia() {
-        let auto = GatherBarrierMode::Auto;
-        assert!(!gather_barriers_wanted(auto, Some(0x10de)));
-        assert!(gather_barriers_wanted(auto, Some(0x1002)));
-        assert!(gather_barriers_wanted(auto, Some(0x8086)));
-        assert!(gather_barriers_wanted(auto, Some(0x1414)));
-        assert!(gather_barriers_wanted(auto, None));
-    }
-
-    #[test]
-    fn a_forced_gather_barrier_switch_wins_over_the_card() {
-        for vendor in [Some(0x10de), Some(0x1002), Some(0x8086), None] {
-            assert!(gather_barriers_wanted(GatherBarrierMode::On, vendor), "{vendor:?}");
-            assert!(!gather_barriers_wanted(GatherBarrierMode::Off, vendor), "{vendor:?}");
-        }
-    }
-
-    #[test]
-    fn both_far_gathers_that_trace_get_a_barrier_before_and_after() {
-        assert_eq!(gather_barriers_with(PRIMARY_GATHER_WITH_FAR, true, true), AROUND);
-        assert_eq!(gather_barriers_with(IRRADIANCE_GATHER_WITH_FAR, true, true), AROUND);
-    }
-
-    #[test]
-    fn no_gather_barrier_when_switched_off_not_tracing_or_another_program() {
-        for hash in [PRIMARY_GATHER_WITH_FAR, IRRADIANCE_GATHER_WITH_FAR] {
-            assert_eq!(gather_barriers_with(hash, true, false), NONE);
-            assert_eq!(gather_barriers_with(hash, false, true), NONE);
-        }
-        for other in ["36f04a4ed0ad1d9b", "6d7fe7745ab9c6d8", "f607780aa8e502d0", "214cae4f6e1ef745", ""] {
-            assert_eq!(gather_barriers_with(other, true, true), NONE, "{other}");
-        }
-    }
 
     /// A 16-byte block record: `x` and `y` as the loaders read them.
     fn record(x: u32, y: u32) -> [u8; 16] {
@@ -611,35 +456,6 @@ mod tests {
     #[test]
     fn packed_indices_len_falls_back_without_records() {
         assert_eq!(packed_indices_len(3, 2, &[]), 12 + 16 * 3 + 4 * 2 + 2 * 0x1FFFF + 256 + 4);
-        assert_eq!(packed_len_read(0, 2, |_, _| panic!("empty read")), packed_indices_len(0, 2, &[]));
-    }
-
-    #[test]
-    fn large_scan_reuses_one_chunk_and_includes_the_partial_tail() {
-        let chunk = RECORDS_SCRATCH_KEEP;
-        let blocks = (2 * chunk / 16 + 1) as u32;
-        for peak in [0, chunk - 16, chunk, 2 * chunk] {
-            let mut seen = 0;
-            let mut buffer = None;
-            let len = packed_len_read(blocks, 17, |offset, bytes| {
-                assert_eq!(offset, seen);
-                assert_eq!(bytes.len(), if offset == 2 * chunk { 16 } else { chunk });
-                assert_eq!(*buffer.get_or_insert(bytes.as_ptr()), bytes.as_ptr());
-                bytes.fill(0);
-                if (offset..offset + bytes.len()).contains(&peak) {
-                    bytes[peak - offset..][..16].copy_from_slice(&record(1 << 14, 7));
-                }
-                seen += bytes.len();
-                true
-            });
-            assert_eq!(seen, blocks as usize * 16);
-            assert_eq!(len, 12 + seen as u64 + 4 * 17 + 2 * 0x10007 + 260);
-        }
-        let failed = packed_len_read(blocks, 17, |offset, bytes| {
-            bytes.fill(0);
-            offset == 0
-        });
-        assert_eq!(failed, packed_indices_len(blocks, 17, &[]));
     }
 
     /// The thread's scratch is reused across calls: same allocation, no
@@ -754,7 +570,7 @@ mod tests {
         std::thread::spawn(|| {
             let (d0, d1) = (8u32, 5u32);
             let fallback = packed_indices_len(d0, d1, &[]);
-            let len = packed_len_read(d0, d1, |_, records| {
+            let len = packed_len_read(d0, d1, |records| {
                 read_records_with(
                     std::ptr::null(),
                     records,
@@ -774,7 +590,7 @@ mod tests {
             for i in 0..8u32 {
                 good.extend_from_slice(&record(0, if i == 2 { 0x10 } else { 0 }));
             }
-            let read = packed_len_read(d0, d1, |_, records| read_records(good.as_ptr(), records));
+            let read = packed_len_read(d0, d1, |records| read_records(good.as_ptr(), records));
             assert_eq!(read, packed_indices_len(d0, d1, &good));
             assert!(read < fallback);
         })

@@ -47,7 +47,7 @@ struct Owner {
 
 mod forward;
 mod lease;
-pub use lease::{Installation, lock_install, lock_install_pair};
+pub use lease::{InstallBusy, Installation, lock_install, lock_install_pair};
 
 pub fn lock_runner(app: &AppHandle, root: &Path, launcher: &Path) -> Result<Installation> {
     lock_install_pair(root, launcher)?.for_runner(&app.state::<Owner>().dir)
@@ -56,13 +56,13 @@ pub fn lock_runner(app: &AppHandle, root: &Path, launcher: &Path) -> Result<Inst
 // A background driver check is optional. It must never queue behind a game
 // or an update, or run the executable while another user is replacing it.
 #[cfg(any(windows, test))]
-pub fn probe<T>(root: &Path, check: impl FnOnce() -> Option<T>) -> Option<T> {
-    let _guard = lock_install(root).ok()?;
-    check()
+pub fn probe<T>(root: &Path, check: impl FnOnce() -> T) -> Result<T> {
+    let _guard = lock_install(root)?;
+    Ok(check())
 }
 
 pub fn lock_setup(id: &str, root: &Path, config: &crate::Config) -> Result<Option<Installation>> {
-    if !matches!(id, "nvprofile" | "gpupref" | "shaders") {
+    if !matches!(id, "nvprofile" | "gpupref" | "shaders" | "dxr") {
         return Ok(None);
     }
     // An update can temporarily remove the executable. In that case the
@@ -239,6 +239,7 @@ fn reserve(dir: &Path, spawn: impl FnOnce(&str) -> Result<()>) -> Result<()> {
     Ok(())
 }
 
+#[allow(dead_code)] // Only a self-update restarts the launcher.
 pub fn restart(app: &AppHandle, exe: &Path) -> Result<()> {
     reserve(&app.state::<Owner>().dir, |ticket| {
         process::command(exe)
@@ -259,17 +260,15 @@ mod tests {
         let install = tempfile::tempdir().unwrap();
         let root = install.path();
         let updating = lock_install(root).unwrap();
-        assert_eq!(
-            probe(root, || panic!("ran probe during replacement")),
-            None::<()>
-        );
+        assert!(probe(root, || panic!("ran probe during replacement"))
+            .unwrap_err().is::<InstallBusy>());
         drop(updating);
         assert_eq!(
             probe(root, || {
                 assert!(lock_install(root).is_err());
-                Some(2)
-            }),
-            Some(2)
+                2
+            }).unwrap(),
+            2
         );
         assert!(lock_install(root).is_ok());
     }
@@ -283,7 +282,7 @@ mod tests {
         let mut config = crate::Config::default();
         // The updater has already moved the old executable aside. A missing
         // fixture also makes it impossible for this test to invoke elevation.
-        config.paths.larp_exe = root.join("vodka.exe");
+        config.paths.larp_exe = root.join("water.exe");
         let pack = other.path().join("shader-replace");
         fs::create_dir(&pack).unwrap();
         let marker = pack.join(".shader-pack-version");

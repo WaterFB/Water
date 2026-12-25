@@ -26,9 +26,6 @@ pub const PARAMETER: u32 = 6;
 /// Description types (`ffx_api.h`, `ffx_api_dx12.h`, `ffx_upscale.h`,
 /// `ffx_framegeneration.h`).
 pub const QUERY_GET_VERSIONS: u64 = 4;
-/// `FFX_API_DESC_TYPE_OVERRIDE_VERSION`: chained to a creation, the provider
-/// version to make the effect with in place of the runtime's own pick.
-pub const OVERRIDE_VERSION: u64 = 5;
 pub const QUERY_GET_PROVIDER_VERSION: u64 = 6;
 pub const CREATE_BACKEND_DX12: u64 = 0x0000_0002;
 pub const CREATE_UPSCALE: u64 = 0x0001_0000;
@@ -241,63 +238,6 @@ struct GetVersions {
     names: *mut *const u8,
 }
 
-/// `ffxOverrideVersion`: forces a FidelityFX provider version id (one of
-/// [`versions`]' ids) for the creation it is chained to.
-#[repr(C)]
-pub struct OverrideVersion {
-    pub header: Header,
-    pub version_id: u64,
-}
-
-/// The providers to try making an effect with, in order: the one asked for
-/// (`None`: the runtime's own pick), then the runtime's pick, then each 3.x
-/// it offers. FSR 3.1 runs on every card: where the runtime lists a newer
-/// one (FSR 4's ML upscaler or frame generation) and then refuses to make
-/// it (driver, card or VRAM), the effect still comes up on 3.1 instead of
-/// leaving the title's context unmade.
-///
-/// Ported from larp-more-better v0.6.3 (GPL-3.0-or-later, `ffx::attempts`).
-pub(crate) fn attempts(offered: &[(u64, String)], asked: Option<u64>) -> Vec<Option<u64>> {
-    let mut order = vec![asked];
-    if asked.is_some() {
-        order.push(None);
-    }
-    order.extend(
-        offered
-            .iter()
-            .filter(|(id, name)| name.starts_with("3.") && asked != Some(*id))
-            .map(|(id, _)| Some(*id)),
-    );
-    order
-}
-
-/// Makes an effect with the first provider of [`attempts`] the runtime
-/// takes: `create` is called with the override to chain (`None`: no
-/// override, the runtime's pick) and returns the runtime's result and the
-/// handle. Returns the last result, the handle (null unless made) and the
-/// provider id forced, if one was.
-pub(crate) fn create_with_fallback(
-    offered: &[(u64, String)],
-    asked: Option<u64>,
-    mut create: impl FnMut(Option<&mut OverrideVersion>) -> (u32, Context),
-) -> (u32, Context, Option<u64>) {
-    let mut last = (ERROR, std::ptr::null_mut(), None);
-    for pick in attempts(offered, asked) {
-        let mut over = pick.map(|id| OverrideVersion { header: Header::new(OVERRIDE_VERSION), version_id: id });
-        let (result, handle) = create(over.as_mut());
-        if result == OK && !handle.is_null() {
-            return (result, handle, pick);
-        }
-        tracing::warn!(
-            result,
-            version = ?pick.and_then(|id| offered.iter().find(|(v, _)| *v == id).map(|(_, n)| n.as_str())),
-            "FidelityFX: the runtime refused this provider version; trying the next (FSR 4 -> FSR 3.1 fallback)"
-        );
-        last = (result, handle, pick);
-    }
-    last
-}
-
 /// `ffxQueryGetProviderVersion`.
 #[repr(C)]
 pub struct ProviderVersion {
@@ -462,60 +402,4 @@ fn load() -> Result<String, String> {
     let upscaler = names(CREATE_UPSCALE);
     let framegeneration = names(CREATE_FRAMEGENERATION);
     Ok(format!("FidelityFX loader {path}; upscaler versions {upscaler}; frame generation versions {framegeneration}"))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn offered() -> Vec<(u64, String)> {
-        vec![(0x400, "4.0.2".to_owned()), (0x314, "3.1.4".to_owned()), (0x310, "3.1.0".to_owned())]
-    }
-
-    #[test]
-    fn attempts_falls_back_from_default_or_asked_to_3x_providers() {
-        let offered = offered();
-        assert_eq!(attempts(&offered, None), vec![None, Some(0x314), Some(0x310)]);
-        assert_eq!(attempts(&offered, Some(0x400)), vec![Some(0x400), None, Some(0x314), Some(0x310)]);
-        assert_eq!(attempts(&offered, Some(0x314)), vec![Some(0x314), None, Some(0x310)]);
-        assert_eq!(attempts(&[], None), vec![None]);
-    }
-
-    #[test]
-    fn fsr4_refusal_falls_back_to_fsr31_with_an_override_chained() {
-        let offered = offered();
-        let mut tried = Vec::new();
-        let made = 0x1234usize as Context;
-        let (result, handle, forced) = create_with_fallback(&offered, None, |over| {
-            let pick = over.map(|o| {
-                assert_eq!(o.header.kind, OVERRIDE_VERSION);
-                assert!(o.header.next.is_null());
-                o.version_id
-            });
-            tried.push(pick);
-            // The runtime's own pick (FSR 4) is refused; 3.1.4 is made.
-            if pick == Some(0x314) { (OK, made) } else { (ERROR, std::ptr::null_mut()) }
-        });
-        assert_eq!(tried, vec![None, Some(0x314)]);
-        assert_eq!((result, handle, forced), (OK, made, Some(0x314)));
-    }
-
-    #[test]
-    fn the_runtimes_pick_is_kept_when_taken_and_every_refusal_is_returned() {
-        let offered = offered();
-        let made = 0x40usize as Context;
-        let mut calls = 0;
-        let taken = create_with_fallback(&offered, None, |over| {
-            calls += 1;
-            assert!(over.is_none(), "no override while the runtime's pick is taken");
-            (OK, made)
-        });
-        assert_eq!((taken, calls), ((OK, made, None), 1));
-        let refused = create_with_fallback(&offered, None, |_| (PARAMETER, std::ptr::null_mut()));
-        assert_eq!(refused.0, PARAMETER);
-        assert!(refused.1.is_null());
-        // A null handle with OK is a refusal too.
-        let null = create_with_fallback(&[], None, |_| (OK, std::ptr::null_mut()));
-        assert!(null.1.is_null());
-    }
 }

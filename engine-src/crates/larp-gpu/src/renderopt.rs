@@ -4,112 +4,26 @@ use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, TryLockError};
 
 use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER, ID3D12Resource};
 
-pub(crate) fn enabled(var: &str) -> bool {
-    // Opt-in render options. They are independent of slot locking.
+fn enabled(var: &str) -> bool {
+    // The other render options remain opt-in. They are independent of slot locking.
     std::env::var(var).is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
 }
 
-pub(crate) fn enabled_by_default(var: &str) -> bool {
-    // Opt-out render options validated on Tequila v0.2.0.
-    !std::env::var(var).is_ok_and(|v| opts_out(&v))
-}
-
-/// The values that turn an opt-out render option off.
-fn opts_out(value: &str) -> bool {
-    let value = value.trim();
-    ["0", "off", "false", "no"].iter().any(|off| value.eq_ignore_ascii_case(off))
-}
-
-/// `LARP_OPT_RELEASE_HELD` (default on since Wave 5): queue releases that
-/// do not wait for one another, and fence-settled host resources dropped
-/// on the reaper instead of the submitting thread.
 pub(crate) fn release_held() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| enabled_by_default("LARP_OPT_RELEASE_HELD"))
-}
-
-/// `LARP_HOST_BOUNDED_REAP` (default on): fence-settled COM drops go to the
-/// reaper in bounded batches ([`Limits::BOUNDED`]), so a burst of retired
-/// resources during fast cell streaming never stalls the submitting
-/// thread. Adapted from larp-more-better (GPL-3.0-or-later),
-/// `host/completion_reaper.rs`.
-pub(crate) fn bounded_reap() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| enabled_by_default("LARP_HOST_BOUNDED_REAP"))
+    *ENABLED.get_or_init(|| enabled("LARP_OPT_RELEASE_HELD"))
 }
 
 // Streaming bursts can touch several thousand descriptors in one drain.
-// Allocate the padded locks directly on the heap (1 MiB at most).
-/// The stripes of the original mapping (`LARP_DESCRIPTOR_STRIPES=0`):
-/// `index % 4096`.
+// Allocate the padded locks directly on the heap (256 KiB at most).
 const STRIPES: usize = 4096;
 
-/// How a heap's slots map to their stripe locks, fixed for the heap's life:
-/// every reader, writer and try-lock of a slot picks the same stripe.
-/// Adapted from larp-more-better v0.6.3 (GPL-3.0-or-later),
-/// `descriptor/host/stripes.rs`.
-///
-/// `LARP_DESCRIPTOR_STRIPES` (read once): `2` (default) hashes a slot into
-/// at most 16,384 cache-line locks with a Fibonacci multiply
-/// (`index * 0x9e3779b1 >> (32 - bits)`), so the power-of-two strides
-/// texture-view bursts write in (every 4096th slot under `index % 4096`)
-/// spread over the locks instead of piling onto a few across the 5–8
-/// subrender workers; `1` hashes into at most 1,024; `0` keeps the
-/// original `index % 4096`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Stripes {
-    bits: u32,
-    hash: bool,
-}
-
-/// The most hashed stripes (`LARP_DESCRIPTOR_STRIPES=2`, default): 2^14.
-const HASHED_BITS: u32 = 14;
-
-impl Stripes {
-    /// The mapping for a heap of `count` slots in mode `mode`.
-    pub(crate) fn new(count: usize, mode: u8) -> Self {
-        let cap = match mode {
-            0 => return Self { bits: STRIPES.trailing_zeros(), hash: false },
-            1 => 10,
-            _ => HASHED_BITS,
-        };
-        let bits = count.clamp(1, 1 << cap).next_power_of_two().trailing_zeros().clamp(6, cap);
-        Self { bits, hash: true }
-    }
-
-    /// The mode `LARP_DESCRIPTOR_STRIPES` asks for (2 when unset or unknown).
-    fn mode() -> u8 {
-        static MODE: OnceLock<u8> = OnceLock::new();
-        *MODE.get_or_init(|| {
-            let mode = parse_stripes_mode(std::env::var("LARP_DESCRIPTOR_STRIPES").ok().as_deref());
-            tracing::info!(mode, "descriptor slot locks: stripe mapping (LARP_DESCRIPTOR_STRIPES; 2 hashed 16384, 1 hashed 1024, 0 index % 4096)");
-            mode
-        })
-    }
-
-    /// How many locks the mapping uses.
-    pub(crate) fn len(&self) -> usize {
-        1 << self.bits
-    }
-
-    /// The stripe of slot `index`.
-    #[inline]
-    pub(crate) fn at(&self, index: u32) -> usize {
-        if self.hash {
-            (index.wrapping_mul(0x9e37_79b1) >> (32 - self.bits)) as usize
-        } else {
-            index as usize % STRIPES
-        }
-    }
-}
-
-/// `LARP_DESCRIPTOR_STRIPES`'s value as a mode: `0`, `1` or `2` (the
-/// default, also for an unset, empty or unknown value).
-fn parse_stripes_mode(value: Option<&str>) -> u8 {
-    match value.map(str::trim) {
-        Some("0") => 0,
-        Some("1") => 1,
-        _ => 2,
+#[inline]
+fn stripe_at(index: u32, len: usize) -> usize {
+    if len == STRIPES {
+        (index.wrapping_mul(0x9e37_79b1) >> (u32::BITS - STRIPES.ilog2())) as usize
+    } else {
+        index as usize % len
     }
 }
 
@@ -119,7 +33,6 @@ struct Stripe(Mutex<()>);
 pub(crate) struct Striped {
     locks: Box<[Stripe]>,
     keys: Box<[AtomicU64]>,
-    map: Stripes,
 }
 
 /// The record keys of a host heap. All changes to a slot go through its
@@ -146,22 +59,14 @@ impl Made {
         let striped = *STRIPED.get_or_init(|| {
             !std::env::var("LARP_VIEW_STRIPES").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false"))
         });
-        Self::with_mapping(count, striped.then(|| Stripes::new(count, Stripes::mode())))
+        Self::with_stripes(count, striped)
     }
 
-    #[cfg(test)]
     fn with_stripes(count: usize, striped: bool) -> Self {
-        Self::with_mapping(count, striped.then(|| Stripes::new(count, 0)))
-    }
-
-    fn with_mapping(count: usize, map: Option<Stripes>) -> Self {
-        if let Some(map) = map {
-            // The original mapping never made more locks than slots.
-            let locks = if map.hash { map.len() } else { count.clamp(1, STRIPES) };
+        if striped {
             Self::Striped(Box::new(Striped {
-                locks: (0..locks).map(|_| Stripe(Mutex::new(()))).collect(),
+                locks: (0..count.min(STRIPES)).map(|_| Stripe(Mutex::new(()))).collect(),
                 keys: (0..count).map(|_| AtomicU64::new(0)).collect(),
-                map,
             }))
         } else {
             Self::Single(Mutex::new(vec![0; count]))
@@ -169,23 +74,21 @@ impl Made {
     }
 
     pub(crate) fn lock(&self, index: u32) -> MadeSlot<'_> {
-        let index = index as usize;
         match self {
-            Self::Single(keys) => MadeSlot::Single(lock(keys), index),
+            Self::Single(keys) => MadeSlot::Single(lock(keys), index as usize),
             Self::Striped(table) => MadeSlot::Striped {
-                _lock: lock(&table.locks[table.map.at(index as u32)].0),
-                key: &table.keys[index],
+                _lock: lock(&table.locks[stripe_at(index, table.locks.len())].0),
+                key: &table.keys[index as usize],
             },
         }
     }
 
     pub(crate) fn try_lock(&self, index: u32) -> Option<MadeSlot<'_>> {
-        let index = index as usize;
         match self {
-            Self::Single(keys) => Some(MadeSlot::Single(try_lock(keys)?, index)),
+            Self::Single(keys) => Some(MadeSlot::Single(try_lock(keys)?, index as usize)),
             Self::Striped(table) => Some(MadeSlot::Striped {
-                _lock: try_lock(&table.locks[table.map.at(index as u32)].0)?,
-                key: &table.keys[index],
+                _lock: try_lock(&table.locks[stripe_at(index, table.locks.len())].0)?,
+                key: &table.keys[index as usize],
             }),
         }
     }
@@ -209,72 +112,26 @@ impl MadeSlot<'_> {
 
 #[cfg(test)]
 mod made_tests {
-    use super::{Made, STRIPES, Stripes, parse_stripes_mode};
+    use super::{Made, STRIPES, stripe_at};
 
     #[test]
-    fn descriptor_stripes_are_bounded_and_spread_regular_strides() {
-        for size in [0, 1, 63, 128, 4096, 1_000_000, u32::MAX as usize] {
-            for mode in [0, 1, 2] {
-                let map = Stripes::new(size, mode);
-                assert!((64..=16_384).contains(&map.len()), "{size} {mode}");
-                for i in 0..10_000 {
-                    assert!(map.at(i) < map.len());
-                }
+    fn hashed_4096_stripes_spread_power_of_two_strides_and_match_lock_try_lock() {
+        for stride in [64, 4096] {
+            let mut seen = [false; STRIPES];
+            for i in 0..256 {
+                seen[stripe_at(i * stride, STRIPES)] = true;
+            }
+            assert!(seen.into_iter().filter(|&hit| hit).count() > 200);
+        }
+        for len in [17, STRIPES + 1] {
+            let made = Made::with_stripes(len, true);
+            for i in 0..len as u32 {
+                let guard = made.lock(i);
+                assert!(made.try_lock(i).is_none());
+                drop(guard);
+                assert!(made.try_lock(i).is_some());
             }
         }
-        // A large view heap gets the full 16,384 hashed stripes by default.
-        let m = Stripes::new(1 << 20, 2);
-        assert_eq!(m.len(), 16_384);
-        assert_eq!(m.at(0), 0);
-        assert_eq!(m.at(1), (0x9e37_79b1u32 >> 18) as usize);
-        // Strides that alias under `% 4096` spread over the hashed stripes.
-        for stride in [64u32, 256, 1024, 4096] {
-            let hit: std::collections::HashSet<_> = (0..256).map(|i| m.at(i * stride)).collect();
-            assert!(hit.len() > 200, "stride {stride}: {} stripes", hit.len());
-        }
-        let legacy = Stripes::new(1 << 20, 0);
-        assert_eq!((0..256).map(|i| legacy.at(i * 4096)).collect::<std::collections::HashSet<_>>().len(), 1);
-        // A small heap needs no more locks than slots (at least 64).
-        assert_eq!(Stripes::new(100, 2).len(), 128);
-        assert_eq!(Stripes::new(1_000_000, 1).len(), 1024);
-    }
-
-    #[test]
-    fn stripes_mode_defaults_to_hashed_16384() {
-        assert_eq!(parse_stripes_mode(None), 2);
-        assert_eq!(parse_stripes_mode(Some("")), 2);
-        assert_eq!(parse_stripes_mode(Some("bogus")), 2);
-        assert_eq!(parse_stripes_mode(Some(" 2 ")), 2);
-        assert_eq!(parse_stripes_mode(Some("1")), 1);
-        assert_eq!(parse_stripes_mode(Some(" 0")), 0);
-        let legacy = Stripes::new(1_000_000, 0);
-        assert_eq!(legacy.len(), STRIPES);
-        for i in [0, 1, 4095, 4096, 999_999, u32::MAX] {
-            assert_eq!(legacy.at(i), i as usize % STRIPES);
-        }
-    }
-
-    #[test]
-    fn hashed_stripes_keep_every_slot_on_one_lock() {
-        let map = Stripes::new(1 << 16, 2);
-        let made = Made::with_mapping(1 << 16, Some(map));
-        // Neighbours never share a stripe (the hash spreads them); slots far
-        // apart do.
-        assert!((1..64).all(|b| map.at(b) != map.at(0)));
-        let a = 0;
-        let b = (1..1u32 << 16).find(|&b| map.at(b) == map.at(a)).expect("two slots sharing a stripe");
-        let mut first = made.lock(a);
-        first.set(7);
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
-                assert!(made.try_lock(a).is_none());
-                assert!(made.try_lock(b).is_none(), "slots on one stripe share its lock");
-            });
-        });
-        drop(first);
-        made.lock(b).set(9);
-        assert_eq!(made.lock(a).get(), 7);
-        assert_eq!(made.lock(b).get(), 9);
     }
 
     #[test]
@@ -285,7 +142,7 @@ mod made_tests {
         std::thread::scope(|scope| {
             scope.spawn(|| {
                 assert!(made.try_lock(0).is_none());
-                assert!(made.try_lock(STRIPES as u32).is_none());
+                assert!(made.try_lock(STRIPES as u32).is_some());
                 made.try_lock(1).expect("independent slot").set(123);
             });
         });
@@ -333,7 +190,7 @@ impl Mirror {
     pub(crate) fn new(words: usize, slots: usize) -> Option<Box<Self>> {
         static ENABLED: OnceLock<bool> = OnceLock::new();
         ENABLED
-            .get_or_init(|| enabled_by_default("LARP_OPT_VIEW_MIRROR"))
+            .get_or_init(|| enabled("LARP_OPT_VIEW_MIRROR"))
             .then(|| Box::new(Self::allocate(words, slots)))
     }
 
@@ -369,38 +226,9 @@ impl Mirror {
     }
 }
 
-/// How much the reaper takes at once and how much may wait for it before
-/// [`reap`] drops the rest on the caller's thread.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Limits {
-    /// Objects dropped per pass of the worker, outside the backlog lock.
-    slice: usize,
-    /// Objects waiting at most.
-    objects: usize,
-    /// Estimated bytes waiting at most.
-    bytes: u64,
-}
-
-impl Limits {
-    /// Before `LARP_HOST_BOUNDED_REAP`.
-    const WIDE: Self = Self { slice: 256, objects: 16_384, bytes: 64 << 20 };
-    /// 64-object passes, 12288 objects or 64 MiB waiting (larp-more-better's
-    /// completion reaper watermarks, the object count tripled for Tequila
-    /// 0.3.0: an ADS zoom or a Vice City fly-in retires thousands of small
-    /// mip textures at once, and past 4096 the rest went to WDDM `Release`
-    /// inline on the render thread).
-    const BOUNDED: Self = Self { slice: 64, objects: 12_288, bytes: 64 << 20 };
-
-    fn current() -> Self {
-        if bounded_reap() { Self::BOUNDED } else { Self::WIDE }
-    }
-
-    /// Whether one more object of `bytes` fits behind a backlog of
-    /// `objects` holding `held` bytes.
-    fn admits(self, objects: usize, held: u64, bytes: u64) -> bool {
-        objects < self.objects && bytes <= self.bytes.saturating_sub(held)
-    }
-}
+const MOST_OBJECTS: usize = 16_384;
+const MOST_BYTES: u64 = 64 << 20;
+const SLICE: usize = 256;
 
 pub(crate) struct Reaped {
     resource: ID3D12Resource,
@@ -437,23 +265,21 @@ impl Reaped {
 }
 
 fn reaper() {
-    use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_NORMAL};
-    // Normal priority: below normal, the reaper starves under heavy
-    // subrender load, its backlog fills and the drops spill inline onto
-    // the submitting and recording threads. (larp-more-better, GPL-3.0.)
+    use windows::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+    };
     // SAFETY: sets the priority of this worker only.
     unsafe {
-        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     }
-    let limits = Limits::current();
-    let mut slice = Vec::with_capacity(limits.slice);
+    let mut slice = Vec::with_capacity(SLICE);
     loop {
         {
             let mut backlog = lock(&BACKLOG);
             while backlog.pending.is_empty() {
                 backlog = WAKE.wait(backlog).unwrap_or_else(|e| e.into_inner());
             }
-            let count = backlog.pending.len().min(limits.slice);
+            let count = backlog.pending.len().min(SLICE);
             slice.extend(backlog.pending.drain(..count));
         }
         let count = slice.len();
@@ -485,12 +311,10 @@ pub(crate) fn reap(items: Vec<Reaped>) {
     }) {
         return;
     }
-    let limits = Limits::current();
     let mut overflow = Vec::new();
     let mut backlog = lock(&BACKLOG);
     for item in items {
-        // Past the watermark: dropped here, as without the worker.
-        if !limits.admits(backlog.objects, backlog.bytes, item.bytes) {
+        if backlog.objects == MOST_OBJECTS || item.bytes > MOST_BYTES - backlog.bytes {
             overflow.push(item);
             continue;
         }
@@ -504,38 +328,4 @@ pub(crate) fn reap(items: Vec<Reaped>) {
         WAKE.notify_one();
     }
     drop(overflow);
-}
-
-#[cfg(test)]
-mod reap_tests {
-    use super::{Limits, opts_out};
-
-    #[test]
-    fn opt_out_values_turn_default_on_options_off() {
-        for off in ["0", "off", "OFF", "false", "False", "no", "NO", " 0 ", "off\t"] {
-            assert!(opts_out(off), "{off:?}");
-        }
-        for on in ["1", "on", "true", "yes", "", "2"] {
-            assert!(!opts_out(on), "{on:?}");
-        }
-    }
-
-    #[test]
-    fn bounded_reap_takes_64_and_spills_past_12288_objects_or_64_mib() {
-        let b = Limits::BOUNDED;
-        assert_eq!((b.slice, b.objects, b.bytes), (64, 12_288, 64 << 20));
-        assert!(b.admits(0, 0, 0));
-        assert!(b.admits(4096, 0, 1), "an ADS burst past the old watermark still waits");
-        assert!(b.admits(12_287, 0, 1));
-        assert!(!b.admits(12_288, 0, 0), "the object watermark spills inline");
-        assert!(b.admits(10, (64 << 20) - 16, 16));
-        assert!(!b.admits(10, (64 << 20) - 16, 17), "the byte watermark spills inline");
-        assert!(!b.admits(0, 64 << 20, 1));
-        // An object larger than the whole budget never waits for the worker.
-        assert!(!b.admits(0, 0, (64 << 20) + 1));
-        // The earlier limits are kept for the opt-out.
-        let w = Limits::WIDE;
-        assert!(w.admits(12_288, 0, 0) && !w.admits(16_384, 0, 0));
-        assert!(w.slice > b.slice);
-    }
 }

@@ -1,303 +1,605 @@
-//! The host device's `GetRaytracingAccelerationStructurePrebuildInfo` answers,
-//! kept by input shape (`LARP_RT_BATCH_OPT` and `LARP_OPT_RT_PREBUILD_MEMO`,
-//! both on by default): the title's prebuild of a structure, the build of it,
-//! and every rebuild of the same shape after ask the driver once.
-//!
-//! Bounded to [`PREBUILD_KEPT_MOST`] shapes (a CLOCK keeps the ones in use) and
-//! kept for one device: another device, a removed device or a zero answer is
-//! asked directly and never kept. Diagnostics builds ask the driver again on
-//! one hit in [`VALIDATE_EVERY`] and stop keeping answers if it disagrees.
-//!
-//! Adapted from VODKA v0.8.0 (`rt/prebuild.rs`) / larp-more-better v0.6.3
-//! (`rt/opt.rs`), GPL-3.0-or-later.
+//! Per-device memo for the raw DXR prebuild triple. Only the two sizing
+//! paths opt in. The empty structure is always sized directly at startup.
 
-use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, RwLock};
+use std::collections::HashMap;
+use std::hash::{BuildHasher, RandomState};
+#[cfg(feature = "diagnostics")]
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 
+use smallvec::SmallVec;
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::core::Interface;
 
 type Inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS;
+type Geometry = D3D12_RAYTRACING_GEOMETRY_DESC;
 type Info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO;
+type Key = SmallVec<[u64; 10]>;
+const CAPACITY: usize = 4096;
+const MAX_TRIANGLES: usize = 32;
 
-/// Shapes kept at most (VODKA v0.8.0's bound): a frame's working set of
-/// bottom-level shapes, without the memo growing over a long drive.
-pub(super) const PREBUILD_KEPT_MOST: usize = 4096;
-
-/// Diagnostics builds check one hit in this many against the driver.
-#[cfg(feature = "diagnostics")]
-const VALIDATE_EVERY: u64 = 1024;
-
-// Use Tequila's complete u32 shape key (including procedural AABBs).
-// Preserve concurrent hits under the shared lock. Only the CLOCK hand
-// under the exclusive lock clears reference bits or evicts an entry.
-#[derive(Default)]
-pub(super) struct PrebuildKept {
-    sizes: HashMap<Arc<[u32]>, ([u64; 3], AtomicBool)>,
-    order: VecDeque<Arc<[u32]>>,
+pub(super) enum Site {
+    Title,
+    Job,
 }
 
-impl PrebuildKept {
-    pub(super) fn get(&self, key: &[u32]) -> Option<[u64; 3]> {
-        let (value, used) = self.sizes.get(key)?;
-        used.store(true, Ordering::Relaxed);
-        Some(*value)
-    }
+// Encode the effective inputs, after stand-ins and flag policy. Explicit
+// 32-bit lanes preserve unknown flag and format bits without hashing padding.
+fn pair(low: u32, high: u32) -> u64 {
+    u64::from(low) | (u64::from(high) << 32)
+}
 
-    pub(super) fn insert(&mut self, key: &[u32], sizes: [u64; 3]) {
-        self.put(key, sizes, PREBUILD_KEPT_MOST);
+fn shape(inputs: &Inputs, geometries: &[Geometry]) -> Option<Key> {
+    if inputs.DescsLayout != D3D12_ELEMENTS_LAYOUT_ARRAY {
+        return None;
     }
-
-    fn put(&mut self, key: &[u32], sizes: [u64; 3], cap: usize) {
-        if self.sizes.contains_key(key) {
-            return;
+    let mut key = Key::new();
+    key.push(pair(inputs.Type.0 as u32, inputs.Flags.0 as u32));
+    match inputs.Type {
+        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL if geometries.is_empty() => {
+            // SAFETY: host_inputs selects InstanceDescs for the top level.
+            let present = unsafe { inputs.Anonymous.InstanceDescs != 0 };
+            key.push(pair(inputs.NumDescs, u32::from(present)));
         }
-        while self.order.len() >= cap {
-            let oldest = self.order.pop_front().unwrap();
-            if self.sizes[&oldest].1.swap(false, Ordering::Relaxed) {
-                self.order.push_back(oldest);
-            } else {
-                self.sizes.remove(&oldest);
+        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL
+            if geometries.len() == inputs.NumDescs as usize
+                && geometries.len() <= MAX_TRIANGLES =>
+        {
+            // SAFETY: array layout selects pGeometryDescs. Only key the slice
+            // actually passed to the driver, without storing its pointer.
+            if unsafe { inputs.Anonymous.pGeometryDescs } != geometries.as_ptr() {
+                return None;
+            }
+            key.push(u64::from(inputs.NumDescs));
+            key.reserve(4 * geometries.len());
+            for g in geometries {
+                if g.Type != D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES {
+                    return None;
+                }
+                // SAFETY: checked the active geometry union member above.
+                let t = unsafe { g.Anonymous.Triangles };
+                let presence = u32::from(t.Transform3x4 != 0)
+                    | (u32::from(t.IndexBuffer != 0) << 1)
+                    | (u32::from(t.VertexBuffer.StartAddress != 0) << 2);
+                key.extend_from_slice(&[
+                    pair(g.Flags.0 as u32, presence),
+                    pair(t.IndexFormat.0 as u32, t.VertexFormat.0 as u32),
+                    pair(t.IndexCount, t.VertexCount),
+                    t.VertexBuffer.StrideInBytes,
+                ]);
             }
         }
-        let key = Arc::<[u32]>::from(key);
-        self.order.push_back(key.clone());
-        self.sizes.insert(key, (sizes, AtomicBool::new(false)));
+        _ => return None,
+    }
+    Some(key)
+}
+
+// The map compares full slices, including on hash collisions. The clock
+// shares their allocation and can sweep reference bits without rehashing.
+#[derive(Default)]
+struct Clock<S = RandomState> {
+    entries: HashMap<Arc<[u64]>, (Info, usize), S>,
+    slots: Vec<(Arc<[u64]>, bool)>,
+    hand: usize,
+}
+
+impl<S: BuildHasher> Clock<S> {
+    fn get(&mut self, key: &[u64]) -> Option<Info> {
+        let &(info, slot) = self.entries.get(key)?;
+        self.slots[slot].1 = true;
+        Some(info)
+    }
+
+    // Caller rechecked absence under the same lock.
+    fn insert(&mut self, key: &[u64], info: Info) {
+        let key: Arc<[u64]> = key.into();
+        let slot = if self.slots.len() < CAPACITY {
+            self.slots.push((key.clone(), true));
+            self.slots.len() - 1
+        } else {
+            while std::mem::take(&mut self.slots[self.hand].1) {
+                self.hand = (self.hand + 1) % CAPACITY;
+            }
+            let victim = self.hand;
+            self.entries.remove(&self.slots[victim].0);
+            self.slots[victim] = (key.clone(), true);
+            self.hand = (victim + 1) % CAPACITY;
+            victim
+        };
+        self.entries.insert(key, (info, slot));
     }
 }
 
-/// Read-mostly: every recorder takes the read lock for a hit, and the write
-/// lock only to insert a miss's answer (after asking the driver unlocked).
-static PREBUILD_KEPT: LazyLock<RwLock<PrebuildKept>> = LazyLock::new(RwLock::default);
-/// The device whose answers [`PREBUILD_KEPT`] holds (its interface pointer; 0: none yet).
-static PREBUILD_DEVICE: AtomicUsize = AtomicUsize::new(0);
-/// Set once the driver disagreed with a kept answer: nothing is kept after.
-static PREBUILD_OFF: AtomicBool = AtomicBool::new(false);
-/// Prebuilds answered from [`PREBUILD_KEPT`], and those asked of the driver.
-static PREBUILD_HITS: AtomicU64 = AtomicU64::new(0);
-static PREBUILD_ASKED: AtomicU64 = AtomicU64::new(0);
+pub(super) struct Memo {
+    // None permanently disables reuse on this device after a discrepancy.
+    cache: Mutex<Option<Clock>>,
+    stats: [Stats; 4],
+}
 
-/// Into `key`, everything of `inputs` a driver's prebuild may read (D3D12: the CPU fields of
-/// the inputs and of each geometry description, and whether each GPU address is null, never
-/// what an address points at nor its value): the type, flags, layout and count, and per
-/// geometry its type, flags, formats, counts, stride and which addresses are present. False
-/// (nothing kept) for an array-of-pointers layout or an unknown geometry type.
-///
-/// # Safety
-/// For a bottom level with `NumDescs > 0`, `pGeometryDescs` points to that many descriptions.
-pub(super) unsafe fn prebuild_key(inputs: &Inputs, key: &mut Vec<u32>) -> bool {
-    key.clear();
-    if inputs.DescsLayout != D3D12_ELEMENTS_LAYOUT_ARRAY {
-        return false;
+impl Memo {
+    pub(super) fn configured() -> Option<Box<Self>> {
+        std::env::var_os("LARP_RT_PREBUILD_MEMO")
+            .is_some_and(|v| v == "1")
+            .then(|| Box::new(Self::new()))
     }
-    let top = inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
-    key.extend_from_slice(&[inputs.Type.0 as u32, inputs.Flags.0 as u32, inputs.NumDescs]);
-    if top {
-        // SAFETY: a top level's union member.
-        key.push(u32::from(unsafe { inputs.Anonymous.InstanceDescs } != 0));
-        return true;
-    }
-    if inputs.NumDescs == 0 {
-        return true;
-    }
-    // SAFETY: the caller's.
-    let geometries = unsafe { std::slice::from_raw_parts(inputs.Anonymous.pGeometryDescs, inputs.NumDescs as usize) };
-    key.reserve(geometries.len() * 10);
-    for d in geometries {
-        key.extend_from_slice(&[d.Type.0 as u32, d.Flags.0 as u32]);
-        if d.Type == D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES {
-            // SAFETY: `d.Type` says triangles.
-            let t = unsafe { d.Anonymous.Triangles };
-            let stride = t.VertexBuffer.StrideInBytes;
-            let present = u32::from(t.Transform3x4 != 0)
-                | u32::from(t.IndexBuffer != 0) << 1
-                | u32::from(t.VertexBuffer.StartAddress != 0) << 2;
-            key.extend_from_slice(&[
-                t.IndexFormat.0 as u32,
-                t.VertexFormat.0 as u32,
-                t.IndexCount,
-                t.VertexCount,
-                stride as u32,
-                (stride >> 32) as u32,
-                present,
-            ]);
-        } else if d.Type == D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS {
-            // SAFETY: `d.Type` says boxes.
-            let a = unsafe { d.Anonymous.AABBs };
-            let stride = a.AABBs.StrideInBytes;
-            key.extend_from_slice(&[
-                a.AABBCount as u32,
-                (a.AABBCount >> 32) as u32,
-                stride as u32,
-                (stride >> 32) as u32,
-                u32::from(a.AABBs.StartAddress != 0),
-            ]);
-        } else {
-            key.clear();
-            return false;
+
+    fn new() -> Self {
+        Self {
+            cache: Mutex::new(Some(Clock::default())),
+            stats: Default::default(),
         }
     }
-    true
-}
 
-thread_local! {
-    /// The key [`prebuild_info`] looks up with, kept for the thread's next.
-    static PREBUILD_KEY: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
-}
+    fn query(
+        &self,
+        inputs: &Inputs,
+        geometries: &[Geometry],
+        site: Site,
+        healthy: impl Fn() -> bool,
+        driver: impl FnOnce() -> Info,
+    ) -> Info {
+        let top = inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
+        let stats = &self.stats[site as usize * 2 + usize::from(top)];
+        let direct = || stats.driver_ns.time(driver);
+        let lock = || {
+            stats
+                .lock_ns
+                .time(|| self.cache.lock().unwrap_or_else(|e| e.into_inner()))
+        };
+        let Some(key) = stats
+            .key_ns
+            .time(|| shape(inputs, geometries))
+            .filter(|_| healthy())
+        else {
+            stats.bypasses.add(1);
+            return direct();
+        };
+        stats
+            .key_bytes
+            .add(std::mem::size_of_val(key.as_slice()) as u64);
+        let hit = {
+            let mut guard = lock();
+            let Some(clock) = guard.as_mut() else {
+                drop(guard);
+                stats.bypasses.add(1);
+                return direct();
+            };
+            clock.get(&key)
+        };
+        if let Some(info) = hit {
+            if !stats.validate_hit() {
+                return info;
+            }
+        } else {
+            stats.misses.add(1);
+        }
 
-/// Whether the memo is for `device`: the first device to ask owns it, any other is asked
-/// directly (D3D12 sizes are the device's own).
-fn owned_by(owner: &AtomicUsize, device: usize) -> bool {
-    match owner.compare_exchange(0, device, Ordering::Relaxed, Ordering::Relaxed) {
-        Ok(_) => true,
-        Err(current) => current == device,
+        // Neither driver entry point runs under the mutex. A racing miss
+        // can publish first, or a sampled entry can be evicted in the meantime.
+        let info = direct();
+        let ok = healthy();
+        let mut guard = lock();
+        let Some(clock) = guard.as_mut() else {
+            return info;
+        };
+        let current = clock.get(&key);
+        if let Some(previous) = hit.into_iter().chain(current).find(|&old| old != info) {
+            let stale = guard.take();
+            drop(guard);
+            drop(stale);
+            tracing::error!(
+                ?previous,
+                ?info,
+                ?key,
+                "RT prebuild sizes disagree, disabling memo on this device"
+            );
+        } else if !ok || info.ResultDataMaxSizeInBytes == 0 {
+            stats.bypasses.add(1);
+        } else if current.is_none() {
+            clock.insert(&key, info);
+        }
+        info
+    }
+
+    #[cfg(feature = "diagnostics")]
+    pub(super) fn report(&self) {
+        for (stats, site) in
+            self.stats
+                .iter()
+                .zip(["title BLAS", "title TLAS", "job BLAS", "job TLAS"])
+        {
+            let hits = stats.hits.0.load(Relaxed);
+            let misses = stats.misses.0.load(Relaxed);
+            let bypasses = stats.bypasses.0.load(Relaxed);
+            if hits + misses + bypasses > 0 {
+                tracing::debug!(
+                    site,
+                    hits,
+                    misses,
+                    bypasses,
+                    hit_rate = hits as f64 / (hits + misses).max(1) as f64,
+                    key_bytes = stats.key_bytes.0.load(Relaxed),
+                    key_ns = stats.key_ns.0.load(Relaxed),
+                    lock_ns = stats.lock_ns.0.load(Relaxed),
+                    driver_ns = stats.driver_ns.0.load(Relaxed),
+                    "RT prebuild memo totals"
+                );
+            }
+        }
     }
 }
 
-/// Whether a fresh driver answer may be kept: a live device and a structure with a size
-/// (a removed device answers zeros, and a refused description answers zero).
-fn keepable(info: &Info, healthy: bool) -> bool {
-    healthy && info.ResultDataMaxSizeInBytes != 0
+// All counters and timers compile away outside diagnostics.
+#[derive(Default)]
+struct Counter(#[cfg(feature = "diagnostics")] AtomicU64);
+
+impl Counter {
+    fn add(&self, _amount: u64) {
+        #[cfg(feature = "diagnostics")]
+        self.0.fetch_add(_amount, Relaxed);
+    }
+
+    fn time<T>(&self, f: impl FnOnce() -> T) -> T {
+        #[cfg(feature = "diagnostics")]
+        let start = std::time::Instant::now();
+        let result = f();
+        #[cfg(feature = "diagnostics")]
+        self.add(start.elapsed().as_nanos() as u64);
+        result
+    }
 }
 
-fn sizes(info: &Info) -> [u64; 3] {
-    [info.ResultDataMaxSizeInBytes, info.ScratchDataSizeInBytes, info.UpdateScratchDataSizeInBytes]
+#[derive(Default)]
+struct Stats {
+    #[cfg(feature = "diagnostics")]
+    hits: Counter,
+    misses: Counter,
+    bypasses: Counter,
+    key_bytes: Counter,
+    key_ns: Counter,
+    lock_ns: Counter,
+    driver_ns: Counter,
 }
 
-/// The host device's prebuild of `inputs` (`batch_opt` and `opt::memo`: kept by
-/// [`prebuild_key`]).
-///
-/// # Safety
-/// As `GetRaytracingAccelerationStructurePrebuildInfo`: descriptions that live through the
-/// call, as `inputs` names them.
-pub(super) unsafe fn prebuild_info(device: &ID3D12Device5, inputs: &Inputs) -> Info {
-    let ask = || {
+impl Stats {
+    fn validate_hit(&self) -> bool {
+        #[cfg(feature = "diagnostics")]
+        {
+            self.hits.0.fetch_add(1, Relaxed) % 1024 == 1023
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            false
+        }
+    }
+}
+
+pub(super) fn query_prebuild(
+    ready: &super::Ready,
+    inputs: &Inputs,
+    geometries: &[Geometry],
+    site: Site,
+) -> Info {
+    let direct = || {
         let mut info = Info::default();
-        // SAFETY: the caller's.
-        unsafe { device.GetRaytracingAccelerationStructurePrebuildInfo(inputs, &mut info) };
+        // SAFETY: both callers keep the host_inputs array alive through
+        // this synchronous query. The driver reads no GPU addresses.
+        unsafe {
+            ready
+                .device
+                .GetRaytracingAccelerationStructurePrebuildInfo(inputs, &mut info)
+        };
         info
     };
-    if !super::batch_opt()
-        || !super::opt::memo()
-        || PREBUILD_OFF.load(Ordering::Relaxed)
-        || !owned_by(&PREBUILD_DEVICE, device.as_raw() as usize)
-    {
-        return ask();
-    }
-    PREBUILD_KEY.with_borrow_mut(|key| {
-        // SAFETY: the caller's.
-        if !unsafe { prebuild_key(inputs, key) } {
-            return ask();
-        }
-        let kept = PREBUILD_KEPT.read().unwrap_or_else(|e| e.into_inner()).get(key);
-        if let Some([result, scratch, update]) = kept {
-            #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
-            let hits = PREBUILD_HITS.fetch_add(1, Ordering::Relaxed);
-            let info = Info {
-                ResultDataMaxSizeInBytes: result,
-                ScratchDataSizeInBytes: scratch,
-                UpdateScratchDataSizeInBytes: update,
-            };
-            #[cfg(feature = "diagnostics")]
-            if hits % VALIDATE_EVERY == VALIDATE_EVERY - 1 {
-                let fresh = ask();
-                if sizes(&fresh) != sizes(&info) {
-                    PREBUILD_OFF.store(true, Ordering::Relaxed);
-                    tracing::error!(
-                        kept = ?sizes(&info),
-                        driver = ?sizes(&fresh),
-                        "host ray tracing: a kept prebuild size disagrees with the driver; prebuild sizes are \
-                         no longer kept"
-                    );
-                    return fresh;
-                }
-            }
-            return info;
-        }
-        // (asked with no lock held: the driver's call may take a while)
-        let info = ask();
-        PREBUILD_ASKED.fetch_add(1, Ordering::Relaxed);
-        // SAFETY: a plain query on a live device.
-        let healthy = unsafe { device.GetDeviceRemovedReason() }.is_ok();
-        if keepable(&info, healthy) {
-            PREBUILD_KEPT.write().unwrap_or_else(|e| e.into_inner()).insert(key, sizes(&info));
-        }
-        info
-    })
-}
-
-/// Prebuilds answered from those kept, and those asked of the driver ([`prebuild_info`]),
-/// since the last call (the diagnostics report's).
-#[cfg(feature = "diagnostics")]
-pub(super) fn prebuild_counts() -> (u64, u64) {
-    (PREBUILD_HITS.swap(0, Ordering::Relaxed), PREBUILD_ASKED.swap(0, Ordering::Relaxed))
+    let Some(memo) = &ready.prebuild else {
+        return direct();
+    };
+    // SAFETY: the interface belongs to this live Ready.
+    let healthy = || unsafe { ready.device.GetDeviceRemovedReason() }.is_ok();
+    memo.query(inputs, geometries, site, healthy, direct)
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::{ALLOW_COMPACTION, ALLOW_UPDATE, PERFORM_UPDATE, host_inputs};
     use super::*;
+    use std::cell::Cell;
+    use std::hash::{BuildHasherDefault, Hasher};
+    use std::sync::Barrier;
+    use windows::Win32::Graphics::Dxgi::Common::*;
 
-    #[test]
-    fn clock_retains_recent_shapes_and_bounds_misses() {
-        let mut cache = PrebuildKept::default();
-        for i in 1..=3 {
-            cache.put(&[i], [i as u64; 3], 3);
+    fn triangle() -> Geometry {
+        Geometry {
+            Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+            Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
+            Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+                Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                    Transform3x4: 16,
+                    IndexFormat: DXGI_FORMAT_R16_UINT,
+                    VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
+                    IndexCount: 300,
+                    VertexCount: 100,
+                    IndexBuffer: 32,
+                    VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+                        StartAddress: 64,
+                        StrideInBytes: 12,
+                    },
+                },
+            },
         }
-        assert_eq!(cache.get(&[1]), Some([1; 3]));
-        cache.put(&[4], [4; 3], 3);
-        assert!(cache.get(&[2]).is_none());
-        assert_eq!(cache.get(&[1]), Some([1; 3]));
-        assert_eq!(cache.order.len(), 3);
     }
 
-    #[test]
-    fn prebuild_cache_hits_under_concurrent_read_locks() {
-        let cache = RwLock::new(PrebuildKept::default());
-        cache.write().unwrap().insert(&[7, 8], [1, 2, 3]);
-        // Two readers at once: a hit never waits for another hit.
-        let a = cache.read().unwrap();
-        let b = cache
-            .try_read()
-            .expect("a second reader while the first holds its lock");
-        assert_eq!(a.get(&[7, 8]), Some([1, 2, 3]));
-        assert_eq!(b.get(&[7, 8]), Some([1, 2, 3]));
-        assert!(cache.try_write().is_err());
-        drop((a, b));
-        cache.write().unwrap().insert(&[9], [4, 5, 6]);
-        assert_eq!(cache.read().unwrap().sizes.len(), 2);
+    fn blas(gs: &[Geometry]) -> Inputs {
+        host_inputs(false, 0, 0, gs, 0)
     }
 
-    #[test]
-    fn prebuild_cache_deduplicates_concurrent_misses_and_evicts_one_answer() {
-        let mut cache = PrebuildKept::default();
-        let cap = PREBUILD_KEPT_MOST as u32;
-        assert_eq!(cap, 4096, "VODKA v0.8.0's bound");
-        for n in 0..=cap {
-            cache.insert(&[n], [n as u64, 2, 3]);
-            cache.insert(&[n], [n as u64, 2, 3]);
+    fn key(gs: &[Geometry]) -> Key {
+        shape(&blas(gs), gs).unwrap()
+    }
+
+    fn info(result: u64) -> Info {
+        Info {
+            ResultDataMaxSizeInBytes: result,
+            ScratchDataSizeInBytes: 0,
+            UpdateScratchDataSizeInBytes: 512,
         }
-        assert_eq!(cache.order.len(), cap as usize);
-        assert_eq!(cache.sizes.len(), cap as usize);
-        assert!(!cache.sizes.contains_key(&[0][..]));
-        assert_eq!(cache.sizes[&[1][..]].0, [1, 2, 3]);
-        assert_eq!(cache.sizes[&[cap][..]].0, [cap as u64, 2, 3]);
     }
 
     #[test]
-    fn the_memo_is_kept_for_the_first_device_only() {
-        let owner = AtomicUsize::new(0);
-        assert!(owned_by(&owner, 0x1000));
-        assert!(owned_by(&owner, 0x1000));
-        assert!(!owned_by(&owner, 0x2000), "another device asks the driver directly");
+    fn every_triangle_field_and_descriptor_order_matter() {
+        let base = triangle();
+        let original = key(&[base]);
+        let mut g = base;
+        g.Flags.0 ^= i32::MIN;
+        assert_ne!(original, key(&[g]));
+        assert_ne!(key(&[base, g]), key(&[g, base]));
+        assert_ne!(original, key(&[base, base]));
+        let mut inputs = blas(std::slice::from_ref(&base));
+        inputs.Flags.0 ^= i32::MIN;
+        assert_ne!(
+            original,
+            shape(&inputs, std::slice::from_ref(&base)).unwrap()
+        );
+        type Change = fn(&mut D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC);
+        let changes: [Change; 9] = [
+            |t| t.Transform3x4 = 0,
+            |t| t.IndexBuffer = 0,
+            |t| t.VertexBuffer.StartAddress = 0,
+            |t| t.IndexFormat = DXGI_FORMAT_R32_UINT,
+            |t| t.VertexFormat = DXGI_FORMAT_R32G32_FLOAT,
+            |t| t.IndexCount += 3,
+            |t| t.VertexCount += 1,
+            |t| t.VertexBuffer.StrideInBytes += 4,
+            |t| t.VertexBuffer.StrideInBytes += 1 << 32,
+        ];
+        for (i, change) in changes.into_iter().enumerate() {
+            let mut changed = base;
+            // SAFETY: triangle() initializes Triangles.
+            change(unsafe { &mut changed.Anonymous.Triangles });
+            assert_ne!(original, key(&[changed]), "mutation {i}");
+        }
+        let mut moved = base;
+        moved.Anonymous.Triangles.Transform3x4 = 4096;
+        moved.Anonymous.Triangles.IndexBuffer = 8192;
+        moved.Anonymous.Triangles.VertexBuffer.StartAddress = 16384;
+        assert_eq!(original, key(&[moved]));
     }
 
     #[test]
-    fn removed_devices_and_zero_answers_are_never_kept() {
-        let sized = Info { ResultDataMaxSizeInBytes: 4096, ScratchDataSizeInBytes: 512, UpdateScratchDataSizeInBytes: 0 };
-        assert!(keepable(&sized, true));
-        assert!(!keepable(&sized, false));
-        assert!(!keepable(&Info::default(), true));
-        assert_eq!(sizes(&sized), [4096, 512, 0]);
+    fn top_level_uses_count_and_instance_presence_only_for_addresses() {
+        let top = |count, addr| shape(&host_inputs(true, 0, count, &[], addr), &[]).unwrap();
+        assert_eq!(top(4, 1), top(4, u64::MAX));
+        assert_ne!(top(4, 0), top(4, 1));
+        assert_ne!(top(4, 1), top(5, 1));
+        let mut inputs = host_inputs(true, 0, 0, &[], 0);
+        inputs.Flags = blas(&[]).Flags;
+        assert_ne!(shape(&inputs, &[]).unwrap(), key(&[]));
+        assert!(shape(&inputs, &[triangle()]).is_none());
+    }
+
+    #[test]
+    fn unsupported_or_mismatched_shapes_always_call_the_driver() {
+        let memo = Memo::new();
+        let gs = [triangle(); 33];
+        assert_eq!(key(&gs[..32]).len(), 130);
+        let mut procedural = [triangle()];
+        procedural[0].Type = D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS;
+        let mut unknown = blas(&gs[..1]);
+        unknown.Type.0 = 99;
+        let mut layout = blas(&gs[..1]);
+        layout.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY_OF_POINTERS;
+        for (inputs, geometries) in [
+            (blas(&gs), &gs[..]),
+            (blas(&procedural), &procedural[..]),
+            (unknown, &gs[..1]),
+            (layout, &gs[..1]),
+            (blas(&gs[..2]), &gs[..1]),
+            (blas(&gs[..1]), &gs[1..2]),
+        ] {
+            assert!(shape(&inputs, geometries).is_none());
+            for n in [1, 2] {
+                assert_eq!(
+                    memo.query(&inputs, geometries, Site::Job, || true, || info(n)),
+                    info(n)
+                );
+            }
+        }
+        assert!(
+            memo.cache
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .entries
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn refit_compaction_and_rehydration_share_only_effective_inputs() {
+        let memo = Memo::new();
+        let gs = [triangle()];
+        let flags = ALLOW_UPDATE | ALLOW_COMPACTION;
+        let title = host_inputs(false, flags, 1, &gs, 0);
+        assert_eq!(
+            memo.query(&title, &gs, Site::Title, || true, || info(4096)),
+            info(4096)
+        );
+        let mut moved = gs;
+        moved[0].Anonymous.Triangles.IndexBuffer = 64;
+        let job = |flags| host_inputs(false, flags & !PERFORM_UPDATE, 1, &moved, 0);
+        // The title floor must never be stored as job scratch.
+        for f in [flags, flags | PERFORM_UPDATE] {
+            assert_eq!(
+                memo.query(&job(f), &moved, Site::Job, || true, || panic!("hit")),
+                info(4096)
+            );
+        }
+        for (f, size) in [(ALLOW_UPDATE, 2048), (ALLOW_COMPACTION, 1024)] {
+            assert_eq!(
+                memo.query(&job(f), &moved, Site::Job, || true, || info(size)),
+                info(size)
+            );
+        }
+    }
+
+    #[test]
+    fn devices_are_independent_and_failure_cannot_seed_or_serve_a_hit() {
+        let a = Memo::new();
+        let b = Memo::new();
+        let top = host_inputs(true, 0, 3, &[], 1);
+        let query =
+            |memo: &Memo, healthy, n| memo.query(&top, &[], Site::Job, || healthy, || info(n));
+        assert_eq!(query(&a, true, 0), info(0));
+        let ok = Cell::new(true);
+        assert_eq!(
+            a.query(
+                &top,
+                &[],
+                Site::Title,
+                || ok.get(),
+                || {
+                    ok.set(false);
+                    info(1)
+                }
+            ),
+            info(1)
+        );
+        assert!(a.cache.lock().unwrap().as_ref().unwrap().entries.is_empty());
+        assert_eq!(query(&a, true, 2), info(2));
+        assert_eq!(query(&b, true, 3), info(3));
+        assert_eq!(query(&a, false, 4), info(4));
+        assert_eq!(query(&a, true, 5), info(2));
+        assert_eq!(query(&b, true, 5), info(3));
+    }
+
+    #[derive(Default)]
+    struct Collide;
+    impl Hasher for Collide {
+        fn write(&mut self, _: &[u8]) {}
+        fn finish(&self) -> u64 {
+            0
+        }
+    }
+
+    #[test]
+    fn forced_collisions_compare_the_complete_slice() {
+        let mut clock = Clock::<BuildHasherDefault<Collide>>::default();
+        clock.insert(&[1, 2, 3], info(1));
+        clock.insert(&[1, 2, 4], info(2));
+        assert_eq!(clock.get(&[1, 2, 3]), Some(info(1)));
+        assert_eq!(clock.get(&[1, 2, 4]), Some(info(2)));
+        assert_eq!(clock.get(&[1, 2]), None);
+    }
+
+    #[test]
+    fn clock_is_bounded_and_gives_recent_hits_a_second_chance() {
+        let mut clock: Clock = Clock::default();
+        for i in 0..=CAPACITY as u64 {
+            clock.insert(&[i], info(i + 1));
+        }
+        assert_eq!(clock.get(&[0]), None);
+        assert_eq!(clock.get(&[1]), Some(info(2)));
+        clock.insert(&[CAPACITY as u64 + 1], info(99));
+        assert_eq!(clock.get(&[1]), Some(info(2)));
+        assert_eq!(clock.get(&[2]), None);
+        assert_eq!(clock.slots.len(), CAPACITY);
+        assert_eq!(clock.entries.len(), CAPACITY);
+    }
+
+    #[test]
+    fn racing_misses_recheck_before_publishing() {
+        for different in [false, true] {
+            let memo = Memo::new();
+            let barrier = Barrier::new(2);
+            std::thread::scope(|scope| {
+                for n in 0..2 {
+                    let (memo, barrier) = (&memo, &barrier);
+                    scope.spawn(move || {
+                        let top = host_inputs(true, 0, 3, &[], 1);
+                        let mut value = info(4096);
+                        if different {
+                            value.UpdateScratchDataSizeInBytes += n;
+                        }
+                        let answer = memo.query(
+                            &top,
+                            &[],
+                            Site::Job,
+                            || true,
+                            || {
+                                barrier.wait();
+                                value
+                            },
+                        );
+                        assert_eq!(answer, value);
+                    });
+                }
+            });
+            let guard = memo.cache.lock().unwrap();
+            assert_eq!(
+                guard.as_ref().map(|c| c.entries.len()),
+                (!different).then_some(1)
+            );
+        }
+    }
+
+    #[test]
+    fn reentrant_disagreement_disables_even_other_keys() {
+        let memo = Memo::new();
+        let top = host_inputs(true, 0, 3, &[], 1);
+        let answer = memo.query(
+            &top,
+            &[],
+            Site::Job,
+            || true,
+            || {
+                memo.query(&top, &[], Site::Title, || true, || info(1));
+                Info {
+                    ScratchDataSizeInBytes: 256,
+                    ..info(1)
+                }
+            },
+        );
+        assert_eq!(answer.ScratchDataSizeInBytes, 256);
+        assert!(memo.cache.lock().unwrap().is_none());
+        for n in [1, 2] {
+            assert_eq!(
+                memo.query(&blas(&[]), &[], Site::Job, || true, || info(n)),
+                info(n)
+            );
+        }
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn sampled_hit_returns_direct_value_and_disables_on_mismatch() {
+        let memo = Memo::new();
+        let top = host_inputs(true, 0, 3, &[], 1);
+        let query = |n| memo.query(&top, &[], Site::Title, || true, || info(n));
+        assert_eq!(query(1), info(1));
+        for _ in 1..1024 {
+            assert_eq!(query(2), info(1));
+        }
+        assert_eq!(query(2), info(2));
+        assert!(memo.cache.lock().unwrap().is_none());
     }
 }

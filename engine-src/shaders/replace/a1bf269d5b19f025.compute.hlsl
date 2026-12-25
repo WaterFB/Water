@@ -13,8 +13,8 @@
 // list, c = (n + 255) >> 8 (0x98-0xb4). The index is across the dispatch: in groups 1 to 31 it is at least
 // 256, so the range is empty while c t stays below 2^32 for every t of those groups (c up to 524,352, n up
 // to 134,234,112); then no thread of those groups loads, adds or stores a word (every access to A and B
-// and every LDS add is in the four loops, under that range: 0xb8, 0x27c, 0x330, 0x4b8).
-// All groups read the count. Provably empty groups skip the constants and scans. The scan is the console's:
+// and every LDS add is in the four loops, under that range: 0xb8, 0x27c, 0x330, 0x4b8; the count's load
+// and the constants' are made by every group). The scan is the console's:
 // thread t reads bin t, at LDS byte 4 t (0x12c), its console wave (64 threads, slot t >> 6) makes the
 // exclusive prefix (DPP, 0x138-0x1a8), lane 63 writes the wave's total at byte 1028 + 4 (t >> 6) (0x1d4),
 // thread 0 adds them up at bytes 1024 to 1036 (0x1f8-0x240), and thread t writes its bin's start at byte
@@ -107,24 +107,17 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
     uint t = (g << 8u) + index;                 // v7, 0x24
     uint t4 = t << 2u;                          // v5, 0x40
 
+    lds_st(t4, 0u);                             // 0x54
+
     // 0x60: the count, the dword at byte g * 32 of table 1 +0x0's buffer.
-    // The count, A and B descriptors occupy consecutive dwords in t252.
-    uint3 lists = table_lists.Load3((ud[1].y >> 5u) << 2u);
-    uint ce = lists.x;
+    uint ce = table_entry(ud[1].y, 0u);
     uint shift = view_shifts.Load(min(ce, 2097151u) << 2u);
     RWByteAddressBuffer counts = ResourceDescriptorHeap[min(ce, NULL_SLOT)];
     uint off = g << 5u;
     uint at = off + shift;
     uint n = counts.Load((min(at < shift ? off : at, MAX_BYTE) >> 2u) << 2u);
-    // Uniform count and group. For groups 1..31, t >= 256 and
-    // ceil(n / 256) * t >= n. At the bound, 524352 * 8191 < 2^32.
-    // Keep the original path for larger counts or group indices.
-    if (n == 0u || (g > 0u && g < 32u && n <= 134234112u))
-        return;
-
-    lds_st(t4, 0u);                             // 0x54
-    uint list_a = min(lists.y, NULL_SLOT);     // 0x44
-    uint list_b = min(lists.z, NULL_SLOT);     // 0x4c
+    uint list_a = min(table_entry(ud[1].y, 0x20u), NULL_SLOT);   // 0x44
+    uint list_b = min(table_entry(ud[1].y, 0x40u), NULL_SLOT);   // 0x4c
     GroupMemoryBarrierWithGroupSync();          // 0x6c
 
     // 0x74-0x90: the list's first element, c0 * g * c1.

@@ -73,9 +73,8 @@ pub(crate) fn dir() -> Option<&'static PathBuf> {
 
 /// The entries' folder: one of its own with the GPU capture library in
 /// the process, which the host takes no other run's pipelines with
-/// (`crate::pix`), under vkd3d-proton one for each host the blobs are
-/// made for ([`vkd3d_host`]), and on Windows one for each adapter and
-/// user-mode driver version ([`Driver::folder`]).
+/// (`crate::pix`), and under vkd3d-proton one for each host the blobs are
+/// made for ([`vkd3d_host`]).
 fn entries() -> Option<&'static Path> {
     static ENTRIES: OnceLock<PathBuf> = OnceLock::new();
     let dir = DIR.get()?;
@@ -86,154 +85,12 @@ fn entries() -> Option<&'static Path> {
                     dir.join("blobs-pix")
                 } else if let Some(host) = vkd3d_host() {
                     dir.join(format!("blobs-{host}"))
-                } else if let Some(folder) = driver().folder() {
-                    driver_entries(dir, driver(), &folder)
                 } else {
                     dir.join("blobs")
                 }
             })
             .as_path(),
     )
-}
-
-/// The host adapter (PCI vendor and device) and its user-mode driver's
-/// version, as DXGI gives them (`CheckInterfaceSupport(IDXGIDevice)`).
-///
-/// A blob's layout is the driver's own: a driver update refuses every blob
-/// the previous one made (`D3D12_ERROR_DRIVER_VERSION_MISMATCH`), while the
-/// D3D12 runtime's modules (which the warm manifest hashes) stay as they were.
-/// Without this in the folder's name and the manifest's identity a start
-/// after the update passed every pipeline over as warm, and the title then
-/// compiled each one at its first draw. All zeros when it is not known.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Driver {
-    pub(crate) vendor: u32,
-    pub(crate) device: u32,
-    pub(crate) umd: u64,
-}
-
-impl Driver {
-    /// The warm manifest's part (`super::manifest`): vendor, device and
-    /// version, little-endian.
-    pub(crate) fn identity(self) -> [u8; 16] {
-        let mut out = [0; 16];
-        out[..4].copy_from_slice(&self.vendor.to_le_bytes());
-        out[4..8].copy_from_slice(&self.device.to_le_bytes());
-        out[8..].copy_from_slice(&self.umd.to_le_bytes());
-        out
-    }
-
-    /// `blobs-<vendor>-<device>-<driver version>` in hex (4, 4 and 16
-    /// digits); `None` when the adapter is not known.
-    fn folder(self) -> Option<String> {
-        (self.vendor != 0 || self.device != 0)
-            .then(|| format!("blobs-{:04x}-{:04x}-{:016x}", self.vendor, self.device, self.umd))
-    }
-
-    /// The vendor, device and driver version of a folder [`Driver::folder`]
-    /// names; `None` for any other name.
-    fn of_folder(name: &str) -> Option<Self> {
-        let rest = name.strip_prefix("blobs-")?;
-        let mut fields = rest.split('-');
-        let (vendor, device, umd) = (fields.next()?, fields.next()?, fields.next()?);
-        let hex = |s: &str, len: usize| {
-            (s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
-                .then(|| u64::from_str_radix(s, 16).ok())
-                .flatten()
-        };
-        if fields.next().is_some() {
-            return None;
-        }
-        Some(Self { vendor: hex(vendor, 4)? as u32, device: hex(device, 4)? as u32, umd: hex(umd, 16)? })
-    }
-
-    /// Whether the entries in `other`'s folder were made by an earlier (or
-    /// later) driver of this same adapter: never to be read again by it.
-    fn superseded(self, other: Self) -> bool {
-        self.umd != 0 && other.umd != 0 && (self.vendor, self.device) == (other.vendor, other.device) && self.umd != other.umd
-    }
-}
-
-/// The host adapter's [`Driver`], read once from the host's device. All
-/// zeros under unit tests, with no host device, or when DXGI cannot say.
-pub(crate) fn driver() -> Driver {
-    static DRIVER: OnceLock<Driver> = OnceLock::new();
-    *DRIVER.get_or_init(|| {
-        if cfg!(test) {
-            return Driver::default();
-        }
-        let Some(host) = crate::host::host() else { return Driver::default() };
-        let found = adapter_driver(&host.device);
-        match found {
-            Some(driver) => tracing::info!(
-                vendor = format_args!("{:#06x}", driver.vendor),
-                device = format_args!("{:#06x}", driver.device),
-                umd = format_args!("{}.{}.{}.{}", driver.umd >> 48, driver.umd >> 32 & 0xffff, driver.umd >> 16 & 0xffff, driver.umd & 0xffff),
-                "pipeline blobs: this adapter's driver keys the pipelines kept on disk"
-            ),
-            None => tracing::warn!("pipeline blobs: the adapter's driver version is not known; a driver update will not set the kept pipelines apart"),
-        }
-        found.unwrap_or_default()
-    })
-}
-
-/// The adapter of `device` and its user-mode driver's version; the version
-/// is 0 if DXGI does not give it.
-fn adapter_driver(device: &ID3D12Device) -> Option<Driver> {
-    use windows::Win32::Graphics::Dxgi::{
-        CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIDevice, IDXGIFactory4,
-    };
-    use windows::core::Interface;
-    // SAFETY: plain calls on live objects; the description is copied out.
-    unsafe {
-        let factory = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
-        let adapter = factory.EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid()).ok()?;
-        let desc = adapter.GetDesc1().ok()?;
-        let umd = adapter.CheckInterfaceSupport(&IDXGIDevice::IID).map_or(0, |v| v as u64);
-        Some(Driver { vendor: desc.VendorId, device: desc.DeviceId, umd })
-    }
-}
-
-/// The folder `folder` under `dir` for `driver`'s entries. The first start
-/// after an upgrade takes over the flat `blobs` of earlier builds (renamed,
-/// in place: the driver itself refuses any blob of another version in it,
-/// and then the entry is replaced). Folders of this adapter's earlier
-/// drivers can never be read again, and are removed on a thread of their own.
-fn driver_entries(dir: &Path, driver: Driver, folder: &str) -> PathBuf {
-    let entries = dir.join(folder);
-    let legacy = dir.join("blobs");
-    if !entries.exists() && legacy.symlink_metadata().is_ok_and(|m| m.is_dir()) {
-        match std::fs::rename(&legacy, &entries) {
-            Ok(()) => tracing::info!(folder, "pipeline blobs: the kept pipelines of earlier builds now keyed by this driver"),
-            Err(e) => tracing::debug!(error = %e, "pipeline blobs: earlier builds' folder left as it is"),
-        }
-    }
-    let stale = superseded_folders(dir, driver);
-    if !stale.is_empty() {
-        let _ = std::thread::Builder::new().name("larp-blob-prune".into()).spawn(move || {
-            for path in stale {
-                match std::fs::remove_dir_all(&path) {
-                    Ok(()) => tracing::info!(path = %path.display(), "pipeline blobs: removed an earlier driver's pipelines"),
-                    Err(e) => tracing::debug!(error = %e, path = %path.display(), "pipeline blobs: an earlier driver's pipelines not removed"),
-                }
-            }
-        });
-    }
-    entries
-}
-
-/// The folders under `dir` of `driver`'s adapter made by another version of
-/// its driver ([`Driver::superseded`]); nothing that is not a folder of that
-/// exact form, nor a link.
-fn superseded_folders(dir: &Path, driver: Driver) -> Vec<PathBuf> {
-    let Ok(list) = std::fs::read_dir(dir) else { return Vec::new() };
-    list.flatten()
-        .filter(|entry| entry.file_type().is_ok_and(|t| t.is_dir()))
-        .filter(|entry| {
-            entry.file_name().to_str().and_then(Driver::of_folder).is_some_and(|other| driver.superseded(other))
-        })
-        .map(|entry| entry.path())
-        .collect()
 }
 
 /// Under vkd3d-proton, what it takes a cached blob by, as 16 hex digits:
@@ -359,6 +216,8 @@ pub(crate) fn prepare_host() {
 /// Host pipelines made, and created from their blobs, since the start.
 pub(crate) static MADE: AtomicU64 = AtomicU64::new(0);
 pub(crate) static LOADED: AtomicU64 = AtomicU64::new(0);
+/// The subset of successful loads that read a validated blob from disk.
+pub(super) static DISK_LOADED: AtomicU64 = AtomicU64::new(0);
 
 /// The pipeline creations running now: thread, what (load, make), the
 /// pipeline, and since when (`crate::host::now_us`).
@@ -410,8 +269,7 @@ impl Drop for Call {
 /// For the report when the host device is removed: the pipeline creations
 /// running at that moment.
 pub(crate) fn removal_note() -> String {
-    let calls = CALLS.lock().unwrap_or_else(|e| e.into_inner());
-    describe_calls(&calls, 0)
+    stall_snapshot(&CALLS)
 }
 
 /// The progress thread must not wait on a worker or format under its lock.
@@ -670,10 +528,25 @@ pub(crate) fn on_disk(name: &str) -> bool {
     std::fs::metadata(path_of(dir, name)).is_ok_and(|m| m.is_file() && m.len() > HEADER as u64)
 }
 
+#[derive(Clone, Copy)]
+enum BlobSource {
+    Queued,
+    Disk,
+}
+
+impl BlobSource {
+    fn accepted(self, loaded: &AtomicU64, disk_loaded: &AtomicU64) {
+        loaded.fetch_add(1, Relaxed);
+        if matches!(self, Self::Disk) {
+            disk_loaded.fetch_add(1, Relaxed);
+        }
+    }
+}
+
 /// What [`read`] found for a pipeline.
 enum Found {
     /// The host's blob.
-    Blob(Arc<[u8]>),
+    Blob(Arc<[u8]>, BlobSource),
     /// No entry.
     Absent,
     /// An entry that is short, of another tag or whose hash does not match.
@@ -683,7 +556,7 @@ enum Found {
 /// The entry named `name`: still in the writer's queue, or on disk.
 fn read(name: &str) -> Found {
     if let Some(blob) = QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|q| q.get(name)) {
-        return Found::Blob(blob.clone());
+        return Found::Blob(blob.clone(), BlobSource::Queued);
     }
     let Some(dir) = entries() else { return Found::Absent };
     let _zone = larp_tracy::zone!("pipeline blob: read");
@@ -693,7 +566,7 @@ fn read(name: &str) -> Found {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Found::Absent,
         Err(_) => Found::Damaged,
         Ok(bytes) => validated_payload(&bytes)
-            .map_or(Found::Damaged, |payload| Found::Blob(Arc::from(payload))),
+            .map_or(Found::Damaged, |payload| Found::Blob(Arc::from(payload), BlobSource::Disk)),
     };
     COUNTS.read.add(began.elapsed());
     found
@@ -876,7 +749,7 @@ pub(super) fn pipeline(
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     let began = Instant::now();
     let (found, replace) = match read(name) {
-        Found::Blob(blob) => {
+        Found::Blob(blob, source) => {
             let created = Instant::now();
             let made = {
                 let _call = call("load", name);
@@ -886,7 +759,7 @@ pub(super) fn pipeline(
                 Ok(pso) => {
                     COUNTS.with_blob[kind].add(created.elapsed());
                     COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
-                    LOADED.fetch_add(1, Relaxed);
+                    source.accepted(&LOADED, &DISK_LOADED);
                     crate::host::trail(|| {
                         format!(
                             "pipeline blobs: created {} from its blob in {:.1} ms",
@@ -1335,32 +1208,43 @@ fn metadata_pending() -> bool {
 /// Cumulative shader-translation and pipeline-blob cache counts since start
 /// (`pending_writes` is the live writer queue depth). Non-destructive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct CacheSummary {
-    shader_hits: u64,
-    shader_misses: u64,
-    shader_store_failures: u64,
-    loaded_with_blob: u64,
-    made_without: u64,
-    no_entry: u64,
-    damaged: u64,
-    refused: u64,
-    written: u64,
-    pending_writes: u64,
-    write_failed: u64,
-    no_blob_from_host: u64,
-    not_kept_no_room: u64,
+pub(super) struct CacheSummary {
+    pub(super) shader_hits: u64,
+    pub(super) shader_misses: u64,
+    pub(super) shader_store_failures: u64,
+    pub(super) loaded_with_blob: u64,
+    pub(super) made_without: u64,
+    pub(super) no_entry: u64,
+    pub(super) damaged: u64,
+    pub(super) refused: u64,
+    pub(super) written: u64,
+    pub(super) pending_writes: u64,
+    pub(super) write_failed: u64,
+    pub(super) no_blob_from_host: u64,
+    pub(super) not_kept_no_room: u64,
+}
+
+pub(super) fn write_failures() -> u64 {
+    COUNTS.write_failed.load(Relaxed)
+}
+
+pub(super) fn cache_summary() -> CacheSummary {
+    let (shader_hits, shader_misses) = crate::shader_cache::counts();
+    COUNTS.cache_summary(
+        (shader_hits, shader_misses, crate::shader_cache::store_failures()),
+        LOADED.load(Relaxed),
+        MADE.load(Relaxed),
+        &REFUSED,
+    )
 }
 
 /// The first drain may occur either before or after the render-phase fence.
 /// Report cumulative totals at both, without draining counters or flushing the writer.
 pub(super) fn report_cache_reuse(checkpoint: &'static str) {
-    let (shader_hits, shader_misses) = crate::shader_cache::counts();
-    let summary = COUNTS.cache_summary(
-        (shader_hits, shader_misses, crate::shader_cache::store_failures()),
-        LOADED.load(Relaxed),
-        MADE.load(Relaxed),
-        &REFUSED,
-    );
+    let summary = cache_summary();
+    if let Some(session) = super::evidence::session() {
+        session.checkpoint(checkpoint);
+    }
     // Normal launcher logs use info. Distinguish a manifest refresh
     // from driver refusals or a cache that cannot be persisted.
     tracing::info!(
@@ -1385,10 +1269,25 @@ pub(super) fn report_cache_reuse(checkpoint: &'static str) {
 /// Checkpoint a short startup even if the next sweep or normal exit
 /// never happens. The progress thread never waits for disk I/O.
 pub(super) fn startup_drained() {
-    if metadata_pending() {
+    // Even an unchanged, fully warm manifest needs a post-drain checkpoint.
+    let checkpoint = super::manifest::mode() != super::manifest::Mode::Off
+        && crate::cache_gc::startup_drained();
+    if checkpoint || metadata_pending() {
         request_save();
     }
     report_cache_reuse("startup");
+}
+
+pub(super) fn gc_idle() -> bool {
+    super::make::waiting() == 0 && super::make::making_now() == 0
+        && !super::make::bulk_building() && COUNTS.queue.load(Acquire) == 0
+        && write_failures() == 0 && !super::manifest::waiting()
+}
+
+pub(super) fn gc_removed(key: &[u8; 16]) {
+    if let Some(index) = DISK_INDEX.get() {
+        index.remove(key);
+    }
 }
 
 fn request_save() {
@@ -1471,6 +1370,37 @@ pub(crate) fn report() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queued_loads_are_not_disk_loads() {
+        let loaded = AtomicU64::new(0);
+        let disk = AtomicU64::new(0);
+        BlobSource::Queued.accepted(&loaded, &disk);
+        assert_eq!((loaded.load(Relaxed), disk.load(Relaxed)), (1, 0));
+        BlobSource::Disk.accepted(&loaded, &disk);
+        assert_eq!((loaded.load(Relaxed), disk.load(Relaxed)), (2, 1));
+    }
+
+    #[test]
+    fn rejected_queued_blob_retries_without_counting_a_load() {
+        let name = "test-refused-queued-blob";
+        let code = windows::core::HRESULT(0x8004_7a01u32 as i32);
+        let before = (LOADED.load(Relaxed), DISK_LOADED.load(Relaxed));
+        let attempts = RefCell::new(Vec::new());
+        QUEUED.lock().unwrap().get_or_insert_with(HashMap::new).insert(name.into(), Arc::from([7u8]));
+        let source = read(name);
+        let result = pipeline(name, "compute", |attempt| {
+            attempts.borrow_mut().push(attempt.cached.map(|bytes| bytes.to_vec()));
+            Err(windows::core::Error::from(code))
+        });
+        QUEUED.lock().unwrap().as_mut().unwrap().remove(name);
+        let refused = REFUSED.lock().unwrap().remove(&code.0);
+        assert!(matches!(source, Found::Blob(_, BlobSource::Queued)));
+        assert!(result.is_err());
+        assert_eq!(refused, Some(1));
+        assert_eq!(attempts.into_inner(), [Some(vec![7]), None]);
+        assert_eq!((LOADED.load(Relaxed), DISK_LOADED.load(Relaxed)), before);
+    }
 
     #[test]
     fn cache_summary_reads_cumulative_counters_without_resetting() {
@@ -1624,70 +1554,6 @@ mod tests {
         std::fs::remove_dir(dir.join("00"))?;
         std::fs::remove_dir(dir)?;
         std::fs::remove_dir(root)
-    }
-
-    #[test]
-    fn a_driver_names_its_own_folder_and_reads_it_back() {
-        let driver = Driver { vendor: 0x10de, device: 0x2684, umd: 0x0020_0010_000f_1234 };
-        let folder = driver.folder().unwrap();
-        assert_eq!(folder, "blobs-10de-2684-00200010000f1234");
-        assert_eq!(Driver::of_folder(&folder), Some(driver));
-        assert_eq!(Driver { umd: 0, ..driver }.folder().as_deref(), Some("blobs-10de-2684-0000000000000000"));
-        assert_eq!(Driver::default().folder(), None, "an unknown adapter keeps the flat folder");
-        for other in [
-            "blobs", "blobs-pix", "blobs-0123456789abcdef", "blobs-10de-2684", "blobs-10DE-2684-00200010000f1234",
-            "blobs-10de-2684-00200010000f12345", "blobs-10de-2684-00200010000f1234-x", "blobs-10de-268-00200010000f1234",
-        ] {
-            assert_eq!(Driver::of_folder(other), None, "{other}");
-        }
-        assert_eq!(driver.identity()[..4], 0x10de_u32.to_le_bytes());
-        assert_ne!(driver.identity(), Driver { umd: driver.umd + 1, ..driver }.identity());
-    }
-
-    #[test]
-    fn only_another_version_of_the_same_adapters_driver_is_superseded() {
-        let driver = Driver { vendor: 0x1002, device: 0x7550, umd: 0x001f_0000_0001_0002 };
-        assert!(driver.superseded(Driver { umd: 0x001f_0000_0001_0001, ..driver }));
-        assert!(driver.superseded(Driver { umd: 0x0020_0000_0000_0000, ..driver }));
-        assert!(!driver.superseded(driver));
-        assert!(!driver.superseded(Driver { device: 0x744c, umd: 1, ..driver }), "another card's pipelines are kept");
-        assert!(!driver.superseded(Driver { vendor: 0x10de, umd: 1, ..driver }));
-        assert!(!driver.superseded(Driver { umd: 0, ..driver }), "an unknown version is never removed");
-        assert!(!Driver { umd: 0, ..driver }.superseded(Driver { umd: 1, ..driver }));
-    }
-
-    #[test]
-    fn a_driver_update_takes_over_the_flat_folder_and_prunes_its_predecessor() -> std::io::Result<()> {
-        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
-        let root = std::env::temp_dir().join(format!("larp-blob-driver-{}-{nonce}", std::process::id()));
-        std::fs::create_dir(&root)?;
-        let old = Driver { vendor: 0x10de, device: 0x2684, umd: 0x0020_0010_000f_1000 };
-        let new = Driver { umd: 0x0020_0010_000f_2000, ..old };
-        let other_card = Driver { device: 0x2704, ..old };
-        // An earlier build's flat folder, with an entry.
-        let entry = path_of(&root.join("blobs"), "01000000000000000000000000000000");
-        std::fs::create_dir_all(entry.parent().unwrap())?;
-        std::fs::write(&entry, b"kept")?;
-        let first = driver_entries(&root, old, &old.folder().unwrap());
-        assert_eq!(first, root.join("blobs-10de-2684-00200010000f1000"));
-        assert!(!root.join("blobs").exists(), "taken over in place");
-        assert_eq!(std::fs::read(path_of(&first, "01000000000000000000000000000000"))?, b"kept");
-        std::fs::create_dir(root.join(other_card.folder().unwrap()))?;
-        std::fs::create_dir(root.join("blobs-pix"))?;
-        std::fs::write(root.join("blobs-10de-2684-00200010000f0fff"), b"a file, not a folder")?;
-        // The driver is updated: its predecessor's folder goes, nothing else.
-        let second = driver_entries(&root, new, &new.folder().unwrap());
-        assert_eq!(second, root.join("blobs-10de-2684-00200010000f2000"));
-        let began = Instant::now();
-        while first.exists() && began.elapsed() < Duration::from_secs(10) {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert!(!first.exists(), "the earlier driver's folder is removed");
-        assert!(root.join(other_card.folder().unwrap()).is_dir());
-        assert!(root.join("blobs-pix").is_dir());
-        assert!(root.join("blobs-10de-2684-00200010000f0fff").is_file());
-        assert!(superseded_folders(&root, new).is_empty());
-        std::fs::remove_dir_all(root)
     }
 
     const MIB: u64 = 1 << 20;

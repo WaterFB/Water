@@ -85,12 +85,12 @@ fn empty_config_has_the_windows_wire_defaults() {
             "bindings": "", "shaderReplace": "", "modsDir": ""
         },
         "launch": {
-            "console": "series-s", "resolution": "1664x936", "skipIntro": true,
-            "streamBudget": 384, "cardBudget": 5300, "keptMipsMb": 1,
+            "console": "series-s", "resolution": "default", "skipIntro": true,
+            "streamBudget": null, "cardBudget": null, "keptMipsMb": null, "lowVram": false,
             "ultimateEdition": true, "viceCityPack": true,
-            "dlssPreset": "default", "dlssInt8": "off", "rt": "hardware", "mipBias": -0.5,
+            "dlssPreset": "default", "dlssInt8": "off", "rt": "hardware", "mipBias": null,
             "subrenderWorkers": 0, "lazyPipelines": false, "prepareMode": "full",
-            "perfOverlay": false, "hidePipelineBanner": false, "autoMinimize": true,
+            "perfOverlay": false, "hidePipelineBanner": false, "autoMinimize": true, "autoRuntimes": true,
             "gameLanguage": "auto", "ultrawide": false, "disableNativeMods": false,
             "allowTearing": true, "vsync": false, "asyncCompute": true,
             "weatherFix": false, "rainFix": false, "gpuCrashDiagnostics": false,
@@ -132,21 +132,22 @@ fn initial_paths_distinguish_working_directory_portable_and_base() {
             assert!(!use_legacy_directory(&install, false));
             fs::create_dir(install.join("cache")).unwrap();
             fs::create_dir(install.join("data")).unwrap();
-            fs::write(install.join("vodka.exe"), "").unwrap();
+            fs::create_dir(install.join("engine")).unwrap();
+            fs::write(install.join("engine/water.exe"), "").unwrap();
             fs::write(install.join(GAME_EXE), "").unwrap();
             assert_eq!(initial().game_dir, install);
             assert_eq!(initial().data_dir, install.join("data"));
 
             fs::write(game.join(GAME_EXE), "").unwrap();
             fs::write(game.join("bindings.ini"), "").unwrap();
-            fs::write(game.join("vodka.exe"), "").unwrap();
+            fs::write(game.join("water.exe"), "").unwrap();
             fs::create_dir(game.join("data")).unwrap();
             fs::create_dir(game.join("cache")).unwrap();
             assert_eq!(
                 initial(),
                 Paths {
                     game_dir: game.clone(),
-                    larp_exe: install.join("vodka.exe"),
+                    larp_exe: install.join("engine").join("water.exe"),
                     bindings: game.join("bindings.ini"),
                     data_dir: game.join("data"),
                     cache_dir: install.join("cache"),
@@ -208,21 +209,23 @@ fn initial_environment_beats_discovery_but_saved_paths_win_on_reload() {
 fn migration_prefers_legacy_sibling_and_persists_repairs() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
-    let file = root.join("launcher-config.json");
+    let file = root.join("water-config.json");
     let old = root.join("old");
     fs::create_dir(&old).unwrap();
-    fs::write(old.join("vodka.exe"), "").unwrap();
-    fs::write(root.join("vodka.exe"), "").unwrap();
+    let stamp = format!("MZ\0VODKA-BUILD-ID:{};", env!("VODKA_BUILD_ID"));
+    fs::write(old.join("water.exe"), &stamp).unwrap();
+    fs::create_dir(root.join("engine")).unwrap();
+    fs::write(root.join("engine/water.exe"), &stamp).unwrap();
     let mut paths = Paths {
         larp_exe: old.join("LARP.EXE"),
         ..Paths::default()
     };
     assert!(config::migrate_core_exe(&mut paths, Some(root)));
-    assert_eq!(paths.larp_exe, old.join("vodka.exe"));
+    assert_eq!(paths.larp_exe, old.join("water.exe"));
     assert!(!config::migrate_core_exe(&mut paths, Some(root)));
     paths.larp_exe = old.join("missing.exe");
     assert!(config::migrate_core_exe(&mut paths, Some(root)));
-    assert_eq!(paths.larp_exe, root.join("vodka.exe"));
+    assert_eq!(paths.larp_exe, root.join("engine").join("water.exe"));
 
     for (workers, clamped) in [(0, 0), (1, 5), (5, 5), (6, 6), (7, 7), (8, 8), (99, 8)] {
         fs::write(
@@ -236,7 +239,7 @@ fn migration_prefers_legacy_sibling_and_persists_repairs() {
         )
         .unwrap();
         let loaded = Config::load(root).unwrap();
-        assert_eq!(loaded.paths.larp_exe, old.join("vodka.exe"));
+        assert_eq!(loaded.paths.larp_exe, old.join("water.exe"));
         assert_eq!(loaded.language, "auto");
         assert_eq!(loaded.launch.game_language, "auto");
         assert_eq!(loaded.launch.rt, "hardware");
@@ -250,10 +253,40 @@ fn migration_prefers_legacy_sibling_and_persists_repairs() {
 }
 
 #[test]
+fn launcher_palettes_and_legacy_colors_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = Config::default();
+    for preset in [
+        "ember", "obsidian", "paper", "vice", "ocean", "leonida", "zinc", "chalk",
+    ] {
+        config.theme.preset = preset.into();
+        config.save(dir.path()).unwrap();
+        assert_eq!(Config::load(dir.path()).unwrap().theme, config.theme);
+    }
+
+    // Ink was saved as Obsidian with explicit token overrides.
+    config.theme = serde_json::from_value(json!({
+        "preset": "obsidian",
+        "colors": {
+            "bg": "#000000", "bg-elevated": "#080808", "surface": "#111111",
+            "surface-hover": "#1d1d1d", "border": "#2c2c2c", "border-strong": "#686868",
+            "fg": "#ffffff", "fg-muted": "#c2c2c2", "fg-subtle": "#808080",
+            "accent": "#ffffff", "accent-fg": "#000000", "ok": "#ffffff",
+            "warn": "#b8b8b8", "danger": "#ffffff"
+        }
+    }))
+    .unwrap();
+    config.save(dir.path()).unwrap();
+    assert_eq!(Config::load(dir.path()).unwrap().theme, config.theme);
+    config.theme.preset = "unknown".into();
+    assert!(config.validate().is_err());
+}
+
+#[test]
 fn unknown_json_survives_a_clean_read_but_is_dropped_on_rewrite() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
-    let file = root.join("launcher-config.json");
+    let file = root.join("water-config.json");
     let exe = root.join("custom.exe");
     fs::write(&exe, "").unwrap();
     let mut input = json!({
@@ -280,11 +313,11 @@ fn unknown_json_survives_a_clean_read_but_is_dropped_on_rewrite() {
 #[test]
 fn malformed_json_bootstraps_with_a_notice_without_rewriting_the_file() {
     let temp = tempfile::tempdir().unwrap();
-    let file = temp.path().join("launcher-config.json");
+    let file = temp.path().join("water-config.json");
     fs::write(&file, "{").unwrap();
     let bootstrap = load_bootstrap(&Launcher::new(temp.path().to_owned())).unwrap();
     assert_eq!(bootstrap.config_path, file);
-    assert!(bootstrap.notice.unwrap().contains("launcher-config.json"));
+    assert!(bootstrap.notice.unwrap().contains("water-config.json"));
     assert_eq!(fs::read(&file).unwrap(), b"{");
 }
 
@@ -296,7 +329,7 @@ fn path_picker_contract_validates_type_extension_and_writable_ancestors() {
         GAME_EXE,
         "custom.EXE",
         "larp-launcher.exe",
-        "vodka-launcher.exe",
+        "water-launcher.exe",
         "file.INI",
         "file.DLL",
     ] {
@@ -360,7 +393,7 @@ fn path_picker_contract_validates_type_extension_and_writable_ancestors() {
     }
     for name in [
         "larp-launcher.exe",
-        "vodka-launcher.exe",
+        "water-launcher.exe",
         "file.INI",
         "missing.exe",
     ] {

@@ -5,7 +5,7 @@ use serde::de::DeserializeOwned;
 // v0.4.15 introduced the shared launcher/core build stamp.
 const FIRST_PAIRED_BUILD: &str = "0.4.15";
 
-fn stable(tag: &str) -> Option<SemVer> {
+pub(super) fn stable(tag: &str) -> Option<SemVer> {
     let version = parse_semver(tag)?;
     (tag == format!("v{}.{}.{}", version.major, version.minor, version.patch)).then_some(version)
 }
@@ -15,16 +15,13 @@ fn rollback_version(tag: &str) -> Result<SemVer> {
     ensure!(
         version >= parse_semver(FIRST_PAIRED_BUILD).unwrap()
             && version < parse_semver(CURRENT_VERSION).context("Invalid launcher version")?,
-        "Choose an older VODKA release from v{FIRST_PAIRED_BUILD} onward"
+        "Choose an older Water release from v{FIRST_PAIRED_BUILD} onward"
     );
     Ok(version)
 }
 
 pub(super) fn response_text(response: reqwest::blocking::Response, limit: u64) -> Result<String> {
-    ensure!(
-        allowed_update_url(response.url().as_str()),
-        "Unexpected release host"
-    );
+    ensure!(allowed_response_url(response.url()), "Unexpected release host");
     let mut text = String::new();
     response.take(limit + 1).read_to_string(&mut text)?;
     ensure!(
@@ -163,7 +160,7 @@ pub fn previous_releases() -> Result<Vec<UpdateInfo>> {
 // The checksum authenticates the ZIP against the release metadata. Check the
 // actual payload as well to catch mislabelled or mixed release artifacts.
 pub(super) fn build_stamp(exe: &[u8]) -> Result<&[u8]> {
-    ensure!(exe.starts_with(b"MZ"), "Not a VODKA executable");
+    ensure!(exe.starts_with(b"MZ"), "Not a Water executable");
     let mut stamp = None;
     for (offset, _) in exe.iter().enumerate().filter(|(_, b)| **b == b'V' || **b == b'W') {
         let Some(id) = exe[offset..]
@@ -180,18 +177,18 @@ pub(super) fn build_stamp(exe: &[u8]) -> Result<&[u8]> {
         {
             ensure!(
                 stamp.is_none_or(|prev| prev == id),
-                "Conflicting VODKA build IDs"
+                "Conflicting Water build IDs"
             );
             stamp = Some(id);
         }
     }
-    stamp.context("Missing VODKA build ID")
+    stamp.context("Missing Water build ID")
 }
 
 // A suffix alone does not prove this is a self-update artifact. The runner
 // also carries a build ID, so require the launcher's config filename as well.
 pub(super) fn launcher_backup(bytes: &[u8]) -> bool {
-    const CONFIG: &[u8] = b"launcher-config.json";
+    const CONFIG: &[u8] = b"water-config.json";
     build_stamp(bytes).is_ok() && bytes.windows(CONFIG.len()).any(|word| word == CONFIG)
 }
 
@@ -259,7 +256,8 @@ mod tests {
         ] {
             assert!(rollback_version(tag).is_err(), "{tag}");
         }
-        assert!(rollback_version("v0.4.15").is_ok());
+        // VODKA's own releases are all newer than Water's first ones, so none qualifies.
+        assert!(rollback_version("v0.4.15").is_err());
     }
 
     #[test]
@@ -279,7 +277,7 @@ mod tests {
                 .into_iter()
                 .map(|i| i.latest_version)
                 .collect::<Vec<_>>(),
-            ["0.5.0", "0.4.15"]
+            Vec::<String>::new()
         );
     }
 
@@ -310,9 +308,7 @@ mod tests {
         for word in [0xfeef04bdu32, 0x10000, 5, 0, 5, 0] {
             exe.extend(word.to_le_bytes());
         }
-        verify_pair("v0.5.0", core, &exe).unwrap();
-        assert!(verify_pair("v0.5.1", core, &exe).is_err());
-        exe[20] = b'f';
+        // A matching pair from a VODKA release is refused as well.
         assert!(verify_pair("v0.5.0", core, &exe).is_err());
         assert!(build_stamp(b"MZ...VODKA-BUILD-ID:dev;").is_err());
     }

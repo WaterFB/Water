@@ -31,9 +31,10 @@ use ::windows::{
 };
 use anyhow::{Context, Result, ensure};
 
-pub(crate) const NAME: &str = "Water 0.1.0.lnk";
-pub(crate) const ALTERNATE: Option<&str> = Some("Water 0.1.0 (quick play).lnk");
-const PLAY: &str = "Play Water 0.1.0";
+pub(crate) const NAME: &str = "Water.lnk";
+pub(crate) const LAUNCHER_NAME: &str = "Water Launcher.lnk";
+pub(crate) const ALTERNATE: Option<&str> = Some("Water (quick play).lnk");
+const PLAY: &str = "Play Water";
 
 fn with_link<T>(action: impl FnOnce(&IShellLinkW, &IPersistFile) -> Result<T>) -> Result<T> {
     struct Apartment;
@@ -117,6 +118,7 @@ pub(crate) fn remove(
     path: &Path,
     exe: &Path,
     original: &same_file::Handle,
+    entry: Entry,
     before_delete: impl FnOnce(),
 ) -> Result<()> {
     // Pin the actual entry against writes and renames. A replacement never
@@ -131,7 +133,7 @@ pub(crate) fn remove(
     ensure!(
         &pinned == original
             && pinned.as_file().metadata()?.is_file()
-            && inspect_file(pinned.as_file(), exe)? == Some(Entry::QuickPlay),
+            && inspect_file(pinned.as_file(), exe)? == Some(entry),
         "The desktop shortcut changed. The file was kept."
     );
     before_delete();
@@ -187,7 +189,7 @@ pub(crate) fn customize(path: &Path) -> Result<()> {
 #[test]
 fn shell_link_has_the_launcher_icon_and_working_directory() {
     let dir = tempfile::tempdir().unwrap();
-    let exe = dir.path().join("vodka-launcher.exe");
+    let exe = dir.path().join("water-launcher.exe");
     std::fs::write(&exe, b"fixture").unwrap();
     let path = dir.path().join(NAME);
     write(&path, &exe, Entry::QuickPlay).unwrap();

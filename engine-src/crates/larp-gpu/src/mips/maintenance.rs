@@ -64,39 +64,39 @@ pub(super) fn submit(frame: u64) {
         }
         return;
     }
-    // Don't let a delayed placement worker or busy publication batch
-    // starve eviction. A contended trim leaves the frame for the worker.
-    let trimmed = over_budget() && try_trim(&MIPS, &LAST_TRIM, frame);
     if !publish_ready(&READY, &MIPS) {
         return;
     }
     if mode == CompactionMode::Worker {
         let worker = WORKER.get_or_init(|| {
-            let priority = std::cell::Cell::new(None);
-            let prepared = std::cell::Cell::new(None);
+            let lowered = std::sync::Once::new();
             Ahead::start("larp-mip-compaction", 1, move |()| {
-                let pressure = over_budget();
-                if priority.get() != Some(pressure) && set_worker_priority(pressure) {
-                    priority.set(Some(pressure));
-                }
-                let frame = crate::frame::current();
-                if LAST_TRIM.load(Relaxed) != frame {
-                    if KEPT_BYTES.load(Relaxed) != 0 {
-                        let Some(mut guard) = Caller::Worker.acquire_write(&MIPS) else {
-                            return;
+                lowered.call_once(|| {
+                    // SAFETY: lowers only this background compaction worker's
+                    // priority so relocation never preempts title or list threads.
+                    unsafe {
+                        use windows::Win32::System::Threading::{
+                            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
                         };
-                        if LAST_TRIM.swap(frame, Relaxed) != frame
-                            && let Some(m) = guard.as_mut()
-                        {
-                            m.store.trim();
-                            sync_kept_bytes(m);
-                        }
-                    } else {
-                        LAST_TRIM.store(frame, Relaxed);
+                        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
                     }
+                });
+                let frame = crate::frame::current();
+                if LAST_TRIM.load(Relaxed) == frame {
+                    return;
                 }
-                // A successful synchronous trim must not suppress placement.
-                if prepared.replace(Some(frame)) == Some(frame) {
+                if KEPT_BYTES.load(Relaxed) != 0 {
+                    let Some(mut guard) = Caller::Worker.acquire_write(&MIPS) else {
+                        return;
+                    };
+                    if LAST_TRIM.swap(frame, Relaxed) == frame {
+                        return;
+                    }
+                    if let Some(m) = guard.as_mut() {
+                        m.store.trim();
+                        sync_kept_bytes(m);
+                    }
+                } else if LAST_TRIM.swap(frame, Relaxed) == frame {
                     return;
                 }
                 prepare(Caller::Worker);
@@ -109,25 +109,12 @@ pub(super) fn submit(frame: u64) {
             }
         }
     }
-    if trimmed || LAST_TRIM.load(Relaxed) == frame || try_trim(&MIPS, &LAST_TRIM, frame) {
+    if try_trim(&MIPS, &LAST_TRIM, frame) {
         prepare(Caller::Submission);
         if publish_ready(&READY, &MIPS) {
             LAST_REQUEST.store(frame, Relaxed);
         }
     }
-}
-
-fn over_budget() -> bool {
-    crate::cardmem::figures().is_some_and(|f| f.over_budget())
-}
-
-fn set_worker_priority(pressure: bool) -> bool {
-    use windows::Win32::System::Threading::{
-        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
-    };
-    let priority = if pressure { THREAD_PRIORITY_NORMAL } else { THREAD_PRIORITY_BELOW_NORMAL };
-    // SAFETY: The pseudo-handle targets only this compaction worker.
-    unsafe { SetThreadPriority(GetCurrentThread(), priority) }.is_ok()
 }
 
 // Optimized replay builds filter debug messages. Avoid timing and logging
@@ -232,34 +219,8 @@ fn users_all_shown(store: &Store, g: &Group) -> bool {
     }
 }
 
-/// Tequila (`LARP_MIP_HEAP_INDEX`, default on): rank lookup by binary search over the
-/// sparse heaps instead of a linear scan per texture; the first match wins, as with
-/// `position`.
-pub(super) fn sparse_heap_rank(sparse: &[u64], indexed: bool) -> impl Fn(u64) -> Option<usize> + '_ {
-    let index = (indexed && (16..=COMPACT_HEAPS).contains(&sparse.len())).then(|| {
-        let mut entries = [(0, 0); COMPACT_HEAPS];
-        for (rank, &heap) in sparse.iter().enumerate() {
-            entries[rank] = (heap, rank);
-        }
-        entries[..sparse.len()].sort_unstable();
-        entries
-    });
-    move |heap| {
-        let Some(entries) = &index else {
-            return sparse.iter().position(|&h| h == heap);
-        };
-        let entries = &entries[..sparse.len()];
-        let at = entries.partition_point(|&(h, _)| h < heap);
-        let &(h, rank) = entries.get(at)?;
-        (h == heap).then_some(rank)
-    }
-}
-
 fn candidates(lock: &RwLock<Option<Mips>>, sparse: &[u64], caller: Caller) -> Option<Vec<Group>> {
-    // Tequila (`LARP_MIP_HEAP_INDEX`): indexed rank lookup over the sparse heaps.
-    static INDEXED: OnceLock<bool> = OnceLock::new();
-    let indexed = *INDEXED.get_or_init(|| crate::renderopt::enabled_by_default("LARP_MIP_HEAP_INDEX"));
-    let rank = sparse_heap_rank(sparse, indexed);
+    let rank = |heap: u64| sparse.iter().position(|&h| h == heap);
     let mut guard = caller.acquire_read(lock)?;
     let has_sparse_kept = guard.as_ref().is_some_and(|m| {
         !m.store.kept.is_empty()

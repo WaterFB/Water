@@ -1,0 +1,3 @@
+# Keep exact bytes: shader pack files and translator sources are pinned by hash.
+engine-src/** -text
+launcher-src/** -text

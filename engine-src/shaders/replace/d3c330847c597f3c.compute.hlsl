@@ -29,7 +29,7 @@
 // The append (0xf68-0xfb0): an atomic add of 1 at byte class * 64 of table +0x20's buffer, the old value o; the
 // word (y << 16) | x stored at element c6 * class + o of table +0x40's typed buffer (all four channels).
 //
-// Lanes. No group-shared memory. The group is one console wave of 32 (0x84; wave32: exec_lo,
+// Lanes. No wave operation and no group-shared memory. The group is one console wave of 32 (0x84; wave32: exec_lo,
 // vcc_lo), so the console lane is the thread's index in its group, and nothing here depends on how the host makes
 // waves. What the console moves between lanes, each lane loads for itself: the header's heights, which thread 0
 // loads by scalar loads at fixed bytes (0x3c, 0x48) and writes to LDS dwords 0 to 3 (0x5c, 0x70) for every lane
@@ -43,10 +43,10 @@
 // count, a scalar (0xd00). So every lane's record is record v17 of that pass, and a lane's own load gives what
 // the console's lanes read from LDS (the 16-bit halves converted alike, v_cvt_f32_f16).
 //
-// Loops. Both modes visit records 1 through count when count is nonzero (0x434-0x438,
-// 0xa68-0xa6c). Coverage accumulates by OR, so the wave can stop once every active
-// lane has covered all its corners. Mode 1 tests both z faces of each xy corner
-// together, equivalent to the two console passes of four corners (0x9c0-0xa0c).
+// Loops. Each record loop runs to the console's own stop: mode 1 counts s25 from 0 and leaves at s25 + 1 == the
+// count (0xa10-0xa18), mode 2 counts v17 from 0 and leaves at v17 == the count (0xd00-0xd0c); each is entered only
+// when the count is not 0 (0x434-0x438, 0xa68-0xa6c), so each reads records 1 to the count. The eight corners'
+// loop of mode 1 is written whole: on the console it makes two passes of four corners (0x9c0-0xa0c).
 //
 // Tile x and y take t / c2 and t % c2, the console's (0xa8-0x148: the reciprocal of c2 scaled by 2^32 - 512, one
 // Newton step, the high product and two corrections): for every c2 from 1 to 2^32 - 1 and every float reciprocal
@@ -131,14 +131,24 @@ float3 to_world(float nx, float ny, float3 r0, float3 r1, float3 r2, float4 r3)
     return float3(mad(r3.w, x, r3.x), mad(r3.w, y, r3.y), mad(r3.w, z, r3.z));
 }
 
+// One record's planes: A, B, C in x and y, D, E in x, y and z; .x, .y, .z the coefficients, .w the constant.
+struct Volume { float3 a, b, c; float4 d, e; };
+
 float lo16(uint w) { return f16tof32(w & 0xFFFFu); }
 float hi16(uint w) { return f16tof32(w >> 16u); }
 
-// Keep the per-word shift, wrap and clamp for the unbounded record index.
-float3 load_plane(ByteAddressBuffer records, uint shift, uint off)
+// Record r: its 11 dwords at byte 44 r (0x488-0x490, 0xacc-0xb1c).
+Volume load_volume(ByteAddressBuffer records, uint shift, uint r)
 {
-    uint w = records.Load(shifted(off, shift));
-    return float3(hi16(w), lo16(w), asfloat(records.Load(shifted(off + 4u, shift))));
+    uint w[11];
+    [unroll] for (uint i = 0u; i < 11u; ++i) w[i] = records.Load(shifted(r * RECORD_BYTES + 4u * i, shift));
+    Volume v;
+    v.a = float3(hi16(w[5]), lo16(w[5]), asfloat(w[6]));
+    v.b = float3(hi16(w[7]), lo16(w[7]), asfloat(w[8]));
+    v.c = float3(hi16(w[9]), lo16(w[9]), asfloat(w[10]));
+    v.d = float4(hi16(w[0]), hi16(w[1]), hi16(w[2]), asfloat(w[3]));
+    v.e = float4(lo16(w[0]), lo16(w[1]), lo16(w[2]), asfloat(w[4]));
+    return v;
 }
 
 // A plane in x and y at (x, y): fma(a, x, legacy(b, y)) + c (0x5a8-0x638, 0xc18-0xcac).
@@ -146,26 +156,15 @@ float plane2(float3 p, float x, float y) { float s = mad(p.x, x, legacy(p.y, y))
 // A plane in x, y and z: fma(a, x, legacy(b, y)) + fma(c, z, d) (0x644-0x6c0).
 float plane3(float4 p, float x, float y, float z) { float s = mad(p.x, x, legacy(p.y, y)) + mad(p.z, z, p.w); return s; }
 
-// One bit per xy corner. Keep the sign-bit test, including the sign of zero.
-uint inside_xy(float3 a, float3 b, float3 c, float x, float y)
-{
-    return (asuint(plane2(a, x, y)) & asuint(plane2(b, x, y)) & asuint(plane2(c, x, y))) >> 31u;
-}
-
-uint xy_corners(ByteAddressBuffer records, uint shift, uint base, float2 x, float2 y)
-{
-    float3 a = load_plane(records, shift, base + 20u);
-    float3 b = load_plane(records, shift, base + 28u);
-    float3 c = load_plane(records, shift, base + 36u);
-    return inside_xy(a, b, c, x.x, y.x)
-         | (inside_xy(a, b, c, x.y, y.x) << 1u)
-         | (inside_xy(a, b, c, x.x, y.y) << 2u)
-         | (inside_xy(a, b, c, x.y, y.y) << 3u);
-}
+uint sign_all(float a, float b, float c) { return (asuint(a) & asuint(b) & asuint(c)) >> 31u; }
 
 [numthreads(32, 1, 1)]
 void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
 {
+    uint re = table_entry(0x0u);                                 // 0x28
+    ByteAddressBuffer records = ResourceDescriptorHeap[min(re, NULL_SLOT)];
+    uint rs = view_shift(re);
+
     uint t = ((group.x + ud[1].z) << 5u) + index;               // v7, 0x84
     uint ke = table_entry(0x60u);                                // 0x7c
     ByteAddressBuffer consts = ResourceDescriptorHeap[cbv_slot(ke)];
@@ -209,14 +208,9 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
     float maxy = max0(max0(lb.y, rb.y), max(max0(rt.y, lt.y), -BIG));
     float maxz = max0(max0(lb.z, rb.z), max(max0(rt.z, lt.z), -BIG));
 
-    uint re = table_entry(0x0u);                                 // 0x28
-    ByteAddressBuffer records = ResourceDescriptorHeap[min(re, NULL_SLOT)];
-    uint rs = view_shift(re);
-
     // 0x3c-0x48: the header's heights.
-    float3 heights = asfloat(records.Load3(8u + rs));
-    float H0 = asfloat(records.Load(24u + rs)), H1 = heights.y;
-    float H2 = heights.z, H3 = heights.x;
+    float H0 = asfloat(records.Load(24u + rs)), H1 = asfloat(records.Load(12u + rs));
+    float H2 = asfloat(records.Load(16u + rs)), H3 = asfloat(records.Load(8u + rs));
 
     uint cls;
     if (cb1.w != 1u)                                             // 0x104, 0x304
@@ -229,19 +223,22 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
         else
         {
             uint count = records.Load(rs);                      // 0xa58
-            uint covered = 0u;
+            uint in00 = 0u, in10 = 0u, in01 = 0u, in11 = 0u;    // each held twice on the console (0xce0-0xcfc)
             if (count != 0u)
             {
                 for (uint rec = 0u;;)
                 {
                     ++rec;                                      // 0xac0, 0xbe4
-                    covered |= xy_corners(records, rs, rec * RECORD_BYTES, float2(minx, maxx), float2(miny, maxy));
+                    Volume v = load_volume(records, rs, rec);   // 0xacc-0xb80
+                    in00 |= sign_all(plane2(v.a, minx, miny), plane2(v.b, minx, miny), plane2(v.c, minx, miny));
+                    in10 |= sign_all(plane2(v.a, maxx, miny), plane2(v.b, maxx, miny), plane2(v.c, maxx, miny));
+                    in01 |= sign_all(plane2(v.a, minx, maxy), plane2(v.b, minx, maxy), plane2(v.c, minx, maxy));
+                    in11 |= sign_all(plane2(v.a, maxx, maxy), plane2(v.b, maxx, maxy), plane2(v.c, maxx, maxy));
                     if (rec == count) break;                    // 0xd00
-                    if (WaveActiveAllTrue(covered == 0xfu)) break;
                 }
             }
-            bool all = covered == 0xfu;
-            bool none = covered == 0u;
+            bool all = in00 != 0u && in10 != 0u && in01 != 0u && in11 != 0u;
+            bool none = (in00 | in10 | in01 | in11) == 0u;
             cls = none ? 0u : 2u;                               // 0xe88
             if (all)                                            // 0xe90
             {
@@ -297,41 +294,36 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
         {
             float dz = maxz - minz;                     // 0x30c
             uint count = records.Load(rs);                      // 0x420
-            uint covered = 0u;
+            uint inside[8] = { 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u };
             if (count != 0u)
             {
                 for (uint rec = 0u;;)
                 {
-                    uint base = (rec + 1u) * RECORD_BYTES;
-                    uint mask = xy_corners(records, rs, base, float2(minx, maxx), float2(miny, maxy));
-                    // D and E can only reject more corners. Avoid both planes on an xy miss.
-                    [branch] if (mask != 0u)
+                    Volume v = load_volume(records, rs, rec + 1u);  // 0x478-0x4f4
+                    float a00 = plane2(v.a, minx, miny), b00 = plane2(v.b, minx, miny), c00 = plane2(v.c, minx, miny);
+                    float a10 = plane2(v.a, maxx, miny), b10 = plane2(v.b, maxx, miny), c10 = plane2(v.c, maxx, miny);
+                    float a01 = plane2(v.a, minx, maxy), b01 = plane2(v.b, minx, maxy), c01 = plane2(v.c, minx, maxy);
+                    float a11 = plane2(v.a, maxx, maxy), b11 = plane2(v.b, maxx, maxy), c11 = plane2(v.c, maxx, maxy);
+                    // 0x63c-0xa0c: corner k at (k & 1 ? max x : min x, k & 2 ? max y : min y,
+                    // min z + (k & 4 ? max z - min z : 0)).
+                    [unroll] for (uint k = 0u; k < 8u; ++k)
                     {
-                        uint w0 = records.Load(shifted(base, rs));
-                        uint w1 = records.Load(shifted(base + 4u, rs));
-                        uint w2 = records.Load(shifted(base + 8u, rs));
-                        float4 d = float4(hi16(w0), hi16(w1), hi16(w2), asfloat(records.Load(shifted(base + 12u, rs))));
-                        float4 e = float4(lo16(w0), lo16(w1), lo16(w2), asfloat(records.Load(shifted(base + 16u, rs))));
-                        uint volumeMask = 0u;
-                        [unroll] for (uint k = 0u; k < 4u; ++k)
-                        {
-                            float x = (k & 1u) != 0u ? maxx : minx;
-                            float y = (k & 2u) != 0u ? maxy : miny;
-                            [unroll] for (uint face = 0u; face < 2u; ++face)
-                            {
-                                float z = (face != 0u ? dz : 0.0f) + minz;
-                                uint in3 = (asuint(plane3(d, x, y, z)) & asuint(plane3(e, x, y, z))) >> 31u;
-                                volumeMask |= in3 << (k + 4u * face);
-                            }
-                        }
-                        covered |= volumeMask & (mask | (mask << 4u));
+                        float z = (((k >> 2u) & 1u) != 0u ? dz : 0.0f) + minz;
+                        float x = (k & 1u) != 0u ? maxx : minx;
+                        float y = (k & 2u) != 0u ? maxy : miny;
+                        uint in2 = (k & 3u) == 0u ? sign_all(a00, b00, c00)
+                                 : (k & 3u) == 1u ? sign_all(a10, b10, c10)
+                                 : (k & 3u) == 2u ? sign_all(a01, b01, c01)
+                                 : sign_all(a11, b11, c11);
+                        uint in3 = (asuint(plane3(v.d, x, y, z)) & asuint(plane3(v.e, x, y, z))) >> 31u;
+                        inside[k] |= in2 & in3;
                     }
                     ++rec;                                      // 0xa10
                     if (rec == count) break;                    // 0xa14
-                    if (WaveActiveAllTrue(covered == 0xffu)) break;
                 }
             }
-            bool all = covered == 0xffu, none = covered == 0u;
+            bool all = true, none = true;
+            [unroll] for (uint k = 0u; k < 8u; ++k) { all = all && inside[k] != 0u; none = none && inside[k] == 0u; }
             cls = all ? 1u : (none ? 0u : 2u);                  // 0xd40-0xdd0
         }
     }

@@ -845,8 +845,7 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
         tile_mask = ld4_rw(s_tilemasks, tile * 16u);
         uint4 vis = asuint(tex(s_vis).Load(int3(px, py, 0)));
         float fx = float(px), fy = float(py);
-        float2 scale = asfloat(srv(s_consts).Load2(near(s_consts, 0x4cu)));
-        float s40 = scale.x, s41 = scale.y;
+        float s40 = ldf(s_consts, 0x4cu), s41 = ldf(s_consts, 0x50u);
         float ndc_y = mad(-(fy + fy), s41, 1.0f);    // v7 at 0x14c
         float ndc_x = mad(fx + fx, s40, -1.0f);      // v17 at 0x154
         if (vis.y != 0u) {
@@ -854,15 +853,11 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
             uint obj = (vis.y & 0xffffu) - 1u;   // v15
             uint inst = vis.y >> 16u;            // v10
             uint2 c1 = table_cbv(s_cbv, 1u);   // s38, s39
-            // These constant runs are contiguous even with the raw view shift.
-            float4 c8 = asfloat(srv(s_consts).Load4(near(s_consts, 0x08u)));
-            float4 c12 = asfloat(srv(s_consts).Load4(near(s_consts, 0x18u)));
-            float3 c32 = asfloat(srv(s_consts).Load3(near(s_consts, 0x28u)));
-            float2 c42 = asfloat(srv(s_consts).Load2(near(s_consts, 0x44u)));
-            float s8 = c8.x, s9 = c8.y, s10 = c8.z, s11 = c8.w;
-            float s12 = c12.x, s13 = c12.y, s14 = c12.z, s15 = c12.w;
-            float s32 = c32.x, s33 = c32.y, s34 = c32.z;
-            float s42 = c42.x, s43 = c42.y;
+            float s8 = ldf(s_consts, 0x08u), s9 = ldf(s_consts, 0x0cu), s10 = ldf(s_consts, 0x10u);
+            float s11 = ldf(s_consts, 0x14u), s12 = ldf(s_consts, 0x18u), s13 = ldf(s_consts, 0x1cu);
+            float s14 = ldf(s_consts, 0x20u), s15 = ldf(s_consts, 0x24u);
+            float s32 = ldf(s_consts, 0x28u), s33 = ldf(s_consts, 0x2cu), s34 = ldf(s_consts, 0x30u);
+            float s42 = ldf(s_consts, 0x44u), s43 = ldf(s_consts, 0x48u);
             float gx = s42 * (s40 * (fx + 0.5f)), gy = s43 * (s41 * (fy + 0.5f));   // v_mul_f32
             nv = octahedral(mad(asfloat(0x3c008081u), float(vis.z >> 24u), -1.0f),
                             mad(asfloat(0x3c008081u), float(vis.w >> 24u), -1.0f));
@@ -870,9 +865,8 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
             // console's index is then past the view's records and its three loads give 0.
             bool has_obj = (vis.y & 0xffffu) != 0u;
             uint fields = has_obj ? ldn_rw(s_objects, obj * 12u + 8u) : 0u;    // v19
-            uint2 instance = srv(s_instances).Load2(near(s_instances, inst * 48u + 28u)); // inst < 2^16
-            uint inst28 = instance.x;                // v20
-            uint kword = instance.y & 0xffffu;       // v10
+            uint inst28 = ldn(s_instances, inst * 48u + 28u);            // v20; inst < 2^16 (0x1c0)
+            uint kword = ldn(s_instances, inst * 48u + 32u) & 0xffffu;   // v10
             float depth = tex(s_depth).Load(int3(uint(gx), uint(gy), 0)).x;
             uint mask_set = (fields & c1.x) >> (firstbitlow(c1.x) & 31u);     // v11
             uint part = (fields & c1.y) >> (firstbitlow(c1.y) & 31u);         // v9
@@ -897,10 +891,9 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
                 Vertices v;
                 v.slot = heap_slot(w1 << 5u);
                 ByteAddressBuffer vb = srv_nu(v.slot);
-                uint3 attributes = vb.Load3(near(v.slot, 0u));
-                v.pos_word = attributes.x;
-                v.val_word = attributes.y;
-                v.nrm_word = attributes.z;
+                v.pos_word = vb.Load(near(v.slot, 0u));
+                v.val_word = vb.Load(near(v.slot, 4u));
+                v.nrm_word = vb.Load(near(v.slot, 8u));
                 v.qbase = 0.0f; v.qorder = 0u; v.qscale = 0.0f;
                 if ((v.pos_word & 31u) == 2u) {
                     uint4 qw = vb.Load4(near(v.slot, 96u));
@@ -1072,9 +1065,7 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
 
     // 0x2e6c-0x30f0: the normal encoded to 12:12 octahedral and decoded again; the variance of the
     // turned normal over the quad.
-    float s4 = ldf(s_cb2, 0x620u);
-    float2 c2 = asfloat(srv(s_cb2).Load2(near(s_cb2, 0x6c0u)));
-    float s2 = c2.x, s3 = c2.y;
+    float s4 = ldf(s_cb2, 0x620u), s2 = ldf(s_cb2, 0x6c0u), s3 = ldf(s_cb2, 0x6c4u);
     float f24 = 1.0f / (s3 - s2);
     float3 own = float3(r19, r20, r18);
     float3 l0 = quad_turned(p.quad, own), l1 = quad_turned(p.quad + 1u, own), l2 = quad_turned(p.quad + 2u, own);

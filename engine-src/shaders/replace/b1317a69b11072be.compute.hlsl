@@ -72,10 +72,8 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
         return;
 
     // Hoist input & output buffer handles once outside both inner loops.
-    // Table entries +0 and +32 occupy consecutive dwords in t252.
-    uint2 slots = min(table_lists.Load2((table0 >> 5u) << 2u), NULL_SLOT);
-    Buffer<float4>   bufIn  = ResourceDescriptorHeap[slots.x];
-    RWBuffer<float4> bufOut = ResourceDescriptorHeap[slots.y];
+    Buffer<float4>   bufIn  = ResourceDescriptorHeap[table_slot(table0, 0u)];
+    RWBuffer<float4> bufOut = ResourceDescriptorHeap[table_slot(table0, 32u)];
 
     // Step 1: Clear 256-bucket TGSM histogram.
     hist[tid] = 0u;

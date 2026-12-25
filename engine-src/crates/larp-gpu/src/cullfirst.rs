@@ -62,30 +62,6 @@ pub(crate) fn of_container(stage: &str, container: &[u8]) -> bool {
     matches!(stage, "compute" | "pixel") && program_name(container).is_some_and(in_chain)
 }
 
-/// Whether a program draws the title's shadows, by its name (`CS_`/`MS_`/`VS_`/`PS_` programs of
-/// cascaded, cached, local and tiled shadows): its pipeline is waited for, never skipped while it is
-/// made ([`shadow_wait`]). Ported from larp-more-better v0.6.3 `cullfirst.rs`.
-pub(crate) fn shadow_container(container: &[u8]) -> bool {
-    program_name(container).is_some_and(|n| bare(n).contains("Shadow"))
-}
-
-/// `LARP_SHADOW_WAIT` (on by default; `0`/`off`/`false`/`no` disables): a draw of the title's
-/// shadows whose pipeline is still being made waits for it instead of being left out
-/// (`crate::viking_drop`). Cached far cascades keep a skipped caster missing until they are
-/// redrawn: shadow flicker for seconds.
-pub(crate) fn shadow_wait() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = crate::optimization("LARP_SHADOW_WAIT");
-        tracing::info!(
-            on,
-            "pipelines: shadow and depth-only draws wait for their pipeline, never left out while it is made \
-             (LARP_SHADOW_WAIT)"
-        );
-        on
-    })
-}
-
 /// `LARP_CULL_FIRST` (on by default).
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -132,20 +108,5 @@ mod tests {
         }
         assert!(of_container("compute", b"a:CS_Tree_BatchCull_0123abcd_Wrapped"));
         assert!(!of_container("vertex", b"a:CS_Tree_BatchCull_0123abcd_Wrapped"));
-    }
-
-    #[test]
-    fn shadow_programs_are_known_by_name() {
-        for c in [
-            &b"\0g:PS_CascadeShadowCaster_0123abcd_Wrapped\0"[..],
-            b"VS_LocalShadow_Wrapped",
-            b"x:MS_TiledShadowMesh_deadbeef_Wrapped",
-            b"CS_ShadowCacheClear_Wrapped",
-        ] {
-            assert!(shadow_container(c), "{}", String::from_utf8_lossy(c));
-        }
-        for c in [&b"PS_MuzzleFlash_0123abcd_Wrapped"[..], b"VS_Particles_Wrapped", b"no name here"] {
-            assert!(!shadow_container(c), "{}", String::from_utf8_lossy(c));
-        }
     }
 }

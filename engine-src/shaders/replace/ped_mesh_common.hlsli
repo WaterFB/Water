@@ -31,6 +31,7 @@ ByteAddressBuffer t_tables : register(t252, space1);
 ByteAddressBuffer t_shifts : register(t253, space1);
 ByteAddressBuffer t_vb     : register(t3,   space1);
 
+static const uint VIEW_TITLE_LIMIT = 606782u;
 static const uint HEAP_VIEW_SLOT   = 606783u;
 static const uint NULL_VIEW_SLOT   = 999999u;
 static const uint SHIFT_MAX_SLOT   = 2097151u;
@@ -83,7 +84,7 @@ uint vb_attr_off(uint desc, uint vIdx)
 {
     uint stride = (desc >> 3u) & 60u;
     uint base   = (desc >> 7u) & 33554428u;
-    return mad(stride, vIdx, base);
+    return stride * vIdx + base;
 }
 
 float3 cross_mad(float3 a, float3 b)
@@ -250,7 +251,7 @@ void main(
     [branch]
     if ((meshletParam & 0x10000000u) != 0u)
     {
-        uint listSlot = meshletParam & 1023u;
+        uint listSlot = min(meshletParam & 1023u, VIEW_TITLE_LIMIT);
         uint listIdx  = ((meshletParam >> 6u) & 2097136u) + gid;
         Buffer<float4> indBuf = ResourceDescriptorHeap[listSlot];
         meshletIdx = WaveReadLaneFirst(asuint(indBuf.Load(listIdx).x)) & 65535u;
@@ -288,7 +289,7 @@ void main(
     uint vertStart  = ((mDesc.x << 2u) & 65536u) | (mDesc.y & 65535u);
     uint idxByteOff = dataBase + (meshHeader.y << 2u) + (vertStart << 1u) + (tid << 1u);
     uint idxWord    = meshletBuf.Load(raw_off_simple(meshletBase, idxByteOff & 0x7FFFFFFCu));
-    uint vIdx       = (idxWord >> ((idxByteOff & 2u) << 3u)) & 65535u;
+    uint vIdx       = ((idxByteOff & 2u) != 0u) ? (idxWord >> 16u) : (idxWord & 65535u);
 
     // Coalesce tab1+0 (drawBuf) and tab1+32 (instIdBuf) descriptor words into one Load2.
     uint2 tab1_0_32 = table_word2(tab1, 0u);
@@ -296,7 +297,7 @@ void main(
     ByteAddressBuffer drawBuf = open_raw_word(tab1_0_32.x, drawBase);
     uint4 draw72        = drawBuf.Load4(drawBase + 72u);
     uint  decalSlotIdx  = draw72.x;
-    uint  preSkinInfo   = WaveReadLaneFirst(draw72.w);
+    uint  preSkinInfo   = draw72.w;
 
     // Open the selected pre-skinned vertex buffer ONCE (tab0 + 2688 vs tab0 + 1056).
     bool useBufB  = (preSkinInfo & 0x03000000u) != 0u;
@@ -311,7 +312,7 @@ void main(
     uint prevStride = hasPrevPos ? (posStride + 4u) : 0u;
 
     // Decode current pre-skinned position and check for culled/killed sentinel FIRST.
-    uint curOff = mad(posStride, vIdx, skinOff0 + 32u);
+    uint curOff = skinOff0 + 32u + posStride * vIdx;
     float3 curPos;
     bool killed;
     [branch]
@@ -345,7 +346,7 @@ void main(
 
     // Coalesced fetch of pre-skinned packed normal/tangent (+0) and previous position (+4).
     uint skinVertCount = skinBuf.Load(raw_off_simple(skinBase, skinOff0));
-    uint prevOff       = mad(prevStride, vIdx, mad(posStride, skinVertCount, skinOff0 + 32u));
+    uint prevOff       = skinOff0 + 32u + posStride * skinVertCount + prevStride * vIdx;
     uint prevNTWord;
     float3 prevPos;
     [branch]
@@ -368,103 +369,12 @@ void main(
         prevPos    = decode_skin_pos_24_24_16(p.yz);
     }
 
-    // Export completed attributes directly. Keep camera rows, bind-pose
-    // decoding, wetness and decal temporaries in separate live ranges.
-    // Coalesce tab1+192 (velBuf) and tab1+224 (xformBuf) descriptor words into one Load2.
-    uint2 tab1_192_224 = table_word2(tab1, 192u);
-    uint xformBase;
-    ByteAddressBuffer xformBuf = open_raw_word(tab1_192_224.y, xformBase);
-    float3 curM0  = xformBuf.Load<float3>(xformBase +   0u);
-    float3 curM1  = xformBuf.Load<float3>(xformBase +  16u);
-    float3 curM2  = xformBuf.Load<float3>(xformBase +  32u);
-    float3 curM3  = xformBuf.Load<float3>(xformBase +  48u);
-
-    // Exact bit-invariant `SV_Position` path matching the depth-prepass mesh shader:
-    // unfused `precise` multiply-adds in the exact console summation order
-    // (svWorldPos: ((curM3 + curM2*z) + curM1*y) + curM0*x;
-    //  clipPos:    vp3 + (vp2*z + (vp1*y + vp0*x))).
-    precise float3 sw0 = curM0 * curPos.x;
-    precise float3 sw1 = curM1 * curPos.y;
-    precise float3 sw2 = curM2 * curPos.z;
-    precise float3 swA = curM3 + sw2;
-    precise float3 swB = sw1 + swA;
-    precise float3 svWorldPos = sw0 + swB;
-
-    float3 worldPos     = mad(curM2,  curPos.z,  mad(curM1,  curPos.y,  mad(curM0,  curPos.x,  curM3)));
-    verts[tid].tc4  = worldPos;
-
     float3 skinN, skinT;
     float  skinBSign;
     decode_packed_nt(prevNTWord, skinN, skinT, skinBSign);
 
-    float3 worldN       = mad(curM2,  skinN.z,   mad(curM1,  skinN.y,   curM0 * skinN.x));
-    float3 worldT       = mad(curM2,  skinT.z,   mad(curM1,  skinT.y,   curM0 * skinT.x));
-    float3 worldB       = cross_mad(worldT, worldN) * skinBSign;
-
-    verts[tid].tc1  = float4(worldN, 0.0f);
-    verts[tid].tc5  = worldT;
-    verts[tid].tc6  = worldB;
-
-    // Camera view-projection and previous view-projection (tab1 + 320), velocity scale (tab1 + 192).
-    uint camBase;
-    ByteAddressBuffer camBuf = open_cbv(tab1, 320u, camBase);
-    // Consume rows in depth-prepass order so only the partial sum stays live.
-    precise float4 cp0 = camBuf.Load<float4>(camBase + 352u) * svWorldPos.x;
-    precise float4 cp1 = camBuf.Load<float4>(camBase + 368u) * svWorldPos.y;
-    precise float4 cpA = cp1 + cp0;
-    precise float4 cp2 = camBuf.Load<float4>(camBase + 384u) * svWorldPos.z;
-    precise float4 cpB = cp2 + cpA;
-    float4 vp3 = camBuf.Load<float4>(camBase + 400u);
-    precise float4 clipPos = vp3 + cpB;
-    verts[tid].pos  = clipPos;
-
-    float3 prevWorldPos = xformBuf.Load<float3>(xformBase + 112u);
-    prevWorldPos = mad(xformBuf.Load<float3>(xformBase + 64u), prevPos.x, prevWorldPos);
-    prevWorldPos = mad(xformBuf.Load<float3>(xformBase + 80u), prevPos.y, prevWorldPos);
-    prevWorldPos = mad(xformBuf.Load<float3>(xformBase + 96u), prevPos.z, prevWorldPos);
-
-    float3 prevClipXYW = camBuf.Load<float4>(camBase + 464u).xyw;
-    prevClipXYW = mad(camBuf.Load<float4>(camBase + 416u).xyw, prevWorldPos.x, prevClipXYW);
-    prevClipXYW = mad(camBuf.Load<float4>(camBase + 432u).xyw, prevWorldPos.y, prevClipXYW);
-    prevClipXYW = mad(camBuf.Load<float4>(camBase + 448u).xyw, prevWorldPos.z, prevClipXYW);
-
-    uint velBase;
-    ByteAddressBuffer velBuf = open_raw_word(tab1_192_224.x, velBase);
-    float2 velScale = velBuf.Load<float2>(velBase + 68u);
-
-    verts[tid].tc14 = velScale.x * (0.5f * prevClipXYW.x);
-    verts[tid].tc15 = velScale.y * (-0.5f * prevClipXYW.y);
-    verts[tid].tc16 = prevClipXYW.z;
-
     // Vertex buffer descriptors and quantization bounds from t_vb.
     uint4  vbDesc0  = t_vb.Load4(0u);
-    // Decode bind-pose normal/tangent (vbDesc0.z) and anisotropic tangent direction (t_vb[76 or 72]).
-    float3 bindN, bindT;
-    float  bindBSign;
-    decode_packed_nt(t_vb.Load(vb_attr_off(vbDesc0.z, vIdx)), bindN, bindT, bindBSign);
-
-#ifdef PED_MESH_VARIANT_5BD9
-    uint anisoDesc = t_vb.Load(72u);
-#else
-    uint anisoDesc = t_vb.Load(76u);
-#endif
-    uint anisoWord = t_vb.Load(vb_attr_off(anisoDesc, vIdx));
-    float4 anisoDir = float4(
-        mad(float(anisoWord & 1023u),          2.0f / 1023.0f, -1.0f),
-        mad(float((anisoWord >> 10u) & 1023u), 2.0f / 1023.0f, -1.0f),
-        mad(float((anisoWord >> 20u) & 1023u), 2.0f / 1023.0f, -1.0f),
-        mad(float(anisoWord >> 30u),           2.0f / 3.0f,    -1.0f));
-
-    // Reconstruct world-space anisotropic tangent frame from bind-pose tangent projection.
-    float3 bindB  = cross_mad(bindT, bindN) * bindBSign;
-    float  tDot   = dot(anisoDir.xyz, bindT);
-    float  bDot   = dot(anisoDir.xyz, bindB);
-    float3 tAniso = normalize(mad(bDot, worldB, tDot * worldT));
-    float3 bAniso = cross_mad(tAniso, worldN) * anisoDir.w;
-
-    verts[tid].tan0 = tAniso;
-    verts[tid].tan1 = bAniso;
-
     uint4  vbDesc48 = t_vb.Load4(48u);
     float4 quantMin = t_vb.Load<float4>(96u);
     float4 quantScl = t_vb.Load<float4>(112u);
@@ -491,8 +401,6 @@ void main(
         localP = float3(decX, decY, decZ);
     }
 
-    verts[tid].tc12 = localP;
-
     // Decode vertex colour 0 (attribute 1).
     uint colOff = vb_attr_off(vbDesc0.y, vIdx);
     float3 col0;
@@ -500,7 +408,7 @@ void main(
     if ((vbDesc0.y & 15u) == 6u)
     {
         uint c = t_vb.Load(colOff);
-        col0 = float3(unpack_u8u32(c).xyz) * (1.0f / 255.0f);
+        col0 = float3(float(c & 255u), float((c >> 8u) & 255u), float((c >> 16u) & 255u)) * (1.0f / 255.0f);
     }
     else
     {
@@ -511,17 +419,101 @@ void main(
     float maskA_w = float(t_vb.Load(vb_attr_off(vbDesc48.x, vIdx)) >> 24u) * (1.0f / 255.0f);
     float maskB_z = float((t_vb.Load(vb_attr_off(vbDesc48.y, vIdx)) >> 16u) & 255u) * (1.0f / 255.0f);
 
-    verts[tid].col1 = 1.0f - maskB_z;
+    // Decode UVs.
+    float2 uv0 = load_uv(vbDesc0.w,  vIdx, uvScale);
+#ifndef PED_MESH_VARIANT_5BD9
+    float2 uv1 = load_uv(t_vb.Load(16u), vIdx, uvScale);
+#endif
+    float2 uv2 = load_uv(vbDesc48.z, vIdx, uvScale);
+    float2 uv3 = load_uv(vbDesc48.w, vIdx, uvScale);
+
+    // Decode bind-pose normal/tangent (vbDesc0.z) and anisotropic tangent direction (t_vb[76 or 72]).
+    float3 bindN, bindT;
+    float  bindBSign;
+    decode_packed_nt(t_vb.Load(vb_attr_off(vbDesc0.z, vIdx)), bindN, bindT, bindBSign);
+
+#ifdef PED_MESH_VARIANT_5BD9
+    uint anisoDesc = t_vb.Load(72u);
+#else
+    uint anisoDesc = t_vb.Load(76u);
+#endif
+    uint anisoWord = t_vb.Load(vb_attr_off(anisoDesc, vIdx));
+    float4 anisoDir = float4(
+        mad(float(anisoWord & 1023u),          2.0f / 1023.0f, -1.0f),
+        mad(float((anisoWord >> 10u) & 1023u), 2.0f / 1023.0f, -1.0f),
+        mad(float((anisoWord >> 20u) & 1023u), 2.0f / 1023.0f, -1.0f),
+        mad(float(anisoWord >> 30u),           2.0f / 3.0f,    -1.0f));
+
+    // Coalesce tab1+192 (velBuf) and tab1+224 (xformBuf) descriptor words into one Load2.
+    uint2 tab1_192_224 = table_word2(tab1, 192u);
+    uint xformBase;
+    ByteAddressBuffer xformBuf = open_raw_word(tab1_192_224.y, xformBase);
+    float3 curM0  = xformBuf.Load<float3>(xformBase +   0u);
+    float3 curM1  = xformBuf.Load<float3>(xformBase +  16u);
+    float3 curM2  = xformBuf.Load<float3>(xformBase +  32u);
+    float3 curM3  = xformBuf.Load<float3>(xformBase +  48u);
+    float3 prevM0 = xformBuf.Load<float3>(xformBase +  64u);
+    float3 prevM1 = xformBuf.Load<float3>(xformBase +  80u);
+    float3 prevM2 = xformBuf.Load<float3>(xformBase +  96u);
+    float3 prevM3 = xformBuf.Load<float3>(xformBase + 112u);
+
+    // Exact bit-invariant `SV_Position` path matching the depth-prepass mesh shader:
+    // unfused `precise` multiply-adds in the exact console summation order
+    // (svWorldPos: ((curM3 + curM2*z) + curM1*y) + curM0*x;
+    //  clipPos:    vp3 + (vp2*z + (vp1*y + vp0*x))).
+    precise float3 sw0 = curM0 * curPos.x;
+    precise float3 sw1 = curM1 * curPos.y;
+    precise float3 sw2 = curM2 * curPos.z;
+    precise float3 swA = curM3 + sw2;
+    precise float3 swB = sw1 + swA;
+    precise float3 svWorldPos = sw0 + swB;
+
+    float3 worldPos     = mad(curM2,  curPos.z,  mad(curM1,  curPos.y,  mad(curM0,  curPos.x,  curM3)));
+    float3 prevWorldPos = mad(prevM2, prevPos.z, mad(prevM1, prevPos.y, mad(prevM0, prevPos.x, prevM3)));
+    float3 worldN       = mad(curM2,  skinN.z,   mad(curM1,  skinN.y,   curM0 * skinN.x));
+    float3 worldT       = mad(curM2,  skinT.z,   mad(curM1,  skinT.y,   curM0 * skinT.x));
+    float3 worldB       = cross_mad(worldT, worldN) * skinBSign;
+
+    // Reconstruct world-space anisotropic tangent frame from bind-pose tangent projection.
+    float3 bindB  = cross_mad(bindT, bindN) * bindBSign;
+    float  tDot   = dot(anisoDir.xyz, bindT);
+    float  bDot   = dot(anisoDir.xyz, bindB);
+    float3 tAniso = normalize(mad(bDot, worldB, tDot * worldT));
+    float3 bAniso = cross_mad(tAniso, worldN) * anisoDir.w;
+
+    // Camera view-projection and previous view-projection (tab1 + 320), velocity scale (tab1 + 192).
+    uint camBase;
+    ByteAddressBuffer camBuf = open_cbv(tab1, 320u, camBase);
+    float4 vp0  = camBuf.Load<float4>(camBase + 352u);
+    float4 vp1  = camBuf.Load<float4>(camBase + 368u);
+    float4 vp2  = camBuf.Load<float4>(camBase + 384u);
+    float4 vp3  = camBuf.Load<float4>(camBase + 400u);
+    float4 pvp0 = camBuf.Load<float4>(camBase + 416u);
+    float4 pvp1 = camBuf.Load<float4>(camBase + 432u);
+    float4 pvp2 = camBuf.Load<float4>(camBase + 448u);
+    float4 pvp3 = camBuf.Load<float4>(camBase + 464u);
+
+    precise float4 cp0 = vp0 * svWorldPos.x;
+    precise float4 cp1 = vp1 * svWorldPos.y;
+    precise float4 cp2 = vp2 * svWorldPos.z;
+    precise float4 cpA = cp1 + cp0;
+    precise float4 cpB = cp2 + cpA;
+    precise float4 clipPos = vp3 + cpB;
+    float3 prevClipXYW = mad(pvp2.xyw, prevWorldPos.z, mad(pvp1.xyw, prevWorldPos.y, mad(pvp0.xyw, prevWorldPos.x, pvp3.xyw)));
+
+    uint velBase;
+    ByteAddressBuffer velBuf = open_raw_word(tab1_192_224.x, velBase);
+    float2 velScale = velBuf.Load<float2>(velBase + 68u);
 
     // Instance metadata -> ped index and decal map row index.
     uint instIdBase;
     ByteAddressBuffer instIdBuf = open_raw_word(tab1_0_32.y, instIdBase);
-    uint instIdx = WaveReadLaneFirst(instIdBuf.Load(instIdBase + 20u));
+    uint instIdx = instIdBuf.Load(instIdBase + 20u);
     uint instOff = instIdx * 48u;
 
     uint instMetaBase;
     ByteAddressBuffer instMetaBuf = open_raw(tab0, 2848u, instMetaBase);
-    uint decalBaseIdx = WaveReadLaneFirst(instMetaBuf.Load(raw_off(instMetaBase, instOff + 4u))) & 65535u;
+    uint decalBaseIdx = instMetaBuf.Load(raw_off(instMetaBase, instOff +  4u)) & 65535u;
     uint pedIdx       = instMetaBuf.Load(raw_off(instMetaBase, instOff + 28u)) >> 16u;
 
     // Ped state wetness, sweat/wrinkle, and secondary height mask (tab0 + 32, stride 416).
@@ -534,7 +526,7 @@ void main(
     float  ped108 = pedBuf.Load<float>(raw_off_simple(pedBase, pedOff + 108u));
     uint4  ped352_364 = pedBuf.Load4(raw_off_simple(pedBase, pedOff + 352u));
     float  ped352 = asfloat(ped352_364.x);
-    uint   ped364 = WaveReadLaneFirst(ped352_364.w);
+    uint   ped364 = ped352_364.w;
     float  ped400 = pedBuf.Load<float>(raw_off_simple(pedBase, pedOff + 400u));
 
     float invRange = 1.0f / ped76;
@@ -556,9 +548,6 @@ void main(
         tc8 = saturate(mad(-ped352, wetAbs, sB));
     }
 
-    verts[tid].tc7  = tc7;
-    verts[tid].tc8  = tc8;
-
     // Global rain/wetness modulation (tab0 + 1760).
     uint envBase;
     ByteAddressBuffer envBuf = open_raw(tab0, 1760u, envBase);
@@ -570,32 +559,16 @@ void main(
     float  tc0_w    = max(wetAbs, rainMask);
 
     // Secondary packed height wetness (ped16 bytes: b0, b1 in [0,255], tLow1/tHi1 in [0,1]).
-    float4 heights = float4(unpack_u8u32(ped16));
-    float b0 = heights.x, b1 = heights.y, b2 = heights.z, b3 = heights.w;
+    float b0    = float(ped16 & 255u);
+    float b1    = float((ped16 >>  8u) & 255u);
+    float b2    = float((ped16 >> 16u) & 255u);
+    float b3    = float(ped16 >> 24u);
     float p2    = mad(-2.0f / 255.0f, b2, 1.0f);
     float p3    = mad(-2.0f / 255.0f, b3, 1.0f);
     float tLow1 = saturate((p2 + localP.z) * invRange);
     float tHi1  = saturate(mad(-(p3 + localP.z), invRange, 1.0f));
     float w1    = mad(tLow1, b1 - b0, b0);
     float tc3_w = (w1 * (1.0f / 255.0f)) * tHi1;
-
-    verts[tid].tc3  = float4(1.0f, col0.y, col0.z, tc3_w);
-
-    // Decode UVs.
-    float2 uv0 = load_uv(vbDesc0.w,  vIdx, uvScale);
-#ifndef PED_MESH_VARIANT_5BD9
-    float2 uv1 = load_uv(t_vb.Load(16u), vIdx, uvScale);
-#endif
-    float2 uv2 = load_uv(vbDesc48.z, vIdx, uvScale);
-    float2 uv3 = load_uv(vbDesc48.w, vIdx, uvScale);
-
-    verts[tid].tc0  = float4(uv0, tc0_z, tc0_w);
-    verts[tid].tc11 = float4(uv2, uv3);
-#ifdef PED_MESH_VARIANT_5BD9
-    verts[tid].tc18 = float4(0.0f, 0.0f, uv3);
-#else
-    verts[tid].tc18 = float4(0.0f, 0.0f, uv1);
-#endif
 
     // Decal index lookup with single deduplicated fallback (tab0 + 2624, fallback tab1 + 416).
     uint decalMapBase;
@@ -669,5 +642,29 @@ void main(
 #endif
     }
 
-    verts[tid].tc2  = float4(decalUV0, decalUV1);
+    VertexOut v;
+    v.pos  = clipPos;
+    v.tc0  = float4(uv0, tc0_z, tc0_w);
+    v.tc1  = float4(worldN, 0.0f);
+    v.tc2  = float4(decalUV0, decalUV1);
+    v.tc3  = float4(1.0f, col0.y, col0.z, tc3_w);
+    v.tc4  = worldPos;
+    v.tc7  = tc7;
+    v.tc5  = worldT;
+    v.tc8  = tc8;
+    v.tc6  = worldB;
+    v.tc14 = velScale.x * (0.5f * prevClipXYW.x);
+    v.tc11 = float4(uv2, uv3);
+    v.tc12 = localP;
+    v.tc15 = velScale.y * (-0.5f * prevClipXYW.y);
+    v.tan0 = tAniso;
+    v.tc16 = prevClipXYW.z;
+#ifdef PED_MESH_VARIANT_5BD9
+    v.tc18 = float4(0.0f, 0.0f, uv3);
+#else
+    v.tc18 = float4(0.0f, 0.0f, uv1);
+#endif
+    v.tan1 = bAniso;
+    v.col1 = 1.0f - maskB_z;
+    verts[tid] = v;
 }

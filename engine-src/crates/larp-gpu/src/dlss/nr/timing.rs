@@ -1,4 +1,3 @@
-// Adapted from VODKA v0.8.0 (7fc1ea0), GPL-3.0-or-later.
 //! Sparse local GPU timestamps, adapted from somacoder's VODKA #272.
 //! One sample at a time. A delayed list can only postpone the next sample.
 use super::{Host, ID3D12GraphicsCommandList};
@@ -51,7 +50,7 @@ impl Timer {
         unsafe { host.device.CreateQueryHeap(&desc, &mut heap) }.ok()?;
         Some(Self {
             heap: heap?,
-            readback: host.read_back_buffer(crate::hostmem::Pool::FrameGen, 32)?,
+            readback: host.read_back_buffer(crate::hostmem::Pool::ReadBack, 32)?,
             hz,
             pending: None,
         })

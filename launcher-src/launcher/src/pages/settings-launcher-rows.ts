@@ -1,4 +1,4 @@
-import { createDesktopShortcut, removeDesktopShortcut, type CreateShortcutResult, type RemoveShortcutResult } from '../api/launcherShell'
+import { createDesktopShortcut, createLauncherShortcut, removeDesktopShortcut, removeLauncherShortcut, type CreateShortcutResult, type RemoveShortcutResult } from '../api/launcherShell'
 import { flashSaved, setNotice } from '../feedback'
 import { t } from '../i18n'
 import { saveConfig } from '../persistence'
@@ -26,13 +26,23 @@ export function renderLauncherRows(): string {
     ${state.boot?.platform?.shortcut === false ? '' : `<div class="setting-row" data-row-key="desktopShortcut">
       <div class="setting-info">
         <span class="setting-label" id="shortcut-label">${tx('Desktop shortcut')}</span>
-        <p class="setting-desc">${tx('One click starts the game with these settings, without opening the launcher.')}</p>
+        <p class="setting-desc">${tx('Creates a shortcut that launches straight into the game.')}</p>
       </div>
       <div class="setting-control-cell shortcut-actions" role="group" aria-labelledby="shortcut-label">
         <button type="button" class="btn sm" id="shortcut-create" data-shortcut="create"${disabled}>${tx('Create shortcut')}</button>
         <button type="button" class="btn sm ghost" id="shortcut-remove" data-shortcut="remove"${disabled}>${tx('Remove shortcut')}</button>
       </div>
-    </div>`}`
+    </div>${state.config.linux ? '' : `
+    <div class="setting-row" data-row-key="launcherShortcut">
+      <div class="setting-info">
+        <span class="setting-label" id="launcher-shortcut-label">${tx('Launcher shortcut')}</span>
+        <p class="setting-desc">${tx('Creates a shortcut that opens Water.')}</p>
+      </div>
+      <div class="setting-control-cell shortcut-actions" role="group" aria-labelledby="launcher-shortcut-label">
+        <button type="button" class="btn sm" id="shortcut-create-launcher" data-shortcut="create-launcher"${disabled}>${tx('Create shortcut')}</button>
+        <button type="button" class="btn sm ghost" id="shortcut-remove-launcher" data-shortcut="remove-launcher"${disabled}>${tx('Remove shortcut')}</button>
+      </div>
+    </div>`}`}`
 }
 
 export async function setWindowPreference(input: HTMLInputElement, value = input.checked): Promise<void> {
@@ -60,17 +70,30 @@ export async function setWindowPreference(input: HTMLInputElement, value = input
   }
 }
 
-function shortcutMessage(result: CreateShortcutResult | RemoveShortcutResult): string {
+const shortcutActions: Record<string, () => Promise<CreateShortcutResult | RemoveShortcutResult>> = {
+  create: () => createDesktopShortcut(), remove: () => removeDesktopShortcut(),
+  'create-launcher': () => createLauncherShortcut(), 'remove-launcher': () => removeLauncherShortcut(),
+}
+
+function shortcutMessage(result: CreateShortcutResult | RemoveShortcutResult, launcher: boolean): string {
+  if (launcher) {
+    switch (result) {
+      case 'created': return t('Launcher shortcut created')
+      case 'updated': return t('The launcher shortcut is already on the desktop')
+      case 'removed': return t('Desktop shortcut removed')
+      case 'absent': return t('No launcher shortcut found')
+    }
+  }
   switch (result) {
-    case 'created': return t('Shortcut "Water 0.1.0" created on the desktop')
-    case 'updated': return t('Shortcut "Water 0.1.0" updated on the desktop')
+    case 'created': return t('Shortcut "Water" created on the desktop')
+    case 'updated': return t('Shortcut "Water" updated on the desktop')
     case 'removed': return t('Desktop shortcut removed')
     case 'absent': return t('No quick-play shortcut found')
   }
 }
 
 export async function editShortcut(action: string, flush: () => Promise<void>): Promise<void> {
-  if (state.boot?.platform?.shortcut === false || editingShortcut || state.updateInstalling || (action !== 'create' && action !== 'remove')) return
+  if (state.boot?.platform?.shortcut === false || editingShortcut || state.updateInstalling || !Object.hasOwn(shortcutActions, action)) return
   const revision = state.updateRevision
   const disable = (disabled: boolean) => {
     editingShortcut = disabled
@@ -80,14 +103,14 @@ export async function editShortcut(action: string, flush: () => Promise<void>): 
   el('shortcut-toast')?.remove()
   if (shortcutError && state.notice === shortcutError) setNotice()
   try {
-    if (action === 'create') await flush()
+    if (action.startsWith('create')) await flush()
     if (state.updateInstalling || revision !== state.updateRevision) return
-    const result = await (action === 'create' ? createDesktopShortcut() : removeDesktopShortcut())
+    const result = await shortcutActions[action]()
     const toast = document.createElement('div')
     toast.id = 'shortcut-toast'
     toast.setAttribute('role', 'status')
     document.body.append(toast)
-    toast.textContent = shortcutMessage(result)
+    toast.textContent = shortcutMessage(result, action.endsWith('-launcher'))
     window.setTimeout(() => toast.remove(), 3200)
   } catch (error) {
     setNotice(error, true)

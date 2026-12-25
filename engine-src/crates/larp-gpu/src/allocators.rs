@@ -11,12 +11,10 @@
 //! Under Wine, vkd3d-proton retains command buffers across resets. RADV
 //! can keep each buffer's peak allocation in VRAM. Over a long session,
 //! heavy lists eventually grow every allocator in the pool. Release an
-//! idle allocator after 600 resets on Wine or 512 on native Windows,
-//! at most once per frame, to bound that high-water mark on both drivers.
-//! `LARP_ALLOCATOR_RETIRE` (formerly `LARP_ALLOCATOR_RESETS`) overrides either default, with zero disabling
-//! age and spike retirement. A separate per-kind limit bounds the idle
-//! stacks across workers. Each worker keeps one idle allocator per kind
-//! locally. Surplus returns are available to any worker of that kind.
+//! idle allocator after [`RETIRE_AFTER_WINE`] resets to return that memory,
+//! at most once per frame. Native Windows keeps allocators indefinitely.
+//! `LARP_ALLOCATOR_RESETS` overrides either default, with zero disabling
+//! retirement.
 //!
 //! So an allocator is taken by a thread for the frame (`crate::queue`'s
 //! presents) it is taken in, and every list that thread opens in that frame
@@ -25,17 +23,17 @@
 //! list opened on it holds a [`Lease`] until its recording is done with:
 //! the list is opened again (its submission has finished by then), given
 //! back once its flight has landed, or dropped. When the frame has moved on
-//! and every lease is back, the allocator is kept for the next
+//! and every lease is back, the allocator is reset and kept for the next
 //! thread that needs one. The lists the card may still run hold their
 //! leases, and only those: that is what keeps an allocator from being reset
 //! under them, whichever thread recorded, submitted or landed them.
 
 use std::cell::RefCell;
 use std::sync::atomic::{
-    AtomicBool, AtomicU32, AtomicU64, AtomicUsize,
+    AtomicBool, AtomicU32, AtomicU64,
     Ordering::{Acquire, Relaxed, Release},
 };
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -70,25 +68,14 @@ unsafe impl Sync for Pooled {}
 
 #[derive(Default)]
 struct State {
-    /// Rebound on checkout, including when borrowing another worker's surplus.
-    home: Option<Weak<Pool>>,
     /// Leases out: lists recorded from it since its reset whose recording
     /// is not done with.
     leases: u32,
-    /// Includes closed lists whose leases have already been returned.
-    lists_since_reset: u32,
     /// In a thread's allocators for the frame ([`Taken`]): lists may still
     /// be opened on it.
     taken: bool,
     /// The last frame a list was opened on it, for the counts.
     frame: u64,
-}
-
-impl State {
-    fn finish(&mut self) -> (Option<Weak<Pool>>, u32) {
-        debug_assert!(!self.taken && self.leases == 0);
-        (self.home.take(), std::mem::take(&mut self.lists_since_reset))
-    }
 }
 
 impl Drop for Pooled {
@@ -122,9 +109,8 @@ impl Drop for Lease {
         }
         state.leases -= 1;
         if state.leases == 0 && !state.taken {
-            let (home, lists) = state.finish();
             drop(state);
-            free(self.pooled.clone(), home, lists);
+            free(self.pooled.clone());
         }
     }
 }
@@ -133,135 +119,26 @@ fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
     pooled.state.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-// GPL-3.0-or-later adaptation from larp-more-better v0.6.1, allocators.rs.
-// Keep affine LIFO reuse and the per-kind limits across all workers, with
-// Tequila's three queues, lazy reset, recording claim and retirement pacing.
-fn affine() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::optimization("LARP_ALLOCATOR_AFFINE"))
-}
-
-#[derive(Clone, Copy)]
-struct PoolLimits {
-    spike_lists: u32,
-    idle: usize,
-}
-
-fn pool_limits() -> PoolLimits {
-    static LIMITS: OnceLock<PoolLimits> = OnceLock::new();
-    *LIMITS.get_or_init(|| {
-        if crate::optimization("LARP_ALLOCATOR_POOL_OPT") {
-            PoolLimits { spike_lists: 512, idle: 96 }
-        } else {
-            PoolLimits { spike_lists: 64, idle: 24 }
-        }
-    })
-}
-
-struct Idle<T> {
-    item: T,
-    needs_reset: bool,
-}
-
-struct FreeList<'a, T> {
-    items: Mutex<Vec<Idle<T>>>,
-    idle: &'a AtomicUsize,
-}
-
-impl<'a, T> FreeList<'a, T> {
-    const fn new(idle: &'a AtomicUsize) -> Self {
-        Self { items: Mutex::new(Vec::new()), idle }
-    }
-
-    fn put(&self, item: T, cap: usize, lazy: bool, reset: impl FnOnce(&T)) {
-        self.put_with_overflow(item, cap, lazy, reset, None);
-    }
-
-    fn put_with_overflow(&self, item: T, cap: usize, lazy: bool, reset: impl FnOnce(&T), overflow: Option<&Self>) {
-        // Reserve before driver work and publication. Separate worker locks
-        // cannot overshoot this kind's shared cap, even on simultaneous returns.
-        if self.idle.fetch_update(Relaxed, Relaxed, |n| (n < cap).then_some(n + 1)).is_err() {
-            return;
-        }
-        if !lazy {
-            reset(&item);
-        }
-        let mut items = self.items.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = Idle { item, needs_reset: lazy };
-        if let Some(shared) = overflow.filter(|_| !items.is_empty()) {
-            // Prefer a ready allocator, then the newest. Transfer the other
-            // entry with its reservation and reset status, never nesting locks.
-            debug_assert!(std::ptr::eq(self.idle, shared.idle));
-            let surplus = if lazy && !items[0].needs_reset {
-                entry
-            } else {
-                std::mem::replace(&mut items[0], entry)
-            };
-            drop(items);
-            shared.items.lock().unwrap_or_else(|e| e.into_inner()).push(surplus);
-        } else {
-            items.push(entry);
-        }
-    }
-
-    fn take_affine(&self, shared: &Self, mut reset: impl FnMut(&T)) -> Option<T> {
-        self.take(&mut reset).or_else(|| shared.take(reset))
-    }
-
-    fn take(&self, reset: impl FnOnce(&T)) -> Option<T> {
-        let Idle { item, needs_reset } = self.items.lock().unwrap_or_else(|e| e.into_inner()).pop()?;
-        self.idle.fetch_sub(1, Relaxed);
-        if needs_reset {
-            reset(&item);
-        }
-        Some(item)
-    }
-}
-
-impl<T> Drop for FreeList<'_, T> {
-    fn drop(&mut self) {
-        // Last strong reference, including any landing that upgraded a
-        // weak home just before thread exit. Nothing can publish after this.
-        let items = self.items.get_mut().unwrap_or_else(|e| e.into_inner());
-        self.idle.fetch_sub(items.len(), Relaxed);
-    }
-}
-
-type Pool = FreeList<'static, Arc<Pooled>>;
-static IDLE: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
-static FREE: [Pool; 3] = [
-    Pool::new(&IDLE[DIRECT]),
-    Pool::new(&IDLE[COPY]),
-    Pool::new(&IDLE[COMPUTE]),
-];
-
-/// Defer driver work on callers that may be recording. The submit reaper
-/// already owns completed leases off the recording path (host/submit_workers.rs).
-/// Its name is only a scheduling hint. A caller fallback still defers reset.
-fn lazy_reset() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::optimization("LARP_ALLOCATOR_LAZY_RESET"))
-        && std::thread::current().name() != Some("larp-submit-reap")
-}
+/// Allocators reset, with no list recorded from them, by kind.
+static FREE: Mutex<[Vec<Arc<Pooled>>; 3]> = Mutex::new([Vec::new(), Vec::new(), Vec::new()]);
 
 /// About fifteen seconds for an allocator reset every frame at 40 FPS.
 const RETIRE_AFTER_WINE: u32 = 600;
-const RETIRE_AFTER_NATIVE: u32 = 512;
 
 fn retirement_limit(asked: Option<&str>, wine: bool) -> u32 {
-    asked.and_then(|s| s.trim().parse().ok()).unwrap_or(if wine { RETIRE_AFTER_WINE } else { RETIRE_AFTER_NATIVE })
+    asked.and_then(|s| s.trim().parse().ok()).unwrap_or(if wine { RETIRE_AFTER_WINE } else { 0 })
 }
 
 /// A zero limit disables retirement.
 fn retire_after() -> u32 {
     static AFTER: OnceLock<u32> = OnceLock::new();
     *AFTER.get_or_init(|| {
-        let asked = std::env::var("LARP_ALLOCATOR_RETIRE").or_else(|_| std::env::var("LARP_ALLOCATOR_RESETS")).ok();
+        let asked = std::env::var("LARP_ALLOCATOR_RESETS").ok();
         let after = retirement_limit(asked.as_deref(), crate::host::on_wine());
         if after != 0 {
             tracing::info!(
                 "command allocators: each is released after {after} resets, one a frame at most, so the host driver \
-                 gives back the command buffers it keeps for it (LARP_ALLOCATOR_RETIRE; 0 keeps them for good)"
+                 gives back the command buffers it keeps for it (LARP_ALLOCATOR_RESETS; 0 keeps them for good)"
             );
         }
         after
@@ -279,7 +156,7 @@ fn claim_retirement(last: &AtomicU64, frame: u64) -> bool {
 
 /// Whether `pooled`, with no lease and no thread, is to be released now
 /// rather than reset and kept.
-fn retires(pooled: &Pooled, spiked: bool) -> bool {
+fn retires(pooled: &Pooled) -> bool {
     let after = retire_after();
     if after == 0 {
         return false;
@@ -289,51 +166,36 @@ fn retires(pooled: &Pooled, spiked: bool) -> bool {
     let resets = pooled.resets.load(Relaxed);
     if resets < after {
         pooled.resets.store(resets + 1, Relaxed);
-        if !spiked {
-            return false;
-        }
+        return false;
     }
     claim_retirement(&RETIRED_AT, crate::queue::presented())
 }
 
-/// Pools an allocator no lease and no thread holds,
+/// Resets an allocator no lease and no thread holds and keeps it for reuse,
 /// or lets it go where it is due ([`retires`]).
 /// (Nothing else can reach it: no thread takes it, no list is on it.)
-fn free(pooled: Arc<Pooled>, home: Option<Weak<Pool>>, lists: u32) {
-    let limits = pool_limits();
-    if retires(&pooled, lists > limits.spike_lists) {
+fn free(pooled: Arc<Pooled>) {
+    if retires(&pooled) {
         // Every list recorded from it has landed (no lease is out), which is
         // all D3D12 asks before an allocator's release. The last reference
         // goes with `pooled` here or with the lease that called.
         COUNTS[RETIRED].fetch_add(1, Relaxed);
         return;
     }
-    let shared = &FREE[pooled.kind];
-    if let Some(home) = home {
-        if let Some(pool) = home.upgrade() {
-            pool.put_with_overflow(pooled, limits.idle, lazy_reset(), reset, Some(shared));
-        }
-    } else if !affine() {
-        // A list opened during TLS teardown has no home and dies with it in affine mode.
-        shared.put(pooled, limits.idle, lazy_reset(), reset);
-    }
-}
-
-fn reset(pooled: &Arc<Pooled>) {
-    debug_assert!(!pooled.recording.load(Relaxed));
     // SAFETY: every list recorded from it since its reset gave its lease
     // back: none is recording, and none the card may still run.
     if let Err(e) = unsafe { pooled.allocator.Reset() } {
         crate::host::fail(format_args!("a command allocator did not reset ({e})"));
     }
     COUNTS[RESET].fetch_add(1, Relaxed);
+    let kind = pooled.kind;
+    FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].push(pooled);
 }
 
 /// A thread's allocators for the frame, by kind.
 struct Taken {
     frame: u64,
     by_kind: [Vec<Arc<Pooled>>; 3],
-    homes: [Option<Arc<Pool>>; 3],
 }
 
 fn drain_preserving_capacity<T>(items: &mut Vec<T>, mut consume: impl FnMut(T)) {
@@ -347,152 +209,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reset_once_outside_the_lock_and_only_on_demand_when_lazy() {
-        for lazy in [false, true] {
-            let idle = AtomicUsize::new(0);
-            let pool = FreeList::new(&idle);
-            let mut reset = Vec::new();
-            let mut driver = |item: &usize| {
-                assert!(pool.items.try_lock().is_ok());
-                reset.push(*item);
-            };
-            for i in 0..50 {
-                pool.put(i, 96, lazy, &mut driver);
-            }
-            assert_eq!(reset.len(), if lazy { 0 } else { 50 });
-            for i in (0..50).rev() {
-                let item = pool.take(|item| {
-                    assert!(pool.items.try_lock().is_ok());
-                    reset.push(*item);
-                });
-                assert_eq!(item, Some(i));
-                assert!(reset.contains(&i));
-            }
-            assert_eq!(reset.len(), 50);
-            assert_eq!(pool.take(|_| panic!("empty pool")), None);
-        }
-    }
-
-    #[test]
-    fn affine_stacks_share_capacity_and_release_it_after_the_last_landing() {
-        let idle = AtomicUsize::new(0);
-        let home = Arc::new(FreeList::new(&idle));
-        let other = FreeList::new(&idle);
-        let weak = Arc::downgrade(&home);
-        home.put(1, 2, true, |_| unreachable!());
-        other.put(2, 2, true, |_| unreachable!());
-        home.put(3, 2, false, |_| panic!("no reset on overflow"));
-        assert_eq!(idle.load(Relaxed), 2);
-        assert_eq!(other.take(|_| {}), Some(2));
-        assert_eq!(other.take(|_| {}), None);
-        let landing = weak.upgrade().unwrap();
-        drop(home);
-        landing.put(4, 2, true, |_| unreachable!());
-        assert_eq!(idle.load(Relaxed), 2);
-        drop(landing);
-        assert!(weak.upgrade().is_none());
-        assert_eq!(idle.load(Relaxed), 0);
-    }
-
-    #[test]
-    fn affine_burst_prefers_ready_local_and_shares_surplus_without_double_reset() {
-        let idle = AtomicUsize::new(0);
-        let local = FreeList::new(&idle);
-        let shared = FreeList::new(&idle);
-        let other = FreeList::new(&idle);
-        let mut resets = Vec::new();
-        for (item, lazy) in [(1, false), (2, false), (3, true)] {
-            local.put_with_overflow(
-                item,
-                3,
-                lazy,
-                |item| {
-                    assert!(local.items.try_lock().is_ok());
-                    assert!(shared.items.try_lock().is_ok());
-                    resets.push(*item);
-                },
-                Some(&shared),
-            );
-        }
-        assert_eq!(idle.load(Relaxed), 3);
-        assert_eq!(resets, [1, 2]);
-        let mut driver = |item: &usize| resets.push(*item);
-        assert_eq!(local.take_affine(&shared, &mut driver), Some(2));
-        assert_eq!(local.take(&mut driver), None);
-        assert_eq!(other.take_affine(&shared, &mut driver), Some(3));
-        assert_eq!(other.take_affine(&shared, &mut driver), Some(1));
-        assert_eq!(resets, [1, 2, 3]);
-        assert_eq!(idle.load(Relaxed), 0);
-    }
-
-    #[test]
-    fn concurrent_affine_spills_share_one_reservation_per_idle_allocator() {
-        for cap in [24, 96] {
-            let idle = AtomicUsize::new(0);
-            let shared = FreeList::new(&idle);
-            let stacks: [_; 8] = std::array::from_fn(|_| FreeList::new(&idle));
-            std::thread::scope(|scope| {
-                for stack in &stacks {
-                    let shared = &shared;
-                    scope.spawn(move || {
-                        for i in 0..28 {
-                            stack.put_with_overflow(i, cap, true, |_| unreachable!(), Some(shared));
-                        }
-                    });
-                }
-            });
-            assert_eq!(idle.load(Relaxed), cap);
-            let surplus = shared.items.lock().unwrap().len();
-            assert!(surplus >= cap - stacks.len());
-            drop(stacks);
-            assert_eq!(idle.load(Relaxed), surplus);
-            drop(shared);
-            assert_eq!(idle.load(Relaxed), 0);
-        }
-    }
-
-    #[test]
-    fn simultaneous_retirement_candidates_share_one_slot_each_frame() {
-        let last = AtomicU64::new(u64::MAX);
-        for frame in 1..=3 {
-            let winners = AtomicUsize::new(0);
-            std::thread::scope(|scope| {
-                for _ in 0..8 {
-                    scope.spawn(|| {
-                        if claim_retirement(&last, frame) {
-                            winners.fetch_add(1, Relaxed);
-                        }
-                    });
-                }
-            });
-            assert_eq!(winners.load(Relaxed), 1);
-            assert!(!claim_retirement(&last, frame - 1));
-        }
-    }
-
-    #[test]
-    fn concurrent_returns_do_not_exceed_the_shared_idle_limit() {
-        let idle = AtomicUsize::new(0);
-        let stacks: [_; 8] = std::array::from_fn(|_| FreeList::new(&idle));
-        std::thread::scope(|scope| {
-            for stack in &stacks {
-                scope.spawn(move || {
-                    for i in 0..32 {
-                        stack.put(i, 96, true, |_| unreachable!());
-                    }
-                });
-            }
-        });
-        assert_eq!(idle.load(Relaxed), 96);
-        drop(stacks);
-        assert_eq!(idle.load(Relaxed), 0);
-    }
-
-    #[test]
-    fn retirement_is_bounded_on_both_platforms_and_respects_explicit_limits() {
-        assert_eq!(retirement_limit(None, false), 512);
-        assert_eq!(retirement_limit(Some("invalid"), false), 512);
-        assert_eq!(retirement_limit(Some(" 0 "), false), 0);
+    fn retirement_defaults_to_wine_and_respects_explicit_limits() {
+        assert_eq!(retirement_limit(None, false), 0);
         assert_eq!(retirement_limit(None, true), 600);
         assert_eq!(retirement_limit(Some(" 0 "), true), 0);
         assert_eq!(retirement_limit(Some("12"), false), 12);
@@ -529,16 +247,15 @@ mod tests {
 
 impl Taken {
     /// The frame moved on (or the thread ends): its allocators take no
-    /// more lists, and those with no lease out can be pooled.
+    /// more lists, and those with no lease out are reset.
     fn let_go(&mut self) {
         for kind in &mut self.by_kind {
             drain_preserving_capacity(kind, |pooled| {
                 let mut state = lock(&pooled);
                 state.taken = false;
                 if state.leases == 0 {
-                    let (home, lists) = state.finish();
                     drop(state);
-                    free(pooled, home, lists);
+                    free(pooled);
                 }
             });
         }
@@ -547,16 +264,12 @@ impl Taken {
 
 impl Drop for Taken {
     fn drop(&mut self) {
-        // Avoid resetting idle allocators just to destroy them on exit.
-        self.homes = [None, None, None];
         self.let_go();
     }
 }
 
 thread_local! {
-    static TAKEN: RefCell<Taken> = const {
-        RefCell::new(Taken { frame: 0, by_kind: [Vec::new(), Vec::new(), Vec::new()], homes: [None, None, None] })
-    };
+    static TAKEN: RefCell<Taken> = const { RefCell::new(Taken { frame: 0, by_kind: [Vec::new(), Vec::new(), Vec::new()] }) };
 }
 
 /// Opens a list on an allocator of `kind` of this thread's (`with` resets a
@@ -578,10 +291,7 @@ fn open_with<T>(
             match found {
                 Some(p) => Ok(p),
                 None => {
-                    if affine() {
-                        taken.homes[kind].get_or_insert_with(|| Arc::new(Pool::new(&IDLE[kind])));
-                    }
-                    let p = take(kind, true, taken.homes[kind].as_ref())?;
+                    let p = take(kind, true)?;
                     claim(&p, frame);
                     taken.by_kind[kind].push(p.clone());
                     Ok(p)
@@ -590,7 +300,7 @@ fn open_with<T>(
         })
         .unwrap_or_else(|_| {
             // The thread is ending: one allocator for this list alone.
-            let p = take(kind, false, None)?;
+            let p = take(kind, false)?;
             claim(&p, frame);
             Ok(p)
         })?;
@@ -607,7 +317,6 @@ fn claim(pooled: &Pooled, frame: u64) -> bool {
     }
     let mut state = lock(pooled);
     state.leases += 1;
-    state.lists_since_reset = state.lists_since_reset.saturating_add(1);
     if state.frame != frame {
         state.frame = frame;
         COUNTS[USED].fetch_add(1, Relaxed);
@@ -617,12 +326,8 @@ fn claim(pooled: &Pooled, frame: u64) -> bool {
 
 /// A reset allocator of `kind`, kept or made, taken by a thread (`taken`)
 /// or by one list alone.
-fn take(kind: usize, taken: bool, home: Option<&Arc<Pool>>) -> windows::core::Result<Arc<Pooled>> {
-    let kept = match home {
-        Some(pool) => pool.take_affine(&FREE[kind], reset),
-        None if !affine() => FREE[kind].take(reset),
-        None => None,
-    };
+fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
+    let kept = FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].pop();
     let pooled = match kept {
         Some(p) => p,
         None => {
@@ -642,10 +347,7 @@ fn take(kind: usize, taken: bool, home: Option<&Arc<Pool>>) -> windows::core::Re
             })
         }
     };
-    let mut state = lock(&pooled);
-    state.home = home.map(Arc::downgrade);
-    state.taken = taken;
-    drop(state);
+    lock(&pooled).taken = taken;
     Ok(pooled)
 }
 
@@ -683,7 +385,7 @@ const RETIRED: usize = 5;
 /// (counted once a frame each), allocator resets, lists opened on them,
 /// host lists a submission did not send as they held nothing
 /// ([`skipped`]); allocators alive; and, since the start, allocators
-/// retired for age or peak usage ([`retires`]).
+/// released for their age ([`retires`]).
 static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 /// A submission did not send a host list: it was given back with nothing
@@ -709,7 +411,7 @@ pub(crate) fn sent_untouched() {
 /// made).
 pub(crate) fn log(frames: f64) {
     let [used, reset, lists, skipped] = [USED, RESET, LISTS, SKIPPED].map(|i| COUNTS[i].swap(0, Relaxed));
-    let free = IDLE.iter().map(|count| count.load(Relaxed)).sum::<usize>();
+    let free = FREE.lock().unwrap_or_else(|e| e.into_inner()).iter().map(Vec::len).sum::<usize>();
     #[cfg(feature = "diagnostics")]
     let untouched = format!(
         "; host lists sent that hold no work (no draw, dispatch, copy, clear, texture state or bottom-of-pipe write) {:.1}",
@@ -719,7 +421,7 @@ pub(crate) fn log(frames: f64) {
     let untouched = "";
     tracing::debug!(
         "command allocators a frame: {:.1} recorded into, {:.1} lists opened on them ({:.1} an allocator), {:.1} reset; \
-         {} alive, {free} of them idle, {} retired for age or peak usage since the start; host lists not sent as \
+         {} alive, {free} of them reset and free, {} released for their age since the start; host lists not sent as \
          they held nothing {:.1}{untouched}",
         used as f64 / frames,
         lists as f64 / frames,

@@ -60,16 +60,16 @@ uint2 main(PSIn inp) : SV_Target0
     const uint flagBits    = ud[2].z;
     const uint hairInstIdx = ud[3].y;
 
-    uint hairMetaBase;
-    ByteAddressBuffer hairMetaBuf = open_raw(tab0, 672u, hairMetaBase);
-    // Both buffer addresses are draw-uniform. Keep pixel parity and IGN lane-local.
-    uint maskWord = WaveReadLaneFirst(hairMetaBuf.Load(raw_off(hairMetaBase, mad(hairInstIdx, 336u, 140u))));
     uint px = uint(inp.pos.x);
     uint py = uint(inp.pos.y);
-    uint quadBit = 0x01000000u << ((px & 1u) | ((py & 1u) << 1u));
+    uint quadBit = 1u << ((px & 1u) | ((py & 1u) << 1u));
+
+    uint hairMetaBase;
+    ByteAddressBuffer hairMetaBuf = open_raw(tab0, 672u, hairMetaBase);
+    uint maskWord = hairMetaBuf.Load(raw_off(hairMetaBase, hairInstIdx * 336u + 140u));
 
     [branch]
-    if ((maskWord & quadBit) == 0u)
+    if (((maskWord >> 24u) & quadBit) == 0u)
     {
         discard;
         return uint2(0u, 0u);
@@ -77,7 +77,7 @@ uint2 main(PSIn inp) : SV_Target0
 
     uint frameBase;
     ByteAddressBuffer frameBuf = open_raw(tab0, 416u, frameBase);
-    uint frameIdx = WaveReadLaneFirst(frameBuf.Load(frameBase + 1520u));
+    uint frameIdx = frameBuf.Load(frameBase + 1520u);
 
     uint seed = ((inp.tc0 >> 23u) + frameIdx + 37u) & 63u;
     float fseed = float(seed);
@@ -85,14 +85,24 @@ uint2 main(PSIn inp) : SV_Target0
     float sy = mad(5.588238f, fseed, inp.pos.y);
     float ign = frac(52.982918f * frac(mad(0.06711056f, sx, 0.00583715f * sy)));
 
+    [branch]
     if (inp.tc6 < ign)
+    {
         discard;
+        return uint2(0u, 0u);
+    }
 
     // Pure 32-bit packing identical to the 64-bit shift chain:
     // bits 40..63 = depth24, 27..39 = hairInstIdx, 4..26 = tc0[22:0], 1..3 = flagBits, 0 = 0.
     uint depth24 = uint(mad(16777215.0f, saturate(inp.pos.z), 0.5f));
-    // Preserve the original OR chain even for out-of-field instance or flag bits.
-    uint out_lo = (hairInstIdx << 27u) | ((inp.tc0 & 0x7FFFFFu) << 4u) | (flagBits << 1u);
-    uint out_hi = (depth24 << 8u) | (hairInstIdx >> 5u) | (flagBits >> 31u);
+    uint s1_lo = (depth24 << 13u) | hairInstIdx;
+    uint s1_hi = depth24 >> 19u;
+    uint s2_lo = (s1_lo << 23u) | (inp.tc0 & 0x7FFFFFu);
+    uint s2_hi = (s1_hi << 23u) | (s1_lo >> 9u);
+    uint s3_lo = (s2_lo << 3u) | flagBits;
+    uint s3_hi = (s2_hi << 3u) | (s2_lo >> 29u);
+    uint out_lo = s3_lo << 1u;
+    uint out_hi = (s3_hi << 1u) | (s3_lo >> 31u);
+
     return uint2(out_lo, out_hi);
 }

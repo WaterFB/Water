@@ -28,12 +28,8 @@
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
 
-use windows::Win32::Graphics::Direct3D12::{
-    D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-    ID3D12GraphicsCommandList, ID3D12Resource,
-};
+use windows::Win32::Graphics::Direct3D12::{ID3D12GraphicsCommandList, ID3D12Resource};
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
 };
@@ -175,9 +171,8 @@ pub(crate) fn flags(depth_inverted: bool, vectors_jittered: bool, vectors_at_out
 
 /// The swap chain's colour space is left at DXGI's default, which for a
 /// half-float picture is linear scRGB: the one picture format of ours that
-/// is high dynamic range (or HDR10 PQ where the title runs HDR output).
-/// Also what DLSS-G's `DLSSG.ColorBuffersHDR` means ([`crate::dlssfg`]).
-pub(crate) fn hdr(picture: DXGI_FORMAT) -> bool {
+/// is high dynamic range.
+fn hdr(picture: DXGI_FORMAT) -> bool {
     picture == DXGI_FORMAT_R16G16B16A16_FLOAT
         || (picture == DXGI_FORMAT_R10G10B10A2_UNORM && crate::hdr::hdr_active())
 }
@@ -259,18 +254,6 @@ fn dims(texture: &ID3D12Resource) -> [u32; 2] {
     [u32::try_from(desc.Width).unwrap_or(u32::MAX), desc.Height]
 }
 
-/// Whether a captured pre-UI hudless texture matches this FSR FG frame's
-/// picture dimensions and format (adapted from larp-more-better v0.6.3,
-/// GPL-3.0-or-later).
-fn hudless_fits(
-    tex_size: [u32; 2],
-    tex_format: DXGI_FORMAT,
-    frame_size: [u32; 2],
-    frame_format: DXGI_FORMAT,
-) -> bool {
-    tex_size == frame_size && tex_format == frame_format
-}
-
 /// A frame generation context of the runtime's.
 pub(crate) struct Context {
     handle: ffx::Context,
@@ -279,10 +262,6 @@ pub(crate) struct Context {
     max_render: [u32; 2],
     /// The number of the next frame given to it.
     next: AtomicU64,
-    /// Keeps the last two hudless captures leased while FSR FG's GPU lists
-    /// read them, preventing `crate::hudless`'s 4-slot ring from reusing a
-    /// slot still in flight.
-    hudless_held: Mutex<[Option<Arc<ID3D12Resource>>; 2]>,
     /// The version the runtime runs for it, as it names it.
     pub(crate) provider: String,
     /// The card memory it took, in bytes (0: not said).
@@ -352,52 +331,28 @@ impl Context {
             return Err(format!("the context is not asked for: {why}"));
         }
         let mut backend = ffx::backend().ok_or("no host device")?;
-        // The runtime's pick first (FSR 4's frame generation where the card
-        // has it), then each FSR 3.x it offers (`ffx::attempts`).
-        let offered = ffx::versions(ffx::CREATE_FRAMEGENERATION);
-        let (result, mut handle, forced) = ffx::create_with_fallback(&offered, None, |over| {
-            // The chain: frame generation -> version -> backend -> [override].
-            backend.header.next = over.map_or(std::ptr::null_mut(), |o| &mut o.header);
-            let mut version = CreateVersion {
-                header: Header { kind: ffx::CREATE_FRAMEGENERATION_VERSION, next: &mut backend.header },
-                version: HEADERS_VERSION,
-            };
-            let mut desc = CreateDesc {
-                header: Header { kind: ffx::CREATE_FRAMEGENERATION, next: &mut version.header },
-                flags,
-                display: size,
-                max_render: render,
-                format: ffx::surface_format(format),
-            };
-            let mut handle: ffx::Context = std::ptr::null_mut();
-            // SAFETY: a chain of descriptions that live until the call returns;
-            // no allocation callbacks.
-            let result = unsafe { (api.create)(&mut handle, &mut desc.header, std::ptr::null()) };
-            (result, handle)
-        });
+        let mut version =
+            CreateVersion { header: Header { kind: ffx::CREATE_FRAMEGENERATION_VERSION, next: &mut backend.header }, version: HEADERS_VERSION };
+        let mut desc = CreateDesc {
+            header: Header { kind: ffx::CREATE_FRAMEGENERATION, next: &mut version.header },
+            flags,
+            display: size,
+            max_render: render,
+            format: ffx::surface_format(format),
+        };
+        let mut handle: ffx::Context = std::ptr::null_mut();
+        // SAFETY: a chain of descriptions that live until the call returns;
+        // no allocation callbacks.
+        let result = unsafe { (api.create)(&mut handle, &mut desc.header, std::ptr::null()) };
         if result != OK || handle.is_null() {
             return Err(format!("the context could not be made (FidelityFX {result})"));
-        }
-        if let Some(id) = forced {
-            tracing::info!(
-                version = offered.iter().find(|(v, _)| *v == id).map_or("?", |(_, n)| n.as_str()),
-                "FSR frame generation: the runtime's own pick was refused; made with an FSR 3.x provider instead"
-            );
         }
         let provider = ffx::provider(&mut handle).unwrap_or_else(|| "?".to_owned());
         let mut usage = MemoryUsage::default();
         let mut query = MemoryQuery { header: Header::new(ffx::QUERY_FRAMEGENERATION_GPU_MEMORY_USAGE), usage: &mut usage };
         // SAFETY: a context the runtime made; it writes the usage.
         let memory = if unsafe { (api.query)(&mut handle, &mut query.header) } == OK { usage.total } else { 0 };
-        Ok(Context {
-            handle,
-            size,
-            max_render: render,
-            next: AtomicU64::new(0),
-            hudless_held: Mutex::new([None, None]),
-            provider,
-            memory,
-        })
+        Ok(Context { handle, size, max_render: render, next: AtomicU64::new(0), provider, memory })
     }
 
     /// Records the generation of the frame before `f`'s picture on `list`;
@@ -423,112 +378,75 @@ impl Context {
         let frame = self.next.fetch_add(1, Relaxed);
         let rect = [0, 0, f.size[0] as i32, f.size[1] as i32];
         let mut handle = self.handle;
-        // Pre-UI hudless capture from `crate::hudless` (adapted from
-        // larp-more-better v0.6.3, GPL-3.0-or-later): rests in COPY_DEST,
-        // bracketed to NON_PIXEL_SHADER_RESOURCE around FSR FG evaluation.
-        let hudless = crate::hudless::latest().filter(|t| {
-            // SAFETY: live D3D12 texture leased by Arc.
-            let desc = unsafe { t.GetDesc() };
-            let tex_size = [u32::try_from(desc.Width).unwrap_or(u32::MAX), desc.Height];
-            hudless_fits(tex_size, desc.Format, f.size, f.format)
-        });
-        if let Some(ref tex) = hudless {
-            // SAFETY: `list` is open; `tex` rests in `COPY_DEST` in `hudless`.
-            unsafe {
-                list.ResourceBarrier(&[crate::host::transition(
-                    tex,
-                    D3D12_RESOURCE_STATE_COPY_DEST,
-                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                )]);
-            }
+        let configure = Configure {
+            header: Header::new(ffx::CONFIGURE_FRAMEGENERATION),
+            swap_chain: f.swap_chain,
+            present_callback: std::ptr::null(),
+            present_callback_context: std::ptr::null_mut(),
+            generation_callback: std::ptr::null(),
+            generation_callback_context: std::ptr::null_mut(),
+            enabled: true,
+            allow_async: false,
+            hudless: Resource::NONE,
+            flags: NO_SWAP_CHAIN,
+            only_generated: false,
+            rect,
+            frame,
+        };
+        // SAFETY: a context the runtime made and a description that lives
+        // until the call returns.
+        let result = unsafe { (api.configure)(&mut handle, &configure.header) };
+        if result != OK {
+            return Err(format!("configuring returned FidelityFX {result}"));
         }
-        let outcome = (|| -> Result<(), String> {
-            let configure = Configure {
-                header: Header::new(ffx::CONFIGURE_FRAMEGENERATION),
-                swap_chain: f.swap_chain,
-                present_callback: std::ptr::null(),
-                present_callback_context: std::ptr::null_mut(),
-                generation_callback: std::ptr::null(),
-                generation_callback_context: std::ptr::null_mut(),
-                enabled: true,
-                allow_async: false,
-                hudless: hudless
-                    .as_deref()
-                    .map_or(Resource::NONE, |t| ffx::resource(t, ffx::STATE_COMPUTE_READ)),
-                flags: NO_SWAP_CHAIN,
-                only_generated: false,
-                rect,
-                frame,
-            };
-            // SAFETY: a context the runtime made and a description that lives
-            // until the call returns.
-            let result = unsafe { (api.configure)(&mut handle, &configure.header) };
-            if result != OK {
-                return Err(format!("configuring returned FidelityFX {result}"));
-            }
-            let prepare = Prepare {
-                header: Header::new(ffx::DISPATCH_FRAMEGENERATION_PREPARE_V2),
-                frame,
-                flags: NO_SWAP_CHAIN,
-                list: list.as_raw(),
-                render: f.render,
-                jitter: f.jitter,
-                vectors_scale: f.vectors_scale.map(|v| if v == 0.0 { 1.0 } else { v }),
-                frame_ms: f.frame_ms,
-                reset: f.reset,
-                near: f.planes[0],
-                far: f.planes[1],
-                fov: f.fov,
-                // As AMD's sample: the runtime's own unit.
-                meters: 0.0,
-                depth: ffx::resource(f.depth, ffx::STATE_COMPUTE_READ),
-                vectors: ffx::resource(f.vectors, ffx::STATE_COMPUTE_READ),
-                position: f.position,
-                up: f.up,
-                right: f.right,
-                forward: f.forward,
-            };
-            // SAFETY: as above; an open list of ours and live textures.
-            let result = unsafe { (api.dispatch)(&mut handle, &prepare.header) };
-            if result != OK {
-                return Err(format!("the preparation returned FidelityFX {result}"));
-            }
-            let mut outputs = [Resource::NONE; 4];
-            outputs[0] = ffx::resource(f.output, ffx::STATE_UNORDERED_ACCESS);
-            let (transfer, luminance) = transfer_and_luminance(f.format);
-            let generate = Generate {
-                header: Header::new(ffx::DISPATCH_FRAMEGENERATION),
-                list: list.as_raw(),
-                picture: ffx::resource(f.picture, ffx::STATE_COMPUTE_READ),
-                outputs,
-                count: 1,
-                reset: f.reset,
-                transfer,
-                luminance,
-                rect,
-                frame,
-            };
-            // SAFETY: as above.
-            let result = unsafe { (api.dispatch)(&mut handle, &generate.header) };
-            if result != OK {
-                return Err(format!("the generation returned FidelityFX {result}"));
-            }
-            Ok(())
-        })();
-        if let Some(tex) = hudless {
-            // SAFETY: restore `tex` back to its `COPY_DEST` resting state on
-            // every exit path so subsequent `hudless::before_target_draw`
-            // copies stay state-valid.
-            unsafe {
-                list.ResourceBarrier(&[crate::host::transition(
-                    &tex,
-                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                    D3D12_RESOURCE_STATE_COPY_DEST,
-                )]);
-            }
-            self.hudless_held.lock().unwrap_or_else(|e| e.into_inner())[(frame as usize) & 1] = Some(tex);
+        let prepare = Prepare {
+            header: Header::new(ffx::DISPATCH_FRAMEGENERATION_PREPARE_V2),
+            frame,
+            flags: NO_SWAP_CHAIN,
+            list: list.as_raw(),
+            render: f.render,
+            jitter: f.jitter,
+            vectors_scale: f.vectors_scale.map(|v| if v == 0.0 { 1.0 } else { v }),
+            frame_ms: f.frame_ms,
+            reset: f.reset,
+            near: f.planes[0],
+            far: f.planes[1],
+            fov: f.fov,
+            // As AMD's sample: the runtime's own unit.
+            meters: 0.0,
+            depth: ffx::resource(f.depth, ffx::STATE_COMPUTE_READ),
+            vectors: ffx::resource(f.vectors, ffx::STATE_COMPUTE_READ),
+            position: f.position,
+            up: f.up,
+            right: f.right,
+            forward: f.forward,
+        };
+        // SAFETY: as above; an open list of ours and live textures.
+        let result = unsafe { (api.dispatch)(&mut handle, &prepare.header) };
+        if result != OK {
+            return Err(format!("the preparation returned FidelityFX {result}"));
         }
-        outcome
+        let mut outputs = [Resource::NONE; 4];
+        outputs[0] = ffx::resource(f.output, ffx::STATE_UNORDERED_ACCESS);
+        let (transfer, luminance) = transfer_and_luminance(f.format);
+        let generate = Generate {
+            header: Header::new(ffx::DISPATCH_FRAMEGENERATION),
+            list: list.as_raw(),
+            picture: ffx::resource(f.picture, ffx::STATE_COMPUTE_READ),
+            outputs,
+            count: 1,
+            reset: f.reset,
+            transfer,
+            luminance,
+            rect,
+            frame,
+        };
+        // SAFETY: as above.
+        let result = unsafe { (api.dispatch)(&mut handle, &generate.header) };
+        if result != OK {
+            return Err(format!("the generation returned FidelityFX {result}"));
+        }
+        Ok(())
     }
 }
 
@@ -566,30 +484,5 @@ mod tests {
         // A depth or motion vector texture smaller than the part used.
         assert!(unfit_frame(size, render, size, render, [1280, 720], render, size, size).is_some());
         assert!(unfit_frame(size, render, size, render, render, [1712, 720], size, size).is_some());
-    }
-
-    #[test]
-    fn hudless_capture_is_accepted_only_when_size_and_format_match() {
-        use windows::Win32::Graphics::Dxgi::Common::{
-            DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM,
-        };
-        assert!(super::hudless_fits(
-            [2560, 1440],
-            DXGI_FORMAT_R8G8B8A8_UNORM,
-            [2560, 1440],
-            DXGI_FORMAT_R8G8B8A8_UNORM,
-        ));
-        assert!(!super::hudless_fits(
-            [1920, 1080],
-            DXGI_FORMAT_R8G8B8A8_UNORM,
-            [2560, 1440],
-            DXGI_FORMAT_R8G8B8A8_UNORM,
-        ));
-        assert!(!super::hudless_fits(
-            [2560, 1440],
-            DXGI_FORMAT_R10G10B10A2_UNORM,
-            [2560, 1440],
-            DXGI_FORMAT_R8G8B8A8_UNORM,
-        ));
     }
 }

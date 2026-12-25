@@ -98,9 +98,6 @@ pub struct Bools {
     born: Vec<usize>,
     ids: Map<Atom, u32>,
     overflow: bool,
-    /// The most nodes this table makes before it overflows: [`MAX_NODES`], or more for a
-    /// program that walks a BVH ([`node_budget`]). Copies of the table keep it.
-    node_limit: usize,
 }
 
 /// The tables below have small integer keys; SipHash dominated run time.
@@ -137,16 +134,6 @@ impl Hasher for Fx {
 
 const TERMINAL: u32 = u32::MAX;
 const MAX_NODES: usize = 1 << 21;
-/// The most nodes of a program that walks a BVH (`image_bvh*_intersect_ray`): the proofs of
-/// its ray-query sites (`emit::sites`, on a copy of this table) combine the lane liveness of
-/// every walk, and the largest multi-site programs outgrow [`MAX_NODES`] there, falling back
-/// to the software walks ("lane conditions too large"). Ported from larp-more-better v0.6.1
-/// (`structure_rt_sites`), which sizes that budget by the program's block pairs.
-const MAX_RT_NODES: usize = 1 << 25;
-/// Nodes allowed per pair of blocks of such a program, between [`MAX_NODES`] and
-/// [`MAX_RT_NODES`].
-const RT_NODES_PER_BLOCK_PAIR: usize = 8;
-const _: () = assert!(MAX_RT_NODES >= MAX_NODES && MAX_RT_NODES < u32::MAX as usize);
 /// Case splits [`Bools::meet`] makes before it gives up.
 const MAX_MEET: usize = 1 << 16;
 /// Conditions [`Meets`] keeps; past that, they are searched anew.
@@ -162,35 +149,6 @@ pub struct Meets {
 const ITE_EMPTY: (Bool, Bool, Bool, Bool) = (Bool(u32::MAX), Bool(0), Bool(0), Bool(0));
 const ITE_INIT_LEN: usize = 1 << 11; // 2048 slots (32 KiB)
 const ITE_MAX_LEN: usize = 1 << 19;  // 524288 slots (8 MiB)
-/// The `ite` cache of a table allowed more than [`MAX_NODES`]: a larger table re-derives
-/// more of its results through a cache of the ordinary size.
-const ITE_MAX_LEN_RT: usize = 1 << 21; // 2097152 slots (32 MiB)
-
-/// Whether `program` walks a BVH itself (`image_bvh_intersect_ray`,
-/// `image_bvh64_intersect_ray`): the programs of the ray-query sites.
-fn walks_bvh(program: &Program) -> bool {
-    program.blocks.iter().flat_map(|b| &b.insts).any(|i| {
-        matches!(i.name(), "image_bvh_intersect_ray" | "image_bvh64_intersect_ray")
-    })
-}
-
-/// The node budget of the lane conditions of `program`: [`MAX_NODES`], or for a program that
-/// walks a BVH 8 per pair of its blocks, within [`MAX_NODES`] ..= [`MAX_RT_NODES`]. A table
-/// grows only as far as its conditions need, so the budget costs nothing where the ordinary
-/// one sufficed.
-pub(crate) fn node_budget(program: &Program) -> usize {
-    if !walks_bvh(program) {
-        return MAX_NODES;
-    }
-    rt_node_budget(program.blocks.len())
-}
-
-fn rt_node_budget(blocks: usize) -> usize {
-    blocks
-        .saturating_mul(blocks)
-        .saturating_mul(RT_NODES_PER_BLOCK_PAIR)
-        .clamp(MAX_NODES, MAX_RT_NODES)
-}
 
 #[inline]
 fn hash_node(v: u32, lo: Bool, hi: Bool) -> usize {
@@ -222,24 +180,7 @@ impl Bools {
             born: Vec::new(),
             ids: Map::default(),
             overflow: false,
-            node_limit: MAX_NODES,
         }
-    }
-
-    /// The most nodes this table makes before it overflows.
-    #[cfg(test)]
-    pub(crate) fn node_limit(&self) -> usize {
-        self.node_limit
-    }
-
-    /// Lets the table make up to `limit` nodes (at least [`MAX_NODES`], at most
-    /// [`MAX_RT_NODES`]).
-    fn set_node_limit(&mut self, limit: usize) {
-        self.node_limit = limit.clamp(MAX_NODES, MAX_RT_NODES);
-    }
-
-    fn ite_max_len(&self) -> usize {
-        if self.node_limit > MAX_NODES { ITE_MAX_LEN_RT } else { ITE_MAX_LEN }
     }
 
     fn clear(&mut self) {
@@ -261,7 +202,6 @@ impl Bools {
     /// the root (here, it is the other way round).
     fn reversed(&self) -> Self {
         let mut b = Bools::new();
-        b.node_limit = self.node_limit;
         b.atoms = self.atoms.iter().rev().copied().collect();
         b.born = self.born.iter().rev().copied().collect();
         b.ids = b.atoms.iter().enumerate().map(|(v, &a)| (a, v as u32)).collect();
@@ -279,7 +219,6 @@ impl Bools {
             born: self.born.clone(),
             ids: self.ids.clone(),
             overflow: self.overflow,
-            node_limit: self.node_limit,
         }
     }
 
@@ -354,9 +293,8 @@ impl Bools {
             self.next[idx] = self.buckets[b];
             self.buckets[b] = idx as u32;
         }
-        let ite_max = self.ite_max_len();
-        if self.ite_cache.len() < ite_max && self.nodes.len() > self.ite_cache.len() / 2 {
-            let new_ite = (self.ite_cache.len() * 2).min(ite_max);
+        if self.ite_cache.len() < ITE_MAX_LEN && self.nodes.len() > self.ite_cache.len() / 2 {
+            let new_ite = (self.ite_cache.len() * 2).min(ITE_MAX_LEN);
             self.ite_cache.clear();
             self.ite_cache.resize(new_ite, ITE_EMPTY);
         }
@@ -376,7 +314,7 @@ impl Bools {
             }
             cur = self.next[cur as usize];
         }
-        if self.nodes.len() >= self.node_limit {
+        if self.nodes.len() >= MAX_NODES {
             // The caller fails once it sees `overflow`.
             self.overflow = true;
             return Bool::FALSE;
@@ -823,7 +761,6 @@ pub fn structure(program: &Program) -> Result<Structured, ShaderError> {
 pub fn structure_wide(program: &Program, wide: &HashSet<usize>) -> Result<Structured, ShaderError> {
     let _zone = larp_tracy::zone!("shader: structurise");
     let mut l = Lanes::new(program)?;
-    l.b.set_node_limit(node_budget(program));
     l.wide = wide.clone();
     for &b in wide {
         if let Some(slot) = l.wide_bits.get_mut(b) {
@@ -1951,101 +1888,5 @@ mod worker_unwind {
 
         fail_translation();
         assert!(LIVE_QUADS.get());
-    }
-}
-
-#[cfg(test)]
-mod node_budget_tests {
-    use super::*;
-
-    fn program(words: &[u32]) -> Program {
-        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        crate::ir::build(&code, false, 128).expect("ir::build")
-    }
-
-    /// Makes `count` distinct nodes (a chain on one variable each), past the ordinary budget
-    /// when `count` is larger than it; returns whether the table overflowed.
-    fn fill(b: &mut Bools, count: usize) -> bool {
-        let mut prev = Bool::TRUE;
-        for v in 0..count as u32 {
-            prev = b.mk(v, prev, Bool::FALSE);
-            if b.overflowed() {
-                return true;
-            }
-        }
-        false
-    }
-
-    #[test]
-    fn ordinary_tables_keep_the_ordinary_budget() {
-        let b = Bools::new();
-        assert_eq!(b.node_limit(), MAX_NODES);
-        assert_eq!(b.reversed().node_limit(), MAX_NODES);
-        assert_eq!(b.same_nodes().node_limit(), MAX_NODES);
-        // A program without BVH walks keeps it.
-        let p = program(&[0xBF81_0000]); // s_endpgm
-        assert_eq!(node_budget(&p), MAX_NODES);
-    }
-
-    #[test]
-    fn rt_budget_scales_by_block_pairs_within_bounds() {
-        assert_eq!(rt_node_budget(1), MAX_NODES);
-        assert_eq!(rt_node_budget(100), MAX_NODES);
-        assert_eq!(rt_node_budget(1024), 1024 * 1024 * RT_NODES_PER_BLOCK_PAIR);
-        assert!(rt_node_budget(1024) > MAX_NODES);
-        assert_eq!(rt_node_budget(100_000), MAX_RT_NODES);
-        assert_eq!(rt_node_budget(usize::MAX), MAX_RT_NODES);
-    }
-
-    #[test]
-    fn a_program_that_walks_a_bvh_is_recognised() {
-        // image_bvh64_intersect_ray v[4:7], v[0:11], s[8:11]; s_endpgm
-        let p = program(&[0xF19C_0F01, 0x0002_0400, 0xBF81_0000]);
-        assert!(walks_bvh(&p));
-        assert!(node_budget(&p) >= MAX_NODES);
-        let plain = program(&[0xBF81_0000]);
-        assert!(!walks_bvh(&plain));
-    }
-
-    #[test]
-    fn a_raised_budget_holds_more_nodes_than_the_ordinary_one() {
-        let mut ordinary = Bools::new();
-        assert!(fill(&mut ordinary, MAX_NODES + 16), "the ordinary table must overflow");
-
-        let mut raised = Bools::new();
-        raised.set_node_limit(rt_node_budget(1024));
-        assert!(raised.node_limit() > MAX_NODES);
-        assert!(!fill(&mut raised, MAX_NODES + 16), "the raised table must not overflow");
-        // Copies keep the budget: the site proofs work on a clone of the structurisation's.
-        assert_eq!(raised.clone().node_limit(), raised.node_limit());
-        assert_eq!(raised.reversed().node_limit(), raised.node_limit());
-        assert_eq!(raised.same_nodes().node_limit(), raised.node_limit());
-        // Clearing between rounds keeps it too.
-        raised.clear();
-        assert_eq!(raised.node_limit(), rt_node_budget(1024));
-    }
-
-    #[test]
-    fn node_limits_are_clamped() {
-        let mut b = Bools::new();
-        b.set_node_limit(0);
-        assert_eq!(b.node_limit(), MAX_NODES);
-        b.set_node_limit(usize::MAX);
-        assert_eq!(b.node_limit(), MAX_RT_NODES);
-    }
-
-    #[test]
-    fn results_stay_canonical_past_the_ordinary_budget() {
-        // Hash-consing still dedups: the same node made twice is one node.
-        let mut b = Bools::new();
-        b.set_node_limit(MAX_RT_NODES);
-        let x = b.mk(0, Bool::FALSE, Bool::TRUE);
-        let y = b.mk(1, Bool::FALSE, Bool::TRUE);
-        let a1 = b.and(x, y);
-        let a2 = b.and(y, x);
-        assert_eq!(a1, a2);
-        let n = b.not(a1);
-        let nn = b.not(n);
-        assert_eq!(nn, a1);
     }
 }

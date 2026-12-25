@@ -36,13 +36,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use super::{
     A, B, DOWN, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, Motors, PADS, Packets, PadState,
-    RIGHT, RIGHT_SHOULDER, RIGHT_STICK, Rumbler, Source, Ticker, UP, VIEW, X, Y, host, lock,
+    RIGHT, RIGHT_SHOULDER, RIGHT_STICK, Rumbler, Source, UP, VIEW, X, Y, host, lock,
 };
 
-/// The thread's period. XInput is read at each poll (`super::POLL`, 4 ms);
+/// The thread's period. XInput is read at each poll (`super::POLL`, 8 ms);
 /// a snapshot is at most this much older than SDL's state when a poll
-/// reads it. Kept on a high-resolution timer (`super::Ticker`): with
-/// `SDL_TIMER_RESOLUTION=0` a plain sleep could round up to 15.6 ms.
+/// reads it.
 const TICK: Duration = Duration::from_millis(1);
 /// How long the hub's start waits for SDL to start before it gives up on it.
 const START_WAIT: Duration = Duration::from_secs(10);
@@ -295,6 +294,10 @@ impl Source for Sdl {
         host::keys()
     }
 
+    fn focused(&self) -> bool {
+        host::focused()
+    }
+
     /// Leaves the speeds for the thread, which owns SDL.
     fn rumbler(&self) -> Rumbler {
         let shared = self.shared.clone();
@@ -478,9 +481,8 @@ fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
         thread.stop();
         return;
     }
-    let ticker = Ticker::new();
     loop {
-        ticker.wait(TICK);
+        std::thread::sleep(TICK);
         thread.tick();
     }
 }

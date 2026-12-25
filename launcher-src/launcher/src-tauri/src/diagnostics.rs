@@ -13,12 +13,11 @@ use serde::Serialize;
 use std::{collections::VecDeque, fmt::Write, path::Path};
 use tauri::{State, async_runtime};
 
-// The repository disables blank issues. Use the bug form's actual field IDs.
+// Only fixed text: the player reviews and pastes the copied report.
 pub(crate) const ISSUE_URL: &str = concat!(
-    "https://github.com/skuza-oss/vodka/issues/new?template=bug_report.yml",
-    "&title=The%20game%20closed%20unexpectedly",
-    "&what=The%20game%20closed%20unexpectedly.%20See%20diagnostics%20below.",
-    "&logs=Review%20and%20paste%20the%20copied%20diagnostics%20here."
+    "https://github.com/WaterFB/Water/issues/new",
+    "?title=The%20game%20closed%20unexpectedly",
+    "&body=The%20game%20closed%20unexpectedly.%0A%0AReview%20and%20paste%20the%20copied%20diagnostics%20here."
 );
 
 const MAX_LINES: usize = 100;
@@ -285,7 +284,7 @@ fn report(
                 active.push(format!("dlss_int8={}", opt.dlss_int8));
             }
             let memory = format!(
-                "est. {} / {} GB usable on {} GB",
+                "est. {:.1} / {:.1} GB usable on {:.1} GB",
                 fit.estimated_gb, fit.budget_gb, fit.total_vram_gb
             );
             let _ = writeln!(

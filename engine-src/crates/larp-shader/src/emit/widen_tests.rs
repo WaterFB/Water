@@ -185,103 +185,15 @@ fn local_shadow_tiles_keep_lane_pairs_with_the_trace_lds_guard() {
 }
 
 #[test]
-fn reflection_passes_keep_their_wave_rules_and_idle_read_guards() {
+fn reflection_prepasses_keep_wave_exchange_and_guard_idle_reads() {
     use super::by_hash::Rule;
     let whole: &[(u64, Rule)] = include!("by_hash/whole.rs");
     let idle: &[u64] = include!("by_hash/idle_lds_reads.rs");
-    for (hash, rule) in [
-        // Both exact WaveWideMade retries fail the scalar escape check in widen_loop.
-        // A successful translation can hide this by selecting a later fallback.
-        (0x7168_dd78_1ca7_efb9, Rule::WaveWide),        // Opaque SSR
-        (0xd2b1_69b8_2f67_ec5b, Rule::WaveWide),        // Alpha
-        (0xb795_3a05_b189_dfc1, Rule::WaveWideMade),    // DeferredFallbacksAlpha_SkyProbe
-        (0x2cc4_c197_ee29_e291, Rule::ConsoleBranches), // Tiling_Generate_Opaque
-    ] {
+    for hash in [0x7168_dd78_1ca7_efb9, 0xd2b1_69b8_2f67_ec5b] {
         let matches: Vec<_> = whole.iter().filter(|e| e.0 == hash).map(|e| e.1).collect();
-        assert_eq!(matches, [rule], "{hash:016x}");
+        assert_eq!(matches, [Rule::WaveWide]);
     }
     for hash in [0x7168_dd78_1ca7_efb9, 0xd2b1_69b8_2f67_ec5b, 0x3499_2f2b_65a7_89a5, 0x6735_3810_417f_6c19] {
-        assert_eq!(idle.iter().filter(|&&v| v == hash).count(), 1, "{hash:016x}");
+        assert_eq!(idle.iter().filter(|&&v| v == hash).count(), 1);
     }
-}
-
-/// The offline Wave32 sweep lowered peak SSA on the three resolves, the SSR prepass
-/// and two mesh shaders. Exercise the overrides in a fresh process since the translator
-/// caches them on first use. Alpha's prepass and the paired cascades keep their defaults.
-#[test]
-fn ada_profiles_preserve_the_alpha_prepass_and_cascade_profiles() {
-    use super::by_hash::{OptProfile, opt_profile_of};
-    const PRESET: &str = "bb85ae39b74872a7=RematOnly,4be59685cba35bdf=RematOnly,\
-                          a6478bc7f3711c07=RematOnly,7168dd781ca7efb9=RematOnly,\
-                          df4b2c7798c14c90=NoFixedRemat,89a622617919c92a=NoFixedRemat";
-    if std::env::var("LARP_SHADER_PROFILES").as_deref() == Ok(PRESET) {
-        for hash in [
-            0xbb85_ae39_b748_72a7, 0x4be5_9685_cba3_5bdf, 0xa647_8bc7_f371_1c07, 0x7168_dd78_1ca7_efb9,
-        ] {
-            assert_eq!(opt_profile_of(hash), OptProfile::RematOnly, "{hash:016x}");
-        }
-        for hash in [0xdf4b_2c77_98c1_4c90, 0x89a6_2261_7919_c92a] {
-            assert_eq!(opt_profile_of(hash), OptProfile::NoFixedRemat, "{hash:016x}");
-        }
-        assert_eq!(opt_profile_of(0xd2b1_69b8_2f67_ec5b), OptProfile::Auto);
-        assert_eq!(opt_profile_of(0x922e_1d0e_e1e1_9a85), OptProfile::BalancedRemat);
-        assert_eq!(opt_profile_of(0xbe6c_e5d8_49d5_1127), OptProfile::BalancedSinkRemat);
-        return;
-    }
-    let (_, module) = module_path!().split_once("::").unwrap();
-    let test = format!("{module}::ada_profiles_preserve_the_alpha_prepass_and_cascade_profiles");
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", &test])
-        .env("LARP_SHADER_PROFILES", PRESET)
-        .output()
-        .unwrap();
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        output.status.success() && stdout.contains("1 passed"),
-        "{stdout} {}", String::from_utf8_lossy(&output.stderr)
-    );
-}
-
-/// WaveWideMade may serve a first-lane read from a scalar expression. A tile's lane ID
-/// still needs the real first lane, which can be in the other half of a split wave64.
-#[test]
-fn made_does_not_treat_a_lane_id_as_a_scalar() {
-    for (src, expected) in [(0u32, 1), (256, 0)] {
-        let body = [
-            0x7E02_0200 | src, // v_mov_b32 v1, s0 or v0 (thread ID)
-            0x7E28_0501,       // v_readfirstlane_b32 s20, v1
-            0x7E00_0214,       // v_mov_b32 v0, s20
-        ];
-        let code: Vec<_> = body.into_iter().chain([S_ENDPGM]).flat_map(u32::to_le_bytes).collect();
-        let p = ir::build(&code, true, 8).expect("wave64 IR");
-        let st = structure::structure(&p).expect("structure");
-        let all = super::lower::all_lane_blocks(&st).expect("all-lane blocks");
-        let made = super::made::find(&p, &st, &all);
-        assert_eq!(made.reads.len(), expected, "source {src}");
-        crate::with_translation_setting(&super::lower::TEST_HOST_WAVE32, Some(true), || {
-            super::lower::with_made(|| emitted(&body, 64, true)).expect("split wave64");
-        });
-    }
-}
-
-/// A scalar assigned behind EXECZ can be read by lanes that skipped the assignment.
-/// Only a whole-wave branch gives both halves the same scalar at the join.
-#[test]
-fn made_requires_the_wave_to_agree_on_a_scalar_after_a_skip() {
-    let words = [
-        s_mov_b32(20, 128), // s20 = 0
-        0x7D88_0000,        // v_cmp_gt_u32 vcc, s0, v0
-        0xBE8C_246A,        // s_and_saveexec_b64 s[12:13], vcc
-        0xBF88_0001,        // s_cbranch_execz over the assignment
-        s_mov_b32(20, 129), // s20 = 1
-        0xBEFE_040C,        // s_mov_b64 exec, s[12:13]
-        0x7E00_0214,        // v_mov_b32 v0, s20
-        S_ENDPGM,
-    ];
-    let code: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
-    let p = ir::build(&code, true, 8).expect("wave64 IR");
-    let per_lane = structure::structure(&p).expect("per-lane skip");
-    let wide = structure::structure_wide(&p, &[0].into_iter().collect()).expect("whole-wave skip");
-    assert_eq!(super::lower::scalar_escapes(&p, &per_lane), Some(vec![(16, 20)]));
-    assert_eq!(super::lower::scalar_escapes(&p, &wide), Some(vec![]));
 }

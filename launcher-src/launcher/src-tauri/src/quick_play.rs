@@ -108,6 +108,20 @@ fn preflight_error(message: String) -> Value {
     })
 }
 
+// Direct launches have no webview to ask for a different core. Keep the
+// saved selection and record the mismatch in the normal launcher log.
+pub(crate) fn pairing_warning(selected: &std::path::Path) -> Option<String> {
+    let mismatch = crate::pcsetup::core_mismatch(selected)?;
+    let action = match mismatch.bundled {
+        Some(path) => format!("Matching bundled core: {}", path.display()),
+        None => "Choose a matching core in Settings → Launcher → Folders → Water engine.".into(),
+    };
+    Some(format!(
+        "Core build mismatch: launcher {}, selected {} ({}). Continuing with the selected core. {action}",
+        mismatch.launcher_build, mismatch.selected_build, selected.display()
+    ))
+}
+
 fn play_saved(app: &AppHandle) -> Reply<()> {
     launch_process(
         app.clone(),
@@ -141,7 +155,7 @@ fn act(app: &AppHandle, action: Action) {
                     .keep_hidden_after_error();
                 if keep_hidden {
                     Some(format!(
-                        "VODKA could not open the launcher window. The game is still running.\n\n{error:#}"
+                        "Water could not open the launcher window. The game is still running.\n\n{error:#}"
                     ))
                 } else {
                     crate::startup_failure(app, error);
@@ -157,10 +171,10 @@ fn act(app: &AppHandle, action: Action) {
         }
         Action::Play => play_saved(app).err(),
         Action::Busy => {
-            Some("VODKA is already running or starting. Wait for it to finish.".to_owned())
+            Some("Water is already running or starting. Wait for it to finish.".to_owned())
         }
         Action::WrongInstallation => Some(
-            "Another VODKA installation is already open. Close it before using this shortcut."
+            "Another Water installation is already open. Close it before using this shortcut."
                 .into(),
         ),
         Action::None => None,
@@ -250,17 +264,17 @@ mod tests {
             });
             assert_eq!(result.unwrap_err(), "preflight failed");
         }
-        std::fs::write(dir.path().join("launcher-config.json"), "{").unwrap();
+        std::fs::write(dir.path().join("water-config.json"), "{").unwrap();
         let error =
             guarded_start(&state, None, |_| panic!("launched with invalid config")).unwrap_err();
-        assert!(error.contains("launcher-config.json"));
+        assert!(error.contains("water-config.json"));
     }
 
     #[test]
     fn forwarded_play_cannot_migrate_or_start_during_update_or_handoff() {
         let dir = tempfile::tempdir().unwrap();
         let state = Launcher::new(dir.path().to_owned());
-        let path = dir.path().join("launcher-config.json");
+        let path = dir.path().join("water-config.json");
         let original = br#"{"language":"obsolete"}"#;
         std::fs::write(&path, original).unwrap();
         let forwarded = || guarded_start(&state, None, |_| panic!("launched during update"));

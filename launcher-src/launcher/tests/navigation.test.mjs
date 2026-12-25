@@ -27,19 +27,22 @@ test('launcher modules have no import cycles and pages never import the shell', 
   for (const name of graph.keys()) visit(name, [])
 })
 
-const names = ['selectTab', 'normalizeTab', 'runAction', 'renderPane', 'applySetupFix', 'selectSettingsSection', 'resetActiveSettingsTab', 'updateSystemBadge']
+const names = ['getTopbarSubtitle', 'navTab', 'selectTab', 'normalizeTab', 'runAction', 'renderPane', 'applySetupFix', 'selectSettingsSection', 'resetActiveSettingsTab', 'updateSystemBadge']
 const handlers = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name.text))
 assert.equal(handlers.length, names.length)
 const registry = statements.find(node => ts.isVariableStatement(node) &&
   node.declarationList.declarations[0].name.getText() === 'pages')
-const script = launcherScript([registry, ...handlers].map(node => node.getText().replace(/^export /, '')).join('\n') + '\nObject.keys(pages)')
+const tabs = statements.filter(node => ts.isVariableStatement(node) &&
+  node.getSourceFile().fileName === 'shell.ts' && node.declarationList.declarations[0].name.getText() === 'navigation')
+const script = launcherScript([registry, ...tabs, ...handlers].map(node => node.getText().replace(/^export /, '')).join('\n') + '\nObject.keys(pages)')
 
 function fixture() {
   const calls = []
-  const canvas = { scrollTop: 120, classList: { toggle: (_, active) => { canvas.logs = active } } }
+  const canvas = { dataset: {}, scrollTop: 120, classList: { toggle: (_, active) => { canvas.logs = active } } }
   const pane = { setAttribute: (key, value) => { pane[key] = value } }
   const page = label => ({ render: () => label })
   const state = {
+    esc: String, tx: String, document: { querySelector: () => ({ focus: () => calls.push('focus row') }) },
     tab: 'Play', icons: {}, canvas, pane, calls,
     playPage: page('play'), settingsPage: page('settings'), savesPage: page('saves'),
     modsPage: page('mods'), systemPage: page('system'), logsPage: page('logs'),
@@ -47,7 +50,7 @@ function fixture() {
     el(id) {
       if (id === 'canvas') return canvas
       if (id === 'pane') return pane
-      return { focus: () => calls.push('focus ' + id), scrollIntoView: () => calls.push('scroll ' + id) }
+      return { dataset: {}, querySelector() {}, scrollTo() {}, focus: () => calls.push('focus ' + id), scrollIntoView: () => calls.push('scroll ' + id) }
     },
     updateChrome() {},
     renderProfileControls: () => 'PROFILE BAR',
@@ -60,27 +63,41 @@ function fixture() {
   const ids = runInNewContext(script, state)
   const original = state.el
   state.badge = {}
-  state.tabSystem = { ...original('tab-System'), setAttribute(k, v) { this[k] = v }, removeAttribute(k) { delete this[k] } }
-  state.el = id => id === 'nav-badge-system' ? state.badge : id === 'tab-System' ? state.tabSystem : original(id)
+  state.runtimeBadge = {}
+  for (const id of ['tabSystem', 'tabRuntimes']) {
+    state[id] = { ...original(id.replace('tab', 'tab-')), setAttribute(k, v) { this[k] = v }, removeAttribute(k) { delete this[k] } }
+  }
+  state.el = id => id === 'nav-badge-system' ? state.badge : id === 'nav-badge-runtimes' ? state.runtimeBadge : id === 'tab-System' ? state.tabSystem : id === 'tab-Runtimes' ? state.tabRuntimes : original(id)
   assert.deepEqual([...ids], ['Play', 'Settings', 'Saves', 'Mods', 'System', 'Logs'])
   for (const id of ids) assert.equal(state.normalizeTab(id), id)
   return state
 }
 
-test('legacy links focus the new tab and reveal the right System section', () => {
+test('Runtimes has its own entry in the rail and opens the Runtimes part of System', () => {
   const s = fixture()
   s.selectTab('Runtimes', true)
   assert.equal(s.pane.innerHTML, 'system')
-  assert.equal(s.pane['aria-labelledby'], 'tab-System')
-  assert.deepEqual(s.calls.splice(0), ['checks', 'runtimes', 'focus tab-System', 'scroll runtime-section'])
-  s.canvas.scrollTop = 600
+  assert.equal(s.canvas.dataset.sub, 'Runtimes')
+  assert.equal(s.pane['aria-labelledby'], 'tab-Runtimes')
+  assert.deepEqual(s.calls.splice(0), ['checks', 'runtimes', 'focus tab-Runtimes'])
   s.selectTab('Setup', true)
   assert.equal(s.canvas.scrollTop, 0)
-  assert.deepEqual(s.calls.splice(0), ['focus tab-System'])
+  assert.equal(s.canvas.dataset.sub, 'Health')
+  assert.equal(s.pane['aria-labelledby'], 'tab-System')
+  assert.ok(s.calls.splice(0).includes('focus tab-System'))
   s.selectTab('Console', true)
   assert.equal(s.pane.innerHTML, 'logs')
-  assert.equal(s.canvas.logs, true)
   assert.deepEqual(s.calls, ['focus tab-Logs'])
+})
+
+test('Play is the first page and a tab opens on one selection', () => {
+  const s = fixture()
+  assert.equal(s.normalizeTab('unknown'), 'Play')
+  s.selectTab('Settings')
+  assert.equal(s.pane.innerHTML, 'settings')
+  s.selectTab('Play')
+  assert.equal(s.tab, 'Play')
+  assert.equal(s.pane.innerHTML, 'play')
 })
 
 test('same-page and cross-page section selection show the panel named by Reset', async () => {
@@ -91,7 +108,7 @@ test('same-page and cross-page section selection show the panel named by Reset',
     s.changedOnly = true
     s.settingsTab = 'graphics'
     s.definitions = new Map()
-    s.settingsSections = () => [{ id: 'game', label: 'Game & Launcher' }, { id: 'graphics', label: 'Display' }]
+    s.settingsSections = () => [{ id: 'game', label: 'Game' }, { id: 'graphics', label: 'Display' }]
     s.drawSettingsTabContent = s.settingsPage.mounted = () => { s.panel = s.settingsSections().find(item => item.id === s.settingsTab).label }
     s.confirmSection = label => { s.prompt = label; return false }
     s.selectSettingsSection('game', s.selectTab)
@@ -99,19 +116,20 @@ test('same-page and cross-page section selection show the panel named by Reset',
     assert.equal(s.search, '')
     assert.equal(s.changedOnly, false)
     assert.equal(s.canvas.scrollTop, 0)
-    assert.equal(s.panel, 'Game & Launcher')
+    assert.equal(s.panel, 'Game')
     assert.equal(s.prompt, s.panel)
-    assert.equal(s.calls.at(-1), 'focus category-game')
+    assert.equal(s.calls.at(-1), 'focus row')
   }
 })
 
-test('System combines checks and runtime counts, and installation opens its own progress even after failure', async () => {
+test('System counts PC checks and Runtimes counts downloads, and installation opens its own progress even after failure', async () => {
   const s = fixture()
   s.runtimesChecked = true
   s.selectedRuntimes = () => ({ pending: [{}, {}] })
   s.setupChecks = [{ status: 'bad' }, { status: 'ok' }]
   s.updateSystemBadge()
-  assert.equal(s.badge.textContent, '3')
+  assert.equal(s.badge.textContent, '1')
+  assert.equal(s.runtimeBadge.textContent, '2')
   assert.match(s.tabSystem['aria-description'], /PC checks needing attention · 1 · Runtimes pending · 2/)
   s.runtimeBusy = true
   s.runtimeProgress = { id: 'fsr' }
@@ -150,15 +168,13 @@ test('finishing a PC fix unlocks imports if the player switched to Saves', async
 
 test('Manage profiles opens Settings, focuses the selector and removes the bar when leaving', async () => {
   const s = fixture()
-  const bar = {}
+  const bar = { showPopover() { this.open = true } }
   const el = s.el
   s.el = id => id === 'settings-profile-bar' ? bar : el(id)
   await s.runAction('manage-profiles')
   assert.equal(s.tab, 'Settings')
-  assert.equal(bar.hidden, false)
-  assert.equal(bar.innerHTML, 'PROFILE BAR')
+  assert.equal(bar.open, true)
   assert.deepEqual(s.calls, ['focus settings-profile'])
-  s.selectTab('Play')
-  assert.equal(bar.hidden, true)
-  assert.equal(bar.innerHTML, '')
+  s.selectTab('Saves')
+  assert.equal(s.pane.innerHTML, 'saves')
 })

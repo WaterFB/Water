@@ -17,7 +17,6 @@ pub mod native;
 pub mod resource;
 pub mod spill;
 pub mod structure;
-pub mod tile_alloc;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};
@@ -66,8 +65,7 @@ pub enum ShaderError {
 /// rules by hash (`emit/by_hash/*.rs` and `emit/sites/table.rs`, the
 /// tables read by the code of `emit::by_hash` and `emit::sites`): each
 /// translation is kept by what of them applies to its program instead
-/// ([`emit::rules_for`]). The rounded point sampler list is also part of
-/// the translator identity to invalidate cached sampling decisions.
+/// ([`emit::rules_for`]).
 pub fn sources() -> &'static [&'static str] {
     &[
         include_str!("bvh.rs"),
@@ -76,51 +74,23 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/abi.rs"),
         include_str!("emit/alike.rs"),
         include_str!("emit/bitcode.rs"),
-        include_str!("emit/bitcode/d2.rs"),
-        include_str!("emit/bitcode/lds_preload.rs"),
-        include_str!("emit/bitcode/load_vec.rs"),
         include_str!("emit/bitcode/loops.rs"),
-        include_str!("emit/bitcode/mesh_fold.rs"),
         include_str!("emit/bitcode/opt.rs"),
         include_str!("emit/bitcode/opt/amd_branches.rs"),
-        include_str!("emit/bitcode/opt/bitcode_passes.rs"),
-        include_str!("emit/bitcode/opt/bounded_loops.rs"),
-        include_str!("emit/bitcode/opt/cbv_remat.rs"),
-        include_str!("emit/bitcode/opt/finite_legacy_mul.rs"),
-        include_str!("emit/bitcode/opt/flm3.rs"),
-        include_str!("emit/bitcode/opt/flm_bounds.rs"),
-        include_str!("emit/bitcode/opt/gfx_flow.rs"),
         include_str!("emit/bitcode/opt/guarded.rs"),
-        include_str!("emit/bitcode/opt/guarded_facts.rs"),
-        include_str!("emit/bitcode/opt/half_lanes.rs"),
-        include_str!("emit/bitcode/opt/lanes.rs"),
-        include_str!("emit/bitcode/opt/mesh_fold_v2.rs"),
-        include_str!("emit/bitcode/opt/pressure.rs"),
-        include_str!("emit/bitcode/opt/trial.rs"),
-        include_str!("emit/bitcode/opt/widen.rs"),
         // A single-wave compute group with a divergent loop barrier can need
         // lane pairs even without an entry in the rules by hash.
         include_str!("emit/bitcode/pairs.rs"),
-        include_str!("emit/bitcode/pass.rs"),
-        include_str!("emit/bitcode/reuse.rs"),
-        include_str!("emit/bitcode/structural.rs"),
-        include_str!("emit/bitcode/uniform_analysis.rs"),
-        include_str!("emit/bitcode/uniformity.rs"),
-        include_str!("emit/bitcode/verify.rs"),
         include_str!("emit/by_hash.rs"),
-        include_str!("emit/by_hash/rounded_point_samples.rs"),
-        include_str!("emit/const_fold.rs"),
         include_str!("emit/container.rs"),
         include_str!("emit/counted.rs"),
-        include_str!("emit/exchanges.rs"),
         include_str!("emit/f16native.rs"),
         include_str!("emit/halves.rs"),
-        include_str!("emit/hdr_join.rs"),
         include_str!("emit/host.rs"),
         include_str!("emit/interphigh.rs"),
         include_str!("emit/intersect.rs"),
+        include_str!("emit/key.rs"),
         include_str!("emit/lower.rs"),
-        include_str!("emit/lower/perm.rs"),
         include_str!("emit/made.rs"),
         include_str!("emit/meshcounts.rs"),
         include_str!("emit/meshexact.rs"),
@@ -133,11 +103,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/shader.rs"),
         include_str!("emit/shader/nonuniform.rs"),
         include_str!("emit/sites.rs"),
-        include_str!("emit/sites/derive.rs"),
-        include_str!("emit/sites/local.rs"),
-        include_str!("emit/store_provenance.rs"),
         include_str!("emit/threading.rs"),
-        include_str!("emit/tile_balance.rs"),
         include_str!("emit/validator.rs"),
         include_str!("emit/wave.rs"),
         include_str!("gfx10/fields.rs"),
@@ -151,7 +117,6 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("resource.rs"),
         include_str!("spill.rs"),
         include_str!("structure.rs"),
-        include_str!("tile_alloc.rs"),
     ]
 }
 
@@ -162,7 +127,7 @@ pub fn sources() -> &'static [&'static str] {
 /// `shader_cache` takes them from the settings and keys only the programs they change
 /// ([`emit::with_postfx_strips`]). Both caches include the effective
 /// [`emit::shader_opt`] mask directly, so `LARP_AMD_FAST_FP` changes their
-/// keys only through that mask.
+/// keys through the raw override as well as the effective mask.
 pub const SWITCHES: &[&str] = &[
     "LARP_ABI_WIDE_LOADS",
     "LARP_ADA_FEEDBACK",
@@ -171,21 +136,13 @@ pub const SWITCHES: &[&str] = &[
     "LARP_BUNDLE_TABLE_SRVS",
     "LARP_BVH_FENCES",
     "LARP_CLASSIFIER_UINT",
-    "LARP_COMPACT_TABLES",
-    "LARP_LEGACY_MUL_FAST",
-    "LARP_PASS_METADATA",
-    "LARP_SUN_TILE_PACK",
     "LARP_COHERENT_VIEWS",
-    "LARP_DEAD_CHAN_NARROW",
-    "LARP_DEDUP_QUAD_LANES",
     "LARP_EARLY_DEPTH_RECOVER",
     "LARP_EXACT_VIEW_ID",
     "LARP_EXEC_CLEANUP",
     "LARP_EXEC_EDGES",
-    "LARP_F16_EXPAND",
     "LARP_F16_NATIVE",
     "LARP_FORWARD_RAW_LANES",
-    "LARP_GFX10_IDIOMS",
     "LARP_GFX_REG_OPT",
     "LARP_HALF_INDEX",
     "LARP_HEAP_FIRST_LANE",
@@ -193,9 +150,11 @@ pub const SWITCHES: &[&str] = &[
     "LARP_INPUT_CASTS",
     "LARP_INTERP_HIGH_HALF",
     "LARP_JOINED_TABLES",
+    "LARP_JOIN_EDGES",
     "LARP_LIGHTING_GATES",
     "LARP_LOCAL_INPUTS",
     "LARP_LOCAL_LANE_READS",
+    "LARP_LOOP_EXIT",
     "LARP_LOOP_LIGHTING_GATES",
     "LARP_LOOP_REPORT",
     "LARP_LOOP_SHAPE",
@@ -212,13 +171,13 @@ pub const SWITCHES: &[&str] = &[
     "LARP_PINGPONG_EXCHANGE",
     "LARP_PIXEL_WAVE_SKIP",
     "LARP_PLAIN_INTS",
+    "LARP_PROMOTED_CBV_SHIFT",
     "LARP_PROMOTE_BINDINGS",
     "LARP_PROMOTE_CBVS",
     "LARP_PROMOTE_SAMPLERS",
     "LARP_PROMOTE_SRVS",
     "LARP_PROMOTE_TABLE_SRVS",
     "LARP_PROMOTE_TABLE_UAVS",
-    "LARP_PS_UNIFORM_SKIP",
     "LARP_REMATERIALIZE",
     "LARP_ROOT_BUDGET_GUARD",
     "LARP_SCHED_LOADS",
@@ -227,75 +186,10 @@ pub const SWITCHES: &[&str] = &[
     "LARP_SHADOW_CS_RELIEF",
     "LARP_STAGE_WEIGHTS",
     "LARP_UNIFIED_ABI_PLANNER",
-    "LARP_VS_ROOT_PACK",
+    "LARP_UNIFORM_FIRST_LANE",
     "LARP_WAVE32_INTRINSICS",
     "LARP_WAVE_FAST_SKIP",
     "LARP_WAVE_UNIFORM_OPT",
-    "LARP_WIDEN_32_GROUPS",
-    // Native 4K FPS Wave 1 compiler passes (ports from larp-more-better v0.6.1, GPL-3.0-or-later)
-    "LARP_BOUNDED_LOOPS",
-    "LARP_D2_OPT",
-    "LARP_FLM3",
-    "LARP_GFX_FLOW",
-    "LARP_HALF_LANES",
-    "LARP_LDS_PRELOAD",
-    "LARP_LOAD_VEC_ALIGN",
-    "LARP_MESH_FOLD",
-    "LARP_REUSE_OPT",
-    "LARP_T253_BYPASS",
-    "LARP_TILE_BALANCE_CLAMP",
-    "LARP_W32_CBV_REMAT",
-    // Native 4K FPS Wave 2 (VODKA v0.7.7 shader fixes + LMB safety/tune profiles)
-    "LARP_JOIN_EDGES",
-    "LARP_LOOP_EXIT",
-    "LARP_PROMOTED_CBV_SHIFT",
-    "LARP_UNIFORM_FIRST_LANE",
-    "LARP_SOUND_LEGACY_MULS",
-    "LARP_FINITE_BLOOM",
-    "LARP_DECAL_FINITE_MATH",
-    "LARP_LMB_TUNE_PROFILES",
-    // Native 4K FPS Wave 3 (LMB v0.6.3 exchanges/perm/guarded_facts/uniformity/by_hash/const_fold)
-    "LARP_EXCHANGE_GATHER",
-    "LARP_GUARDED_FACTS",
-    "LARP_UNIFORM_ANALYSIS",
-    "LARP_RT_OPAQUE",
-    "LARP_PERM_SHORT",
-    // Native 4K FPS Wave 4 (LMB v0.6.3 native F16, ULDC, bitcode_passes, sink/hoist/cliff, tune_table, sites, uber_spec, canon)
-    "LARP_NATIVE_F16",
-    "LARP_E3_NATIVE_F16_EXT",
-    "LARP_F16_SSA",
-    "LARP_GFX_ULDC_S3",
-    "LARP_PROMO_CBV_ULDC",
-    "LARP_FLAT_TABLE_ULDC",
-    "LARP_GFX_STATIC_SAMPLER_ROOT",
-    "LARP_NV_UNIFORM_SIZE_VIEW",
-    "LARP_SHADER_SINK_LCA",
-    "LARP_E3_DEMAND_SINK",
-    "LARP_W32_PRESSURE_HOIST",
-    "LARP_W32_PRESSURE_V2",
-    "LARP_W4_CLIFF",
-    "LARP_E3_FMAD_CONTRACT",
-    "LARP_E3_MESH_FOLD_DYN",
-    "LARP_MESH_GUARD_MERGE",
-    "LARP_LICM_CBUF",
-    "LARP_BITCODE_PASSES",
-    "LARP_SHADER_TUNE_JSON",
-    "LARP_SITES_DERIVE",
-    "LARP_SITES_LOCAL",
-    "LARP_UBER_CONSTS_SPEC",
-    "LARP_CS_CANON_ROOT",
-    "LARP_CS_SINGLE_ROOT",
-    "LARP_CS_S23_SINGLE_BANK",
-    // Native 4K FPS Wave 5 (LMB v0.6.3 RR RT blend, W4 byte/early/span, E3 load_vec_wide/uniform_viewid)
-    "LARP_RR_RT_BLEND",
-    "LARP_W4_BYTE_LOOP",
-    "LARP_W4_EARLY_COUNTS",
-    "LARP_W4_TABLE_SPAN",
-    "LARP_E3_LOAD_VEC_WIDE",
-    "LARP_E3_UNIFORM_VIEWID",
-    // larp-more-better v0.6.3 CS_SortRayTiles: LDS scan behind lane loops, limits at loop exits
-    "LARP_LDS_SCAN",
-    "LARP_GUARD_EXITS",
 ];
 
 /// Keep the paired-code allocator fallback and the three paired shadow routes
@@ -350,8 +244,10 @@ mod sources_completeness_tests {
             // Excluded per sources() contract: per-hash rule tables and test-only files.
             if rel.starts_with("emit/by_hash/")
                 || rel == "emit/sites/table.rs"
-                || rel.starts_with("emit/sites/table/")
                 || rel.ends_with("_tests.rs")
+                // rr-raw:begin
+                || rel.ends_with("/rr_raw.rs")
+                // rr-raw:end
                 || rel.ends_with("/tests.rs")
             {
                 continue;

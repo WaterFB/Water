@@ -85,7 +85,7 @@ pub(super) fn diagnose_exit(
     (message, startup, crash)
 }
 
-/// VODKA stopped on an internal error of its own (a Rust panic). Those also
+/// Water stopped on an internal error of its own (a Rust panic). Those also
 /// end with 0xC0000409 (a panic on a thread that cannot unwind) or exit code
 /// 101, which must not be reported as a VRAM, pagefile or GPU problem.
 pub(super) fn diagnose_panic(kind: Kind, code: Option<i32>, panic: &str) -> String {
@@ -265,7 +265,7 @@ pub(super) fn diagnose_run(
                 .map(|(name, offset)| format!(" at {name}+0x{offset:x}"))
                 .unwrap_or_default();
             format!(
-                "{} stopped on an illegal instruction (0xC000001D){location}. Include your CPU model and launcher.log in the report (Logs → Open Logs Folder).",
+                "{} stopped on an illegal instruction (0xC000001D){location}. Include your CPU model and launcher.log in the report (System → Logs → Open Logs Folder).",
                 kind.label()
             )
         }
@@ -285,7 +285,7 @@ pub(super) fn diagnose_run(
             } else if module == "amdxc64.dll" {
                 "Crash (0xC0000005 in AMD shader compiler): Update your AMD Radeon driver, try Series S, and share launcher.log if the crash repeats.".into()
             } else if matches!(module, "nvwgf2umx.dll" | "sl.interposer.dll") || module.contains("mfgunlocker") {
-                "Crash (0xC0000005 in NVIDIA / Frame Gen driver): Try turning off Built-in MFG-Unlocker or Frame Generation, and update your NVIDIA driver.".into()
+                "Crash (0xC0000005 in NVIDIA / Frame Gen driver): Try turning off Settings → Graphics → Frame generation → Unlock frame generation or Frame Generation, and update your NVIDIA driver.".into()
             } else if game_offset.is_some() {
                 if crate::platform::WRAPPED {
                     "Crash (0xC0000005 inside game code): Check free memory and verify the game files."
@@ -294,9 +294,9 @@ pub(super) fn diagnose_run(
                 }.into()
             } else {
                 if crate::platform::WRAPPED {
-                    "Crash (0xC0000005 access violation): Try disabling Built-in MFG-Unlocker and check crashes.log in Logs."
+                    "Crash (0xC0000005 access violation): Try disabling Settings → Graphics → Frame generation → Unlock frame generation and check crashes.log via System → Logs → Open Logs Folder."
                 } else {
-                    "Crash (0xC0000005 access violation): Try disabling Built-in MFG-Unlocker in Settings -> Upscaling, ensure Windows pagefile is System Managed, and check crashes.log in Open Logs Folder."
+                    "Crash (0xC0000005 access violation): Try disabling Settings → Graphics → Frame generation → Unlock frame generation, ensure Windows pagefile is System Managed, and check crashes.log via System → Logs → Open Logs Folder."
                 }.into()
             }
         }
@@ -306,7 +306,7 @@ pub(super) fn diagnose_run(
             if let Some((primary, _)) = primary_exception(hex, &lower) {
                 return diagnose_run(kind, Some(primary as i32), panic, crash_tail);
             }
-            format!("{} stopped unexpectedly (0xC0000409). This code alone does not identify the cause. Check launcher.log for the last error (Logs → Open Logs Folder).", kind.label())
+            format!("{} stopped unexpectedly (0xC0000409). This code alone does not identify the cause. Check launcher.log for the last error (System → Logs → Open Logs Folder).", kind.label())
         }
         0x8000_0003 => {
             if game_offset == Some(0x3e42541) {
@@ -332,7 +332,7 @@ pub(super) fn diagnose_run(
 }
 
 /// An unhandled C++ exception (0xE06D7363): thrown by the game or by a graphics
-/// component (driver, Streamline, frame generation). VODKA's crash line names
+/// component (driver, Streamline, frame generation). Water's crash line names
 /// what was thrown; it is shown, with a hint for the causes it points to.
 pub(super) fn diagnose_cpp_exception(kind: Kind, crash_tail: &str) -> String {
     let lower = crash_tail.to_ascii_lowercase();
@@ -367,10 +367,10 @@ pub(super) fn diagnose_cpp_exception(kind: Kind, crash_tail: &str) -> String {
         if crate::platform::WRAPPED {
             "Direct3D 12 reported an invalid SDK configuration (0x887E0003). Check the runner and vkd3d-proton in System."
         } else {
-            "Direct3D 12 reported an invalid SDK configuration (0x887E0003). Check the Agility SDK under Components in System."
+            "Direct3D 12 reported an invalid SDK configuration (0x887E0003). Check the Agility SDK in System → Runtimes."
         }
     } else {
-        "Update your GPU driver, try with Frame Generation and Built-in MFG-Unlocker off, and click Play again. If it keeps happening, report it on GitHub with your logs (Logs -> Open Logs Folder)."
+        "Update your GPU driver, try disabling frame generation and Settings → Graphics → Frame generation → Unlock frame generation, and click Play again. If it keeps happening, report it on GitHub with your logs (System → Logs → Open Logs Folder)."
     };
     message.push_str(hint);
     message
@@ -398,7 +398,7 @@ pub(super) fn cpp_specific_hint(lower: &str) -> Option<&'static str> {
         })
     } else if lower.contains("sl.") || lower.contains("mfgunlocker") || lower.contains("nvngx") {
         Some(
-            "It came from DLSS / Frame Generation: turn off Built-in MFG-Unlocker or Frame Generation and update your NVIDIA driver.",
+            "It came from DLSS / Frame Generation: turn off Settings → Graphics → Frame generation → Unlock frame generation or Frame Generation and update your NVIDIA driver.",
         )
     } else {
         None
@@ -435,7 +435,7 @@ mod primary_tests {
         // Only a fail-fast exit defers to an exception of another code.
         assert_eq!(primary_exception(0xc000_0005, &tail), None);
         assert_eq!(primary_exception(101, &tail), None);
-        let own = "unhandled exception 0xc0000409 at vodka.exe+0x10";
+        let own = "unhandled exception 0xc0000409 at water.exe+0x10";
         assert_eq!(primary_exception(0xc000_0409, own), None);
         // First-chance and quoted headers are never the fault.
         for text in [

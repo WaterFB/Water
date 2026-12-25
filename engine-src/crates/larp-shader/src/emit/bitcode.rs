@@ -8,23 +8,9 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 
-pub(crate) mod d2;
-pub(crate) mod lds_preload;
-pub(crate) mod load_vec;
 pub mod loops;
-pub(crate) mod mesh_fold;
 pub mod opt;
 mod pairs;
-#[allow(dead_code)]
-pub(crate) mod pass;
-pub(crate) mod reuse;
-pub(crate) mod structural;
-#[allow(dead_code)]
-pub(crate) mod uniform_analysis;
-#[allow(dead_code)]
-pub(crate) mod uniformity;
-#[allow(dead_code)]
-pub(crate) mod verify;
 
 /// Fast, deterministic non-cryptographic hasher (FxHash) for internal lookup
 /// tables that are never iterated (so output ordering never depends on hashes).
@@ -853,20 +839,14 @@ impl Module {
                         (l >= 0.0).then(|| (l.sqrt(), h.sqrt()))
                     }
                     ("dx.op.binary.f32", Some(35)) => {
-                        let both = || {
-                            let (l1, h1) = self.float_bounds(*args.get(1)?, next)?;
-                            let (l2, h2) = self.float_bounds(*args.get(2)?, next)?;
-                            Some((l1.max(l2), h1.max(h2)))
-                        };
-                        both().or_else(|| self.constant_clamp(args, true))
+                        let (l1, h1) = self.float_bounds(*args.get(1)?, next)?;
+                        let (l2, h2) = self.float_bounds(*args.get(2)?, next)?;
+                        Some((l1.max(l2), h1.max(h2)))
                     }
                     ("dx.op.binary.f32", Some(36)) => {
-                        let both = || {
-                            let (l1, h1) = self.float_bounds(*args.get(1)?, next)?;
-                            let (l2, h2) = self.float_bounds(*args.get(2)?, next)?;
-                            Some((l1.min(l2), h1.min(h2)))
-                        };
-                        both().or_else(|| self.constant_clamp(args, false))
+                        let (l1, h1) = self.float_bounds(*args.get(1)?, next)?;
+                        let (l2, h2) = self.float_bounds(*args.get(2)?, next)?;
+                        Some((l1.min(l2), h1.min(h2)))
                     }
                     ("dx.op.tertiary.f32", Some(46)) => {
                         let [_, a, b, c] = args.as_slice() else { return None };
@@ -887,38 +867,6 @@ impl Module {
             }
             _ => None,
         }
-    }
-
-    /// The interval of a clamp of any value to finite constants, `FMin(FMax(x, lo), hi)`
-    /// (`max`: false) or `FMax(FMin(x, hi), lo)` (`max`: true), by the outer call's
-    /// `[opcode, a, b]`. `FMax` and `FMin` give their other operand for a NaN (IEEE
-    /// `maxNum`/`minNum`, as DXIL specifies), so the inner call is never NaN and lies on
-    /// one side of its constant; the outer constant closes the other side.
-    fn constant_clamp(&self, args: &[V], max: bool) -> Option<(f32, f32)> {
-        let finite_k = |x: V| self.f32_value(x).filter(|k| k.is_finite());
-        let (&a, &b) = (args.get(1)?, args.get(2)?);
-        let (inner, outer) = match (finite_k(a), finite_k(b)) {
-            (_, Some(k)) => (a, k),
-            (Some(k), None) => (b, k),
-            (None, None) => return None,
-        };
-        let V::Inst(i) = inner else { return None };
-        let Op::Call(f, inner_args) = &self.insts[i as usize].op else { return None };
-        if self.funcs[*f as usize].name != "dx.op.binary.f32" {
-            return None;
-        }
-        let code = inner_args.first().and_then(|&op| self.int_value(op))?;
-        if code != if max { 36 } else { 35 } {
-            return None;
-        }
-        let k = [inner_args.get(1)?, inner_args.get(2)?].into_iter().find_map(|&x| finite_k(x))?;
-        Some(if max {
-            // inner = FMin(x, k) in [-Inf, k]; outer = FMax(inner, outer) in [outer, max(outer, k)]
-            (outer, outer.max(k))
-        } else {
-            // inner = FMax(x, k) in [k, +Inf]; outer = FMin(inner, outer) in [min(k, outer), outer]
-            (k.min(outer), outer)
-        })
     }
 
     /// Proves float `v` is strictly positive (`>= eps > 0.0`,
@@ -1035,125 +983,11 @@ impl Module {
         }
     }
 
-    /// Whether `v` may hold a non-finite float (`±Inf` or `NaN`): `false` only where every
-    /// value it can take is proved finite, traced up to `depth` hops. Unknown values are
-    /// conservatively non-finite: reads (`Op::Extract` of a texture, buffer or
-    /// constant-buffer load, `Op::Load` of group-shared or other memory, interpolated
-    /// inputs), `legacyF16ToF32` (a half holds `±Inf` and `NaN` too), and arithmetic that
-    /// may overflow (`fadd`, `fsub`, `fmul`, `FMad`, dot products) unless
-    /// [`Self::float_bounds`] bounds it. A legacy multiply (`0 × anything = 0`) whose
-    /// guard is stripped on this answer must not meet a non-finite factor: the title's
-    /// HDR passes (night sky, interiors, bloom) read `±Inf` and `NaN` from their targets,
-    /// and `0 × Inf` is the `NaN` the guard exists for. Provably finite forms: finite
-    /// constants, integer conversions, `saturate`, clamps to finite constants, `sin`/`cos`/
-    /// rounding/`frac`/`abs`/negation of finite values, `sqrt` of finite non-negative
-    /// values, bounded `exp2`/`log2`/`rsqrt`/divisions, and selects and joins of finite
-    /// values.
+    /// Whether `v` may hold a non-finite float (`±Inf` or `NaN`) from a direct
+    /// non-finite-producing op (`fdiv`/`v_rcp_f32`, `log2`, `rsqrt`, `exp2`, or
+    /// a non-finite constant), traced up to `depth` hops through selects, phis,
+    /// bitcasts, negations, and `fabs`.
     pub(crate) fn may_be_non_finite(&self, v: V, depth: u32) -> bool {
-        match v {
-            V::Const(_) => self.f32_value(v).is_none_or(|x| !x.is_finite()),
-            V::Inst(idx) => {
-                let inst = &self.insts[idx as usize];
-                if !matches!(self.types[inst.ty.0 as usize], TypeDef::Float) {
-                    return true;
-                }
-                if self.float_bounds(v, depth).is_some() {
-                    return false;
-                }
-                let Some(next) = depth.checked_sub(1) else { return true };
-                // A finite constant (`FMax(x, k)` never `-Inf` nor `NaN`; `FMin(x, k)` never
-                // `+Inf` nor `NaN`).
-                let finite_k = |x: V| self.f32_value(x).is_some_and(f32::is_finite);
-                let max_min_k = |x: V, max: bool| -> bool {
-                    let V::Inst(xi) = x else { return false };
-                    let Op::Call(f, args) = &self.insts[xi as usize].op else { return false };
-                    if self.funcs[*f as usize].name != "dx.op.binary.f32" {
-                        return false;
-                    }
-                    let code = args.first().and_then(|&op| self.int_value(op));
-                    code == Some(if max { 35 } else { 36 })
-                        && (args.get(1).is_some_and(|&a| finite_k(a))
-                            || args.get(2).is_some_and(|&b| finite_k(b)))
-                };
-                match &inst.op {
-                    Op::Bin(Bin::SDiv, a, b) => {
-                        !(!self.may_be_non_finite(*a, next)
-                            && (self.min_positive_bound(*b, next).is_some()
-                                || self.float_bounds(*b, next).is_some_and(|(_, hi)| hi < 0.0)))
-                    }
-                    // Negation (`0 - b`) is exact.
-                    Op::Bin(Bin::Sub, a, b) if self.f32_value(*a) == Some(0.0) => {
-                        self.may_be_non_finite(*b, next)
-                    }
-                    Op::Cast(Cast::UiToFp | Cast::SiToFp, _) => false,
-                    Op::Cast(Cast::Bitcast, x) => match *x {
-                        V::Const(_) => match self.int_value(*x) {
-                            Some(bits) => !f32::from_bits(bits as u32).is_finite(),
-                            None => self.may_be_non_finite(*x, next),
-                        },
-                        _ if matches!(self.types[self.type_of(*x).0 as usize], TypeDef::Float) => {
-                            self.may_be_non_finite(*x, next)
-                        }
-                        _ => true,
-                    },
-                    Op::Select(_, t, f) => {
-                        self.may_be_non_finite(*t, next) || self.may_be_non_finite(*f, next)
-                    }
-                    Op::Phi(arms) => arms.iter().any(|&(a, _)| self.may_be_non_finite(a, next)),
-                    Op::Call(f, args) => {
-                        let name = self.funcs[*f as usize].name.as_str();
-                        let code = args.first().and_then(|&op| self.int_value(op));
-                        let arg = |k: usize| args.get(k).copied();
-                        let finite = |k: usize| arg(k).is_some_and(|a| !self.may_be_non_finite(a, next));
-                        match (name, code) {
-                            // 7 = Saturate: NaN gives 0.
-                            ("dx.op.unary.f32", Some(7)) => false,
-                            // 6 = FAbs, 12/13 = Cos/Sin, 22 = Frc, 26..=29 = rounding.
-                            ("dx.op.unary.f32", Some(6 | 12 | 13 | 22 | 26..=29)) => !finite(1),
-                            // 21 = Exp: exp2(<= 120.0) is always finite (even for -Inf).
-                            ("dx.op.unary.f32", Some(21)) => !arg(1).is_some_and(|a| {
-                                self.is_nonpos_not_nan(a, next)
-                                    || self.float_bounds(a, next).is_some_and(|(_, hi)| hi <= 120.0)
-                            }),
-                            // 23 = Log: log2(>= eps > 0) of a finite value is strictly finite.
-                            ("dx.op.unary.f32", Some(23)) => !arg(1).is_some_and(|a| {
-                                !self.may_be_non_finite(a, next) && self.min_positive_bound(a, next).is_some()
-                            }),
-                            // 24 = Sqrt: of a finite value >= 0.
-                            ("dx.op.unary.f32", Some(24)) => {
-                                !(finite(1) && arg(1).is_some_and(|a| self.is_nonneg_not_nan(a, next)))
-                            }
-                            // 25 = Rsqrt: rsqrt(>= eps > 0) is always finite.
-                            ("dx.op.unary.f32", Some(25)) => {
-                                !arg(1).is_some_and(|a| self.min_positive_bound(a, next).is_some())
-                            }
-                            // 35 = FMax, 36 = FMin (IEEE maxNum/minNum: a NaN operand gives the
-                            // other). Finite with both operands finite, or as a clamp to finite
-                            // constants: `FMin(FMax(x, lo), hi)` and `FMax(FMin(x, hi), lo)`.
-                            ("dx.op.binary.f32", Some(c @ (35 | 36))) => {
-                                let max = c == 35;
-                                let (Some(a), Some(b)) = (arg(1), arg(2)) else { return true };
-                                let side = |x: V, k: V| finite_k(k) && max_min_k(x, !max);
-                                !((finite(1) && finite(2)) || side(a, b) || side(b, a))
-                            }
-                            _ => true,
-                        }
-                    }
-                    _ => true,
-                }
-            }
-            _ => true,
-        }
-    }
-
-    /// Whether `v` may hold a non-finite float (`±Inf` or `NaN`) that the module
-    /// itself *produces* (`fdiv`/`v_rcp_f32`, `log2`, `rsqrt`, `exp2`, or a non-finite
-    /// constant), traced up to `depth` hops through selects, phis, bitcasts,
-    /// negations, and `fabs`. Reads, conversions and overflowing arithmetic count as
-    /// finite here: this is not a proof of finiteness ([`Self::may_be_non_finite`] is),
-    /// only the heuristic by which [`Self::strict_fp_insts`] keeps the expected
-    /// infinities of a few programs out of `fast` math and contraction.
-    pub(crate) fn may_produce_non_finite(&self, v: V, depth: u32) -> bool {
         match v {
             V::Const(_) => self.f32_value(v).is_some_and(|x| !x.is_finite()),
             V::Inst(idx) => {
@@ -1164,7 +998,7 @@ impl Module {
                             return false;
                         }
                         !(depth > 0
-                            && !self.may_produce_non_finite(*a, depth - 1)
+                            && !self.may_be_non_finite(*a, depth - 1)
                             && (self.min_positive_bound(*b, depth - 1).is_some()
                                 || self
                                     .float_bounds(*b, depth - 1)
@@ -1188,7 +1022,7 @@ impl Module {
                                 Some(23) => {
                                     !(depth > 0
                                         && args.get(1).is_some_and(|&a| {
-                                            !self.may_produce_non_finite(a, depth - 1)
+                                            !self.may_be_non_finite(a, depth - 1)
                                                 && self.min_positive_bound(a, depth - 1).is_some()
                                         }))
                                 }
@@ -1202,7 +1036,7 @@ impl Module {
                                 }
                                 // 6 = FAbs
                                 Some(6) if depth > 0 => {
-                                    args.get(1).is_some_and(|&a| self.may_produce_non_finite(a, depth - 1))
+                                    args.get(1).is_some_and(|&a| self.may_be_non_finite(a, depth - 1))
                                 }
                                 _ => false,
                             }
@@ -1215,17 +1049,17 @@ impl Module {
                             && matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
                             && self.f32_value(*a) == Some(0.0) =>
                     {
-                        self.may_produce_non_finite(*b, depth - 1)
+                        self.may_be_non_finite(*b, depth - 1)
                     }
                     Op::Select(_, t, f) if depth > 0 => {
-                        self.may_produce_non_finite(*t, depth - 1)
-                            || self.may_produce_non_finite(*f, depth - 1)
+                        self.may_be_non_finite(*t, depth - 1)
+                            || self.may_be_non_finite(*f, depth - 1)
                     }
                     Op::Phi(arms) if depth > 0 => {
-                        arms.iter().any(|&(a, _)| self.may_produce_non_finite(a, depth - 1))
+                        arms.iter().any(|&(a, _)| self.may_be_non_finite(a, depth - 1))
                     }
                     Op::Cast(Cast::Bitcast, x) if depth > 0 => {
-                        self.may_produce_non_finite(*x, depth - 1)
+                        self.may_be_non_finite(*x, depth - 1)
                     }
                     _ => false,
                 }
@@ -1252,10 +1086,8 @@ impl Module {
                 }
                 strict[i as usize] = match &inst.op {
                     Op::Bin(Bin::SDiv, _, _) => true,
-                    // The module's own producers of infinities only: a proof of finiteness
-                    // here would keep nearly every float operation out of contraction.
                     Op::Bin(Bin::Add | Bin::Sub | Bin::Mul, a, b) => {
-                        self.may_produce_non_finite(*a, 2) || self.may_produce_non_finite(*b, 2)
+                        self.may_be_non_finite(*a, 2) || self.may_be_non_finite(*b, 2)
                     }
                     _ => false,
                 };
@@ -1623,6 +1455,52 @@ impl Module {
         live
     }
 
+    /// VGLALALA, vodka-rdna #164 (cool_fox): bypass empty join edges
+    /// before repairing latches. A second edge from the same block could
+    /// carry a different phi value, so leave that triangle intact.
+    pub fn skip_empty_edges(&mut self) {
+        if self.blocks.is_empty() {
+            return;
+        }
+        let (rpo, mut preds) = self.reachable_graph();
+        for edge in rpo.into_iter().skip(1) {
+            let block = &self.blocks[edge];
+            if !block.phis.is_empty() || !block.body.is_empty() {
+                continue;
+            }
+            let Some(Term::Br(target)) = block.term else { continue };
+            let [from] = preds[edge][..] else { continue };
+            if target == edge || from == edge || target == from || preds[target].contains(&from) {
+                continue;
+            }
+            let term = match self.blocks[from].term {
+                Some(Term::Br(t)) => {
+                    debug_assert_eq!(t, edge);
+                    Term::Br(target)
+                }
+                Some(Term::CondBr(c, t, f)) => {
+                    debug_assert_ne!(t == edge, f == edge);
+                    if t == edge { Term::CondBr(c, target, f) } else { Term::CondBr(c, t, target) }
+                }
+                Some(Term::Ret) | None => unreachable!("predecessor must branch"),
+            };
+            self.blocks[from].term = Some(term);
+            for &id in &self.blocks[target].phis {
+                let Op::Phi(incoming) = &mut self.insts[id as usize].op else { unreachable!() };
+                for (_, source) in incoming {
+                    if *source == edge {
+                        *source = from;
+                    }
+                }
+            }
+            let source = preds[target].iter_mut().find(|q| **q == edge).expect("edge into target");
+            *source = from;
+            preds[edge].clear();
+            debug_assert!(!successors(self.blocks[from].term).contains(&edge));
+            self.blocks[edge].term = Some(Term::Ret);
+        }
+    }
+
     /// Gives every loop one latch ([`Self::split_shared_latches`],
     /// [`Self::unify_latches`]) and changes nothing else: no value is
     /// rerouted or left undefined. dxil-spirv's structurizer (vkd3d-proton
@@ -1633,9 +1511,6 @@ impl Module {
     /// the NVIDIA Linux driver crashed compiling what it made of them; the
     /// module is not reshaped for those builds.
     pub fn single_latches(&mut self) {
-        if join_edges_enabled() {
-            self.skip_empty_edges();
-        }
         let analysis = self.analyze();
         let split = self.split_shared_latches(&analysis.0, &analysis.2);
         if split {
@@ -1739,56 +1614,6 @@ impl Module {
         }
     }
 
-    /// Reverse postorder from the entry, predecessors, immediate dominators
-    /// (Cooper, Harvey and Kennedy; `usize::MAX` for unreachable blocks).
-    /// VGLALALA, vodka-rdna #164 (cool_fox), via VODKA v0.7.7 (`LARP_JOIN_EDGES=1`):
-    /// bypass empty join edges before repairing latches. A second edge from the same block
-    /// could carry a different phi value, so leave that triangle intact.
-    pub fn skip_empty_edges(&mut self) {
-        if self.blocks.is_empty() {
-            return;
-        }
-        let (rpo, mut preds) = self.reachable_graph();
-        for edge in rpo.into_iter().skip(1) {
-            let block = &self.blocks[edge];
-            if !block.phis.is_empty() || !block.body.is_empty() {
-                continue;
-            }
-            let Some(Term::Br(target)) = block.term else { continue };
-            let [from] = preds[edge][..] else { continue };
-            if target == edge || from == edge || target == from || preds[target].contains(&from) {
-                continue;
-            }
-            let term = match self.blocks[from].term {
-                Some(Term::Br(t)) => {
-                    debug_assert_eq!(t, edge);
-                    Term::Br(target)
-                }
-                Some(Term::CondBr(c, t, f)) => {
-                    debug_assert_ne!(t == edge, f == edge);
-                    if t == edge { Term::CondBr(c, target, f) } else { Term::CondBr(c, t, target) }
-                }
-                Some(Term::Ret) | None => unreachable!("predecessor must branch"),
-            };
-            self.blocks[from].term = Some(term);
-            for &id in &self.blocks[target].phis {
-                let Op::Phi(incoming) = &mut self.insts[id as usize].op else { unreachable!() };
-                for (_, source) in incoming {
-                    if *source == edge {
-                        *source = from;
-                    }
-                }
-            }
-            let source = preds[target].iter_mut().find(|q| **q == edge).expect("edge into target");
-            *source = from;
-            preds[edge].clear();
-            debug_assert!(!successors(self.blocks[from].term).contains(&edge));
-            self.blocks[edge].term = Some(Term::Ret);
-        }
-    }
-
-    /// Reverse postorder from the entry and the predecessors of each block over the
-    /// reachable edges.
     fn reachable_graph(&self) -> (Vec<usize>, Vec<Vec<usize>>) {
         let n = self.blocks.len();
         let succs = |b: usize| successors(self.blocks[b].term);
@@ -1822,39 +1647,14 @@ impl Module {
         (rpo, preds)
     }
 
+    /// Reverse postorder from the entry, predecessors, immediate dominators
+    /// (Cooper, Harvey and Kennedy; `usize::MAX` for unreachable blocks).
     fn analyze(&self) -> (Vec<usize>, Vec<Vec<usize>>, Vec<usize>) {
         let n = self.blocks.len();
-        let succs = |b: usize| successors(self.blocks[b].term);
-        let mut seen = vec![false; n];
-        let mut post = Vec::new();
-        let mut stack = vec![(0usize, 0usize)];
-        seen[0] = true;
-        while let Some(top) = stack.last_mut() {
-            let (b, k) = *top;
-            top.1 += 1;
-            match succs(b).get(k) {
-                Some(&s) if !seen[s] => {
-                    seen[s] = true;
-                    stack.push((s, 0));
-                }
-                Some(_) => {}
-                None => {
-                    post.push(b);
-                    stack.pop();
-                }
-            }
-        }
-        post.reverse();
-        let rpo = post;
+        let (rpo, preds) = self.reachable_graph();
         let mut order = vec![usize::MAX; n];
         for (i, &b) in rpo.iter().enumerate() {
             order[b] = i;
-        }
-        let mut preds = vec![Vec::new(); n];
-        for &b in &rpo {
-            for &s in succs(b).iter() {
-                preds[s].push(b);
-            }
         }
         let mut idom = vec![usize::MAX; n];
         idom[0] = 0;
@@ -2023,7 +1823,8 @@ impl Module {
                                     false
                                 }
                                 Op::Call(f, _) => {
-                                    matches!(self.funcs[*f as usize].attr, Some(Attr::ReadNone | Attr::ReadOnly))
+                                    // ReadOnly loads may observe writes ordered by the anchor barrier.
+                                    matches!(self.funcs[*f as usize].attr, Some(Attr::ReadNone))
                                         || self.dx_code(id).is_some_and(|code| {
                                             matches!(code, 1..=46 | 59 | 82..=102 | 111..=122 | 131 | 132 | 216..=218)
                                         })
@@ -2621,18 +2422,11 @@ impl std::ops::Deref for Succs {
     }
 }
 
-/// `LARP_JOIN_EDGES=1` (VODKA v0.7.7: on by default only on native AMD hosts; off on
-/// NVIDIA): [`Module::skip_empty_edges`] before the latches are repaired.
-fn join_edges_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| super::lower::env_opt_in("LARP_JOIN_EDGES"))
-}
-
 fn successors(term: Option<Term>) -> Succs {
     match term {
         Some(Term::Br(t)) => Succs { to: [t, 0], len: 1 },
         Some(Term::CondBr(_, t, f)) => Succs { to: [t, f], len: 2 },
-        _ => Succs { to: [0, 0], len: 0 },
+        Some(Term::Ret) | None => Succs { to: [0, 0], len: 0 },
     }
 }
 
@@ -2764,6 +2558,62 @@ impl Writer {
 mod tests {
     use super::*;
 
+    #[test]
+    fn coalesce_exchanges_keeps_readonly_buffer_load_after_barrier() {
+        use crate::emit::shader::Shader;
+
+        let mut s = Shader::new(false);
+        let b = s.entry;
+        let zero = s.m.i32(0);
+        let mode = s.m.i32(9);
+        let lds = s.lds();
+        let exchange = |s: &mut Shader, value| {
+            let base = s.m.bin(b, Bin::Add, zero, zero);
+            let ptr = s.m.element(b, lds, base);
+            let store = s.m.store_id(b, ptr, value);
+            let sync = s.op(b, "barrier", Attr::NoDuplicate, s.t.void, 80, &[mode]);
+            s.m.load(b, ptr);
+            let trail = s.op(b, "barrier", Attr::NoDuplicate, s.t.void, 80, &[mode]);
+            let (V::Inst(bank_add), V::Inst(raw_sync), V::Inst(trailing_sync)) =
+                (base, sync, trail)
+            else {
+                unreachable!()
+            };
+            ExchangeSite {
+                block: b,
+                bank_add,
+                stores: [store, 0],
+                store_count: 1,
+                raw_sync,
+                trailing_sync,
+                pairs: 1,
+            }
+        };
+        let anchor = exchange(&mut s, zero);
+        let handle = s.m.undef(s.t.handle);
+        let offset = s.m.undef(s.t.i32);
+        let ret = s.m.named_struct("dx.types.ResRet.i32", vec![s.t.i32; 5]);
+        let load = s.op(
+            b,
+            "bufferLoad.i32",
+            Attr::ReadOnly,
+            ret,
+            68,
+            &[handle, zero, offset],
+        );
+        let value = s.m.extract(b, load, 0);
+        let candidate = exchange(&mut s, value);
+        let sites = [anchor, candidate];
+        let mut banks = HashSet::from(sites.map(|site| site.bank_add));
+        let mut trailing = HashSet::from(sites.map(|site| site.trailing_sync));
+        let before = s.m.blocks[b].body.clone();
+
+        s.m.coalesce_exchanges(2, &sites, &mut banks, &mut trailing);
+
+        assert_eq!(s.m.blocks[b].body, before);
+        assert!(banks.contains(&candidate.bank_add));
+    }
+
     fn is_strict(strict: &[bool], value: V) -> bool {
         let V::Inst(i) = value else { unreachable!() };
         strict[i as usize]
@@ -2824,6 +2674,163 @@ mod tests {
             assert!(is_strict(&local, output));
             assert!(!is_strict(&local, denominator));
             assert!(!is_strict(&local, scale));
+        }
+    }
+
+    // A real compute shader with a skipped lane, a Proceed loop and a UAV
+    // sink for every committed field. No device or acceleration structure needed.
+    fn committed_query_fixture(bary: bool, end: f32) -> crate::emit::shader::Shader {
+        use crate::emit::shader::Shader;
+
+        let mut s = Shader::new(false);
+        s.threads = Some([64, 1, 1]);
+        let start = s.entry;
+        let (trace, walk, entry) = (s.m.new_block(), s.m.new_block(), s.m.new_block());
+        let (scene, output) = (s.rtas_handle(0), s.root_uav_handle(0));
+        let (zero, flags, mask) = (s.m.i32(0), s.m.i32(0x200), s.m.i32(255));
+        let (z, one, tmax) = (s.m.f32(0), s.m.f32(1.0f32.to_bits()), s.m.f32(end.to_bits()));
+        let lane = s.op(start, "threadIdInGroup.i32", Attr::ReadNone, s.t.i32, 95, &[zero]);
+        let run = s.m.cmp(start, pred::NE, lane, zero);
+        let rq = s.op(start, "allocateRayQuery", Attr::NoUnwind, s.t.i32, 178, &[flags]);
+        s.m.terminate(start, Term::CondBr(run, trace, entry));
+        s.op(trace, "rayQuery_TraceRayInline", Attr::NoUnwind, s.t.void, 179,
+            &[rq, scene, flags, mask, z, z, z, z, z, z, one, tmax]);
+        s.m.terminate(trace, Term::Br(walk));
+        let more = s.op(walk, "rayQuery_Proceed.i1", Attr::NoUnwind, s.t.i1, 180, &[rq]);
+        s.m.terminate(walk, Term::CondBr(more, walk, entry));
+        let (join, values) = s.committed_record(entry, run, rq, bary);
+        // Keep every field live, including the unshifted diagnostic geometry index.
+        let (undef, x, align) = (s.m.undef(s.t.i32), s.m.i8(1), s.m.i32(4));
+        for (i, &v) in values.iter().enumerate() {
+            let data = match s.m.type_of(v) {
+                t if t == s.t.i1 => s.m.cast(join, Cast::ZExt, v, s.t.i32),
+                t if t == s.t.f32 => s.m.cast(join, Cast::Bitcast, v, s.t.i32),
+                _ => v,
+            };
+            let at = s.m.i32(i as u32 * 4);
+            s.op(join, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140,
+                &[output, at, undef, data, undef, undef, undef, x, align]);
+        }
+        s.m.terminate(join, Term::Ret);
+        s
+    }
+
+    fn check_committed_query(m: &Module, start: usize, bary: bool) {
+        let Some(Term::CondBr(run, trace, entry)) = m.term(start) else { panic!() };
+        let rq = m.blocks[trace].body.iter().find_map(|&id| {
+            let Op::Call(_, args) = &m.insts[id as usize].op else { return None };
+            (m.int_value(args[0]) == Some(179)).then(|| args[1])
+        }).expect("trace before committed reads");
+        let Some(Term::CondBr(gate, test, join)) = m.term(entry) else { panic!() };
+        assert_eq!(gate, run);
+        let Some(Term::CondBr(V::Inst(cond), read, miss)) = m.term(test) else { panic!() };
+        assert_eq!(miss, join);
+        let Op::Cmp(pred::EQ, V::Inst(status), one) = m.insts[cond as usize].op else { panic!() };
+        assert_eq!(m.int_value(one), Some(1));
+        let Op::Call(_, args) = &m.insts[status as usize].op else { panic!() };
+        assert_eq!(m.int_value(args[0]), Some(184));
+        assert_eq!(args[1], rq);
+
+        // Neither guarded block may have another way in, even if a pass
+        // duplicates or redirects an edge without moving the getter itself.
+        for (block, predecessor) in [(test, entry), (read, test)] {
+            for (i, b) in m.blocks.iter().enumerate() {
+                if successors(b.term).contains(&block) {
+                    assert_eq!(i, predecessor);
+                }
+            }
+        }
+        let phis = &m.blocks[join].phis;
+        assert_eq!(phis.len(), 9 + 2 * usize::from(bary));
+        for (index, &id) in phis.iter().enumerate() {
+            let Op::Phi(edges) = &m.insts[id as usize].op else { panic!() };
+            let from = |b| edges.iter().find(|e| e.1 == b).unwrap().0;
+            assert_eq!(edges.len(), 3);
+            let default = from(entry);
+            assert!(m.int_value(default) == Some(0) || m.f32_value(default).map(f32::to_bits) == Some(0));
+            if index == 0 {
+                assert_eq!(from(read), V::Inst(cond));
+            }
+            if index == 1 {
+                let V::Inst(t) = from(test) else { panic!() };
+                let Op::Call(_, args) = &m.insts[t as usize].op else { panic!() };
+                assert_eq!(m.int_value(args[0]), Some(200));
+                assert_eq!(from(test), from(read)); // RayT remains valid on a miss.
+            } else {
+                assert_eq!(from(test), default);
+            }
+        }
+
+        let mut reads = Vec::new();
+        for (block, body) in m.blocks.iter().enumerate() {
+            for &id in &body.body {
+                let Op::Call(f, args) = &m.insts[id as usize].op else { continue };
+                if !m.funcs[*f as usize].name.starts_with("dx.op.rayQuery_State") {
+                    continue;
+                }
+                let op = m.int_value(args[0]).unwrap();
+                assert_eq!(args[1], rq);
+                assert_eq!(block, if matches!(op, 184 | 200) { test } else { read }, "opcode {op}");
+                reads.push(op);
+            }
+        }
+        for op in [184, 192, 200, 207, 208, 209, 210, 215] {
+            assert!(reads.contains(&op), "missing opcode {op}");
+        }
+        assert_eq!(reads.iter().filter(|&&op| op == 194).count(), 2 * usize::from(bary));
+    }
+
+    #[test]
+    fn committed_triangle_reads_stay_behind_the_hit_branch() {
+        use crate::emit::{self, validator::Validator};
+
+        // The host selectors are process-wide. Exercise the release profiles
+        // without changing the settings of concurrently running tests.
+        const PROFILE: &str = "TEST_COMMITTED_QUERY_PROFILE";
+        let Ok(profile) = std::env::var(PROFILE) else {
+            let thread = std::thread::current();
+            let name = thread.name().unwrap();
+            for profile in emit::key::PROFILES {
+                let result = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", name])
+                    .env(PROFILE, profile)
+                    .env_remove("LARP_SHADER_OPT")
+                    .env_remove("LARP_AMD_FAST_FP")
+                    .output()
+                    .unwrap();
+                let output = String::from_utf8_lossy(&result.stdout);
+                assert!(
+                    result.status.success() && output.contains("1 passed"),
+                    "{profile}: {output}{}",
+                    String::from_utf8_lossy(&result.stderr)
+                );
+            }
+            return;
+        };
+        let amd = profile != "nvidia";
+        emit::set_host_nvidia(!amd);
+        emit::set_host_amd(amd);
+        emit::set_host_max_wave(if amd { 64 } else { 32 });
+        emit::set_host_rdna2(profile == "amd-rdna2");
+        emit::set_host_rx_9000(0x1002, if profile == "amd-rdna4" { 0x7550 } else { 0 });
+        emit::set_translator_facts(emit::TranslatorFacts { wine: profile == "amd-wine", ..Default::default() });
+        let mut validator = Validator::default_path().map(|path| Validator::load(Some(&path)).unwrap());
+        for (bary, end) in [(false, 1.0f32), (true, 1.0), (false, 0.0), (true, 0.0)] {
+            let mut s = committed_query_fixture(bary, end);
+            check_committed_query(&s.m, s.entry, bary);
+            let m = &mut s.m;
+            let fast = emit::shader_opt() & emit::FAST_FP != 0;
+            m.set_fast_fp(fast);
+            m.set_allow_fmad_contract(fast);
+            m.optimise(emit::shader_opt() & opt::MODULE);
+            m.guard_material_work();
+            check_committed_query(m, s.entry, bary);
+
+            // Validate a fresh copy through the normal finish path.
+            let mut dxil = committed_query_fixture(bary, end).finish();
+            if let Some(v) = &mut validator {
+                v.validate(&mut dxil).unwrap();
+            }
         }
     }
 
@@ -2906,12 +2913,12 @@ mod tests {
         m.set_phi(p_outer, vec![(zero, entry), (next, latch)]);
         m.set_phi(p_inner, vec![(p_outer, outer), (next, latch)]);
 
+        m.skip_empty_edges();
         m.single_latches();
         let bytes = m.write();
         assert!(bytes.starts_with(b"BC\xC0\xDE"));
     }
 
-    // VODKA v0.7.7 (`LARP_JOIN_EDGES`, vodka-rdna #164).
     #[test]
     fn empty_edge_blocks_are_left_out() {
         let mut m = Module::default();
@@ -2954,7 +2961,6 @@ mod tests {
         assert_eq!(inc.iter().map(|&(_, b)| b).collect::<Vec<_>>(), [b0, b2]);
         assert!(matches!(m.blocks[j].term, Some(Term::CondBr(_, t, f)) if t == e3 && f == k));
         assert!(matches!(m.blocks[e3].term, Some(Term::Br(t)) if t == k));
-        m.single_latches();
         let _ = m.write();
     }
 
@@ -2962,9 +2968,7 @@ mod tests {
     fn empty_chains_keep_entry_phis_and_cycles() {
         for (first, second) in [(1, 2), (2, 1)] {
             let mut m = Module::default();
-            for _ in 0..5 {
-                m.new_block();
-            }
+            for _ in 0..5 { m.new_block(); }
             m.terminate(0, Term::Br(first));
             m.terminate(first, Term::Br(second));
             m.terminate(second, Term::Br(3));
@@ -2982,9 +2986,7 @@ mod tests {
             assert!(matches!(&m.insts[id as usize].op, Op::Phi(v) if v == &[(z, 0)]));
         }
         let mut m = Module::default();
-        for _ in 0..3 {
-            m.new_block();
-        }
+        for _ in 0..3 { m.new_block(); }
         let c = m.bool(true);
         m.terminate(0, Term::CondBr(c, 1, 1));
         m.terminate(1, Term::Br(2));
@@ -2994,162 +2996,34 @@ mod tests {
     }
 
     #[test]
-    fn the_reachable_graph_is_the_analysis_graph() {
+    fn bypassed_back_edge_is_repaired_before_loop_shaping() {
         let mut m = Module::default();
-        for _ in 0..4 {
-            m.new_block();
-        }
+        for _ in 0..7 { m.new_block(); }
         let c = m.bool(true);
-        m.terminate(0, Term::CondBr(c, 1, 2));
-        m.terminate(1, Term::Br(3));
-        m.terminate(2, Term::Br(3));
-        m.terminate(3, Term::Ret);
-        let (rpo, preds) = m.reachable_graph();
-        let (rpo2, preds2, _) = m.analyze();
-        assert_eq!(rpo, rpo2);
-        assert_eq!(preds, preds2);
-    }
-
-    /// `may_be_non_finite` is a proof: unknown reads and overflowing arithmetic are
-    /// conservatively non-finite (Tequila 0.3.0's blue-night / golden-interior NaN blowout:
-    /// a stripped legacy-multiply guard met `0 × Inf` from an HDR target read).
-    mod non_finite {
-        use crate::emit::bitcode::{Attr, Bin, Cast, V};
-        use crate::emit::shader::Shader;
-
-        const DEPTH: u32 = 4;
-
-        fn texel(s: &mut Shader) -> V {
-            let e = s.entry;
-            let handle = s.m.undef(s.t.handle);
-            let k0 = s.m.i32(0);
-            let undef = s.m.undef(s.t.i32);
-            let mask = s.m.i8(1);
-            let four = s.m.i32(4);
-            let read = s.op(e, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[handle, k0, undef, mask, four]);
-            s.m.extract(e, read, 0)
-        }
-
-        fn cbuffer(s: &mut Shader) -> V {
-            let e = s.entry;
-            let handle = s.m.undef(s.t.handle);
-            let k0 = s.m.i32(0);
-            let read = s.op(e, "cbufferLoadLegacy.f32", Attr::ReadOnly, s.t.cbuf_ret, 59, &[handle, k0]);
-            s.m.extract(e, read, 1)
-        }
-
-        fn unary(s: &mut Shader, code: u32, a: V) -> V {
-            let e = s.entry;
-            let f32t = s.t.f32;
-            s.op(e, "unary.f32", Attr::ReadNone, f32t, code, &[a])
-        }
-
-        fn binary(s: &mut Shader, code: u32, a: V, b: V) -> V {
-            let e = s.entry;
-            let f32t = s.t.f32;
-            s.op(e, "binary.f32", Attr::ReadNone, f32t, code, &[a, b])
-        }
-
-        #[test]
-        fn reads_are_not_proved_finite() {
-            let mut s = Shader::new(false);
-            let t = texel(&mut s);
-            let c = cbuffer(&mut s);
-            assert!(s.m.may_be_non_finite(t, DEPTH), "Op::Extract of a buffer read");
-            assert!(s.m.may_be_non_finite(c, DEPTH), "Op::Extract of a constant-buffer read");
-            // Group-shared memory.
-            let f32t = s.t.f32;
-            let lds = s.m.global("lds", f32t, 3);
-            let e = s.entry;
-            let l = s.m.load(e, lds);
-            assert!(s.m.may_be_non_finite(l, DEPTH), "Op::Load");
-            // A half's Inf and NaN survive the widening.
-            let half = s.m.i32(0x7c00);
-            let f = s.op(e, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[half]);
-            assert!(s.m.may_be_non_finite(f, DEPTH), "legacyF16ToF32");
-        }
-
-        #[test]
-        fn overflowing_arithmetic_is_not_proved_finite() {
-            let mut s = Shader::new(false);
-            let e = s.entry;
-            let t = texel(&mut s);
-            let c = cbuffer(&mut s);
-            let big = s.m.f32(3.0e38f32.to_bits());
-            for op in [Bin::Mul, Bin::Add, Bin::Sub] {
-                let x = s.m.bin(e, op, t, c);
-                assert!(s.m.may_be_non_finite(x, DEPTH), "{op:?} of reads");
-                // Finite but unbounded factors still overflow: 3e38 * 3e38.
-                let y = s.m.bin(e, op, big, big);
-                if op != Bin::Sub {
-                    assert!(s.m.may_be_non_finite(y, DEPTH), "{op:?} 3e38, 3e38");
-                }
+        let z = m.i32(0);
+        let one = m.i32(1);
+        let ty = m.int(32);
+        let phi = m.phi(1, ty);
+        m.set_phi(phi, vec![(z, 0), (z, 4), (one, 5)]);
+        m.terminate(0, Term::Br(1));
+        m.terminate(1, Term::CondBr(c, 2, 3));
+        m.terminate(2, Term::CondBr(c, 4, 6));
+        m.terminate(3, Term::CondBr(c, 6, 5));
+        m.terminate(4, Term::Br(1));
+        m.terminate(5, Term::Br(1));
+        m.terminate(6, Term::Ret);
+        m.skip_empty_edges();
+        assert_eq!(m.reachable_graph().1[1].len(), 3);
+        m.single_latches();
+        assert_eq!(m.reachable_graph().1[1].len(), 2);
+        m.shape_loops_now();
+        let (order, preds) = m.reachable_graph();
+        for b in order {
+            assert!(!matches!(b, 4 | 5));
+            for &id in &m.blocks[b].phis {
+                let Op::Phi(inputs) = &m.insts[id as usize].op else { unreachable!() };
+                assert!(inputs.iter().all(|(_, from)| preds[b].contains(from)));
             }
-            let sq = s.m.bin(e, Bin::Mul, c, c);
-            assert!(s.m.may_be_non_finite(sq, DEPTH), "x * x of an unbounded x");
-            let f32t = s.t.f32;
-            let mad = s.op(e, "tertiary.f32", Attr::ReadNone, f32t, 46, &[t, c, t]);
-            assert!(s.m.may_be_non_finite(mad, DEPTH), "FMad");
-            let m = binary(&mut s, 35, t, c);
-            assert!(s.m.may_be_non_finite(m, DEPTH), "FMax of reads");
-            let r = unary(&mut s, 24, t);
-            assert!(s.m.may_be_non_finite(r, DEPTH), "Sqrt of a read");
-        }
-
-        #[test]
-        fn provably_finite_forms() {
-            let mut s = Shader::new(false);
-            let e = s.entry;
-            let t = texel(&mut s);
-            let one = s.m.f32(1.0f32.to_bits());
-            let two = s.m.f32(2.0f32.to_bits());
-            let zero = s.m.f32(0);
-            let inf = s.m.f32(f32::INFINITY.to_bits());
-            let nan = s.m.f32(f32::NAN.to_bits());
-            assert!(!s.m.may_be_non_finite(one, DEPTH));
-            assert!(s.m.may_be_non_finite(inf, DEPTH));
-            assert!(s.m.may_be_non_finite(nan, DEPTH));
-            // saturate(read) and arithmetic of it.
-            let sat = unary(&mut s, 7, t);
-            assert!(!s.m.may_be_non_finite(sat, DEPTH));
-            let scaled = s.m.bin(e, Bin::Mul, sat, two);
-            assert!(!s.m.may_be_non_finite(scaled, DEPTH));
-            // clamp(read, 0, 1) both ways round.
-            let lo = binary(&mut s, 35, t, zero);
-            let clamp = binary(&mut s, 36, lo, one);
-            assert!(!s.m.may_be_non_finite(clamp, DEPTH));
-            let hi = binary(&mut s, 36, t, one);
-            let clamp2 = binary(&mut s, 35, hi, zero);
-            assert!(!s.m.may_be_non_finite(clamp2, DEPTH));
-            assert_eq!(s.m.float_bounds(clamp, DEPTH), Some((0.0, 1.0)));
-            assert_eq!(s.m.float_bounds(clamp2, DEPTH), Some((0.0, 1.0)));
-            // A clamp of a read times anything finite stays finite.
-            let k = s.m.f32(3.0f32.to_bits());
-            let scaled_clamp = s.m.bin(e, Bin::Mul, clamp, k);
-            assert!(!s.m.may_be_non_finite(scaled_clamp, DEPTH));
-            // A one-sided clamp is not enough: max(+Inf, 0) is +Inf.
-            assert!(s.m.may_be_non_finite(lo, DEPTH));
-            // An integer conversion.
-            let i = s.m.i32(7);
-            let fi = s.m.cast(e, Cast::SiToFp, i, s.t.f32);
-            assert!(!s.m.may_be_non_finite(fi, DEPTH));
-            // The bits of an integer read are any float.
-            let ti = s.m.cast(e, Cast::FpToSi, t, s.t.i32);
-            let back = s.m.cast(e, Cast::Bitcast, ti, s.t.f32);
-            assert!(s.m.may_be_non_finite(back, DEPTH));
-            // A select of finite values; of a read.
-            let c = s.m.cmp(e, crate::emit::bitcode::pred::OLT, t, zero);
-            let sel = s.m.select(e, c, one, sat);
-            assert!(!s.m.may_be_non_finite(sel, DEPTH));
-            let sel2 = s.m.select(e, c, one, t);
-            assert!(s.m.may_be_non_finite(sel2, DEPTH));
-            // sqrt of a finite non-negative value; sin of a finite value.
-            let r = unary(&mut s, 24, sat);
-            assert!(!s.m.may_be_non_finite(r, DEPTH));
-            let sn = unary(&mut s, 13, sat);
-            assert!(!s.m.may_be_non_finite(sn, DEPTH));
-            // Out of depth: conservatively non-finite.
-            assert!(s.m.may_be_non_finite(scaled, 0));
         }
     }
 }

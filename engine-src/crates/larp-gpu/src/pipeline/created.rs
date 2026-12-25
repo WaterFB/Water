@@ -63,24 +63,6 @@ const QUADS_FILE: &str = "quad-pipelines.txt";
 /// The keys of the pipelines actually drawn in earlier runs, a line each, so
 /// the next launch preloads them into RAM during startup (`make::listed`).
 const DRAWN_FILE: &str = "drawn-pipelines.txt";
-/// Wave 5L: the run each drawn pipeline was last drawn in, a line each
-/// (`<key> <run>`, [`RunLine`]), appended once per key and run by [`save`].
-/// [`DRAWN_FILE`] only ever grows: every pipeline any run drew (cutscenes,
-/// interiors, the wardrobe of a month ago) was preloaded at every start and
-/// its host pipeline held for the whole run, the driver's code of each in
-/// the card's memory in no pool. On a card of at most [`DRAWN_TRIM_CARD`]
-/// [`drawn`] keeps those drawn in the last [`DRAWN_KEEP_RUNS`] runs; the rest
-/// are made and let go at the start as any listed pipeline, and made again
-/// from their blob on disk at their first draw.
-const DRAWN_RUNS_FILE: &str = "drawn-runs.txt";
-/// Runs a drawn pipeline stays in a tight card's startup preload after the
-/// last run that drew it (`LARP_DRAWN_KEEP_RUNS`: a count, or `0` for all).
-const DRAWN_KEEP_RUNS: u32 = 8;
-/// Cards whose budget is at most this trim the drawn preload ([`drawn`]).
-const DRAWN_TRIM_CARD: u64 = 12 << 30;
-/// Entries of [`DRAWN_RUNS_FILE`] older than this many runs are left out
-/// when it is rewritten ([`runs_and_this_run`]): they are trimmed either way.
-const DRAWN_RUNS_FORGET: u32 = 64;
 
 /// The stages a record names, by their number in it.
 const STAGES: [&str; 8] = ["vertex", "pixel", "domain", "hull", "geometry", "compute", "amplification", "mesh"];
@@ -156,103 +138,31 @@ impl Record {
     }
 
     fn body(&self) -> Vec<u8> {
-        let state = self.state.as_deref().unwrap_or_default();
-        let mut body = Vec::with_capacity(2 + self.shaders.len() + state.len());
-        body.push(self.count);
+        let mut body = vec![self.count];
         body.extend_from_slice(&self.shaders);
         body.push(u8::from(self.state.is_some()));
-        body.extend_from_slice(state);
+        body.extend_from_slice(self.state.as_deref().unwrap_or_default());
         body
-    }
-}
-
-/// A pipeline key (`make::key_of`, `make::quad_key`: 32 lowercase hex digits)
-/// as its 16 bytes. The sets below hold one per creation the title makes
-/// (~94k) for the whole run, twice over (this run's and the files'): as a
-/// `String` each was 24 bytes inline plus a 32-byte heap block and its
-/// allocator overhead, as bytes it is 16 inline.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-struct Key([u8; 16]);
-
-/// A shader container's hash as logged (`Shader::hash`: the first 16 hex
-/// digits of its BLAKE3) as its 8 bytes.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-struct ShaderKey([u8; 8]);
-
-/// `N` bytes from their `2 * N` lowercase hex digits; anything else (never a
-/// key `make` gives) by the BLAKE3 of its text, so equal text still meets.
-fn packed<const N: usize>(text: &str) -> [u8; N] {
-    let mut out = [0u8; N];
-    let hex = text.as_bytes();
-    let nibble = |b: u8| match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        _ => None,
-    };
-    if hex.len() == 2 * N
-        && out.iter_mut().zip(hex.chunks_exact(2)).all(|(o, pair)| match (nibble(pair[0]), nibble(pair[1])) {
-            (Some(hi), Some(lo)) => {
-                *o = hi << 4 | lo;
-                true
-            }
-            _ => false,
-        })
-    {
-        return out;
-    }
-    out.copy_from_slice(&blake3::hash(hex).as_bytes()[..N]);
-    out
-}
-
-impl Key {
-    fn of(key: &str) -> Key {
-        Key(packed(key))
-    }
-}
-
-impl ShaderKey {
-    fn of(hash: &str) -> ShaderKey {
-        ShaderKey(packed(hash))
-    }
-    /// A container's, as `Shader::hash` names it.
-    fn of_container(container: &[u8]) -> ShaderKey {
-        let mut out = [0u8; 8];
-        out.copy_from_slice(&blake3::hash(container).as_bytes()[..8]);
-        ShaderKey(out)
-    }
-}
-
-/// The 32 hex digits the key files hold, a line each.
-impl std::fmt::Display for Key {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.iter().try_for_each(|b| write!(f, "{b:02x}"))
     }
 }
 
 /// This run's creations: their keys and their shaders' hashes, and what
 /// of them is not looked up in the files yet (records by key, containers
-/// by hash).
+/// by hash); and the pipelines a draw asked a quad mask variant of.
 #[derive(Default)]
 struct Noted {
-    keys: crate::host::FastSet<Key>,
-    fresh: Vec<(Key, Vec<u8>)>,
-    shaders: crate::host::FastSet<ShaderKey>,
+    keys: HashSet<String>,
+    fresh: Vec<(String, Vec<u8>)>,
+    shaders: HashSet<String>,
     // The shared shader already owns its immutable container until the end of the run.
     fresh_shaders: Vec<Arc<Shader>>,
+    quads: HashSet<String>,
+    fresh_quads: Vec<String>,
+    drawn: HashSet<String>,
+    fresh_drawn: Vec<String>,
 }
 
-// A first draw need not wait for a creation to serialize its stream or
-// grow the much larger shader and creation sets.
-#[derive(Default)]
-struct Hints {
-    quads: crate::host::FastSet<Key>,
-    fresh_quads: Vec<Key>,
-    drawn: crate::host::FastSet<Key>,
-    fresh_drawn: Vec<Key>,
-}
-
-static NOTED: std::sync::LazyLock<Mutex<Noted>> = std::sync::LazyLock::new(Mutex::default);
-static HINTS: std::sync::LazyLock<Mutex<Hints>> = std::sync::LazyLock::new(Mutex::default);
+static NOTED: Mutex<Option<Noted>> = Mutex::new(None);
 
 /// The title created the pipeline with `key`, described by `record`, of
 /// `shaders`: put aside for the next save, with the containers of its
@@ -262,12 +172,12 @@ pub(crate) fn note(key: &str, record: &Record, shaders: &[Arc<Shader>]) {
     if super::blobs::dir().is_none() {
         return;
     }
-    let key = Key::of(key);
     let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
-    if noted.keys.insert(key) {
-        noted.fresh.push((key, record.body()));
+    let noted = noted.get_or_insert_with(Noted::default);
+    if noted.keys.insert(key.to_owned()) {
+        noted.fresh.push((key.to_owned(), record.body()));
         for s in shaders {
-            if noted.shaders.insert(ShaderKey::of(&s.hash)) {
+            if noted.shaders.insert(s.hash.clone()) {
                 noted.fresh_shaders.push(Arc::clone(s));
             }
         }
@@ -279,10 +189,10 @@ pub(crate) fn note_quad(key: &str) {
     if super::blobs::dir().is_none() {
         return;
     }
-    let key = Key::of(key);
-    let mut noted = HINTS.lock().unwrap_or_else(|e| e.into_inner());
-    if noted.quads.insert(key) {
-        noted.fresh_quads.push(key);
+    let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
+    let noted = noted.get_or_insert_with(Noted::default);
+    if noted.quads.insert(key.to_owned()) {
+        noted.fresh_quads.push(key.to_owned());
     }
 }
 
@@ -292,35 +202,37 @@ pub(crate) fn note_drawn(key: &str) {
     if super::blobs::dir().is_none() {
         return;
     }
-    let key = Key::of(key);
-    let mut noted = HINTS.lock().unwrap_or_else(|e| e.into_inner());
-    if noted.drawn.insert(key) {
-        noted.fresh_drawn.push(key);
+    let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
+    let noted = noted.get_or_insert_with(Noted::default);
+    if noted.drawn.insert(key.to_owned()) {
+        noted.fresh_drawn.push(key.to_owned());
     }
 }
 
 /// Whether anything waits for a save.
 pub(crate) fn waiting() -> bool {
-    {
-        let n = NOTED.lock().unwrap_or_else(|e| e.into_inner());
-        if !n.fresh.is_empty() || !n.fresh_shaders.is_empty() {
-            return true;
-        }
-    }
-    let h = HINTS.lock().unwrap_or_else(|e| e.into_inner());
-    !h.fresh_quads.is_empty() || !h.fresh_drawn.is_empty()
+    NOTED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|n| {
+            !n.fresh.is_empty()
+                || !n.fresh_shaders.is_empty()
+                || !n.fresh_quads.is_empty()
+                || !n.fresh_drawn.is_empty()
+        })
 }
 
 /// The files as the saves of this run know them: the keys of the list's
 /// records, the hashes of the stored containers, each file's length up to
 /// its last whole record, and the pipelines with a quad mask variant.
 struct Disk {
-    keys: HashSet<Key>,
+    keys: HashSet<String>,
     whole: u64,
-    shaders: HashSet<ShaderKey>,
+    shaders: HashSet<String>,
     shaders_whole: u64,
-    quads: HashSet<Key>,
-    drawn: HashSet<Key>,
+    quads: HashSet<String>,
+    drawn: HashSet<String>,
 }
 
 static DISK: Mutex<Option<Disk>> = Mutex::new(None);
@@ -329,11 +241,7 @@ const IO_BUFFER: usize = 1024 * 1024;
 
 /// A missing file has no entries. Propagate other errors so a subsequent
 /// save retries the scan before truncating either file.
-fn index_file<K: Eq + std::hash::Hash>(
-    path: &Path,
-    tag: &[u8; 8],
-    key: fn(&[u8]) -> Option<K>,
-) -> io::Result<(HashSet<K>, u64)> {
+fn index_file(path: &Path, tag: &[u8; 8], key: fn(&[u8]) -> Option<String>) -> io::Result<(HashSet<String>, u64)> {
     let file = match std::fs::File::open(path) {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((HashSet::new(), 0)),
@@ -343,11 +251,11 @@ fn index_file<K: Eq + std::hash::Hash>(
 }
 
 /// The save index leaves the record buffer in place for the next read.
-fn index_records<K: Eq + std::hash::Hash>(
+fn index_records(
     input: impl Read,
     tag: &[u8; 8],
-    key: fn(&[u8]) -> Option<K>,
-) -> io::Result<(HashSet<K>, u64)> {
+    key: fn(&[u8]) -> Option<String>,
+) -> io::Result<(HashSet<String>, u64)> {
     let mut keys = HashSet::new();
     let whole = read_records(input, tag, |body| {
         let Some(key) = key(body) else { return false };
@@ -408,16 +316,17 @@ fn read_records(
 }
 
 fn load_disk(dir: &Path) -> io::Result<Disk> {
-    let (keys, whole) = index_file(&dir.join(FILE), TAG, |body| indexed_key(body).map(|key| Key::of(&key)))?;
-    let (shaders, shaders_whole) =
-        index_file(&dir.join(SHADERS_FILE), SHADERS_TAG, |body| Some(ShaderKey::of_container(body)))?;
+    let (keys, whole) = index_file(&dir.join(FILE), TAG, indexed_key)?;
+    let (shaders, shaders_whole) = index_file(&dir.join(SHADERS_FILE), SHADERS_TAG, |body| {
+        Some(blake3::hash(body).to_hex()[..16].to_owned())
+    })?;
     Ok(Disk {
         keys,
         whole,
         shaders,
         shaders_whole,
-        quads: read_packed_keys(&dir.join(QUADS_FILE)),
-        drawn: read_packed_keys(&dir.join(DRAWN_FILE)),
+        quads: read_keys(&dir.join(QUADS_FILE)),
+        drawn: read_keys(&dir.join(DRAWN_FILE)),
     })
 }
 
@@ -443,7 +352,7 @@ fn append<'a>(path: &Path, whole: u64, tag: &[u8; 8], bodies: impl Iterator<Item
 
 /// Keep the text lists streaming too. Repeated lines after a failed
 /// append are harmless because the reader collects them into a set.
-fn append_keys(path: &Path, keys: &[impl std::fmt::Display]) -> io::Result<()> {
+fn append_keys(path: &Path, keys: &[String]) -> io::Result<()> {
     let mut file = std::fs::OpenOptions::new().create(true).read(true).append(true).open(path)?;
     // A kill can cut the last line short. End it so the next key stands
     // alone, preserving even a complete key missing only its newline.
@@ -468,27 +377,22 @@ fn read_keys(path: &Path) -> HashSet<String> {
     read_key_lines(BufReader::new(file))
 }
 
-/// [`read_keys`] for the save's index, as bytes ([`Key`]).
-fn read_packed_keys(path: &Path) -> HashSet<Key> {
-    let Ok(file) = std::fs::File::open(path) else { return HashSet::new() };
-    read_key_lines_as(BufReader::new(file), Key::of)
-}
-
-fn read_key_lines(reader: impl BufRead) -> HashSet<String> {
-    read_key_lines_as(reader, str::to_owned)
-}
-
 // Adapted from hodenbaer #1521 (dd6bfd84), following HailLucifer666 #1090.
-fn read_key_lines_as<K: Eq + std::hash::Hash>(mut reader: impl BufRead, of: impl Fn(&str) -> K) -> HashSet<K> {
+fn read_key_lines(mut reader: impl BufRead) -> HashSet<String> {
     // Both files contain the 32 lowercase hex digits of key_of or quad_key.
     // A corrupt line must neither end the scan at an invalid UTF-8 byte nor
     // grow the line buffer indefinitely. Accept LF, CRLF and a whole final
     // key without a terminator. Stop on a real read error.
-    const MAX_LINE: usize = 32 + 2 + 1; // key, CRLF, and one byte to detect an overlong line
+    // Use one read bound. Only the prefix check below decides where a
+    // text editor's UTF-8 signature is allowed.
+    const BOM: &[u8] = b"\xef\xbb\xbf";
+    const MAX_LINE: usize = BOM.len() + 32 + 2 + 1; // BOM, key, CRLF, overflow byte
+    let mut first = true;
     let mut keys = HashSet::new();
     let mut buf = Vec::with_capacity(MAX_LINE);
     loop {
         buf.clear();
+        let at_start = std::mem::take(&mut first);
         match (&mut reader).take(MAX_LINE as u64).read_until(b'\n', &mut buf) {
             Ok(0) | Err(_) => break,
             Ok(MAX_LINE) => {
@@ -499,9 +403,13 @@ fn read_key_lines_as<K: Eq + std::hash::Hash>(mut reader: impl BufRead, of: impl
             }
             Ok(_) => {}
         }
-        let line = buf.strip_suffix(b"\r\n").or_else(|| buf.strip_suffix(b"\n")).unwrap_or(&buf);
+        let buf = if at_start { buf.strip_prefix(BOM).unwrap_or(&buf) } else { &buf };
+        let line = buf.strip_suffix(b"\r\n").or_else(|| buf.strip_suffix(b"\n")).unwrap_or(buf);
         if line.len() == 32 && line.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
-            keys.insert(of(std::str::from_utf8(line).expect("ASCII hex")));
+            let key = std::str::from_utf8(line).expect("ASCII hex");
+            if !keys.contains(key) {
+                keys.insert(key.to_owned());
+            }
         }
     }
     keys
@@ -526,52 +434,37 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
             Err(e) => return Some(Err(e)),
         },
     };
-    // Take one consistent snapshot. Only the saver needs both locks,
-    // and only to move four buffers, before doing any file work.
     let (fresh, fresh_shaders, fresh_quads, fresh_drawn) = {
         let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
-        let mut hints = HINTS.lock().unwrap_or_else(|e| e.into_inner());
+        let noted = noted.as_mut()?;
         (
             std::mem::take(&mut noted.fresh),
             std::mem::take(&mut noted.fresh_shaders),
-            std::mem::take(&mut hints.fresh_quads),
-            std::mem::take(&mut hints.fresh_drawn),
+            std::mem::take(&mut noted.fresh_quads),
+            std::mem::take(&mut noted.fresh_drawn),
         )
     };
     if fresh.is_empty() && fresh_shaders.is_empty() && fresh_quads.is_empty() && fresh_drawn.is_empty() {
         return None;
     }
-    // Every key this run drew, whether the list has it or not ([`DRAWN_RUNS_FILE`]).
-    // Best effort: a key whose run is not written only ages out of a tight
-    // card's preload sooner, to be made from its blob at its next draw.
-    if !fresh_drawn.is_empty() {
-        let run = this_run(dir);
-        let lines: Vec<_> = fresh_drawn.iter().map(|&key| RunLine(key, run)).collect();
-        if let Err(e) = append_keys(&dir.join(DRAWN_RUNS_FILE), &lines) {
-            tracing::debug!(error = %e, "pipelines: the runs of the drawn pipelines could not be written");
-        }
-    }
-    let new_shaders: Vec<_> =
-        fresh_shaders.into_iter().filter(|s| !disk.shaders.contains(&ShaderKey::of(&s.hash))).collect();
+    let new_shaders: Vec<_> = fresh_shaders.into_iter().filter(|s| !disk.shaders.contains(&s.hash)).collect();
     let new: Vec<_> = fresh.into_iter().filter(|(key, _)| !disk.keys.contains(key)).collect();
     let new_quads: Vec<_> = fresh_quads.into_iter().filter(|key| !disk.quads.contains(key)).collect();
     let new_drawn: Vec<_> = fresh_drawn.into_iter().filter(|key| !disk.drawn.contains(key)).collect();
-    let put_back = |new_shaders, new, new_quads: Vec<Key>, new_drawn: Vec<Key>| {
-        {
-            let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
+    let put_back = |new_shaders, new, new_quads: Vec<String>, new_drawn: Vec<String>| {
+        if let Some(noted) = NOTED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             noted.fresh_shaders.extend::<Vec<_>>(new_shaders);
             noted.fresh.extend::<Vec<_>>(new);
+            noted.fresh_quads.extend(new_quads);
+            noted.fresh_drawn.extend(new_drawn);
         }
-        let mut hints = HINTS.lock().unwrap_or_else(|e| e.into_inner());
-        hints.fresh_quads.extend(new_quads);
-        hints.fresh_drawn.extend(new_drawn);
     };
     if !new_shaders.is_empty() {
         let bodies = new_shaders.iter().map(|s| s.container.as_slice());
         match append(&dir.join(SHADERS_FILE), disk.shaders_whole, SHADERS_TAG, bodies) {
             Ok(whole) => {
                 disk.shaders_whole = whole;
-                disk.shaders.extend(new_shaders.iter().map(|s| ShaderKey::of(&s.hash)));
+                disk.shaders.extend(new_shaders.into_iter().map(|s| s.hash.clone()));
             }
             Err(e) => {
                 put_back(new_shaders, new, new_quads, new_drawn);
@@ -920,305 +813,10 @@ pub(crate) fn quads() -> HashSet<String> {
     read_keys(&dir.join(QUADS_FILE))
 }
 
-/// The keys of the graphics pipelines actually drawn in earlier runs: on a
-/// card of at most [`DRAWN_TRIM_CARD`], those drawn in the last
-/// [`DRAWN_KEEP_RUNS`] runs ([`DRAWN_RUNS_FILE`]). With no figures (offline
-/// preparation, or no card yet) every one.
+/// The keys of the graphics pipelines actually drawn in earlier runs.
 pub(crate) fn drawn() -> HashSet<String> {
     let Some(dir) = super::blobs::dir() else { return HashSet::new() };
-    let keys = read_keys(&dir.join(DRAWN_FILE));
-    let asked = std::env::var("LARP_DRAWN_KEEP_RUNS").ok();
-    let Some(keep) = keep_runs(crate::cardmem::figures().map(|f| f.budget), asked.as_deref()) else {
-        return keys;
-    };
-    if keys.is_empty() {
-        return keys;
-    }
-    let (runs, run) = runs_and_this_run(dir);
-    let (kept, trimmed) = trim_drawn(keys, &runs, run, keep);
-    if trimmed > 0 {
-        tracing::info!(
-            kept = kept.len(),
-            trimmed,
-            run,
-            keep,
-            "pipelines: drawn preload kept to the last {keep} runs on a card of at most 12 GiB; the {trimmed} others \
-             are made again from their blobs at their first draw (LARP_DRAWN_KEEP_RUNS=0 keeps all)"
-        );
-    }
-    kept
-}
-
-/// How many runs [`drawn`] keeps for a card of `budget` (`None`: every key):
-/// [`DRAWN_KEEP_RUNS`] or the count `asked` (`LARP_DRAWN_KEEP_RUNS`) on a card
-/// of at most [`DRAWN_TRIM_CARD`]; never with no usable budget, nor when
-/// `asked` is `0` (or `off`).
-fn keep_runs(budget: Option<u64>, asked: Option<&str>) -> Option<u32> {
-    let keep = match asked.map(str::trim) {
-        Some("0" | "off" | "false" | "no") => return None,
-        Some(v) => v.parse::<u32>().ok().filter(|&n| n > 0).unwrap_or(DRAWN_KEEP_RUNS),
-        None => DRAWN_KEEP_RUNS,
-    };
-    budget.filter(|&b| b != 0 && b <= DRAWN_TRIM_CARD).map(|_| keep)
-}
-
-/// Whether a key last drawn in run `last` (`None`: before runs were kept,
-/// counted as run 0) is among the last `keep` runs before run `run`.
-fn recent(last: Option<u32>, run: u32, keep: u32) -> bool {
-    run.saturating_sub(last.unwrap_or(0)) <= keep
-}
-
-/// `keys` less those not drawn recently ([`recent`]), and how many went.
-fn trim_drawn(mut keys: HashSet<String>, runs: &HashMap<Key, u32>, run: u32, keep: u32) -> (HashSet<String>, usize) {
-    let before = keys.len();
-    keys.retain(|key| recent(runs.get(&Key::of(key)).copied(), run, keep));
-    let trimmed = before - keys.len();
-    (keys, trimmed)
-}
-
-/// A line of [`DRAWN_RUNS_FILE`]: a key and the run that drew it.
-struct RunLine(Key, u32);
-
-impl std::fmt::Display for RunLine {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} {}", self.0, self.1)
-    }
-}
-
-/// This run's number: one past the last [`DRAWN_RUNS_FILE`] names, fixed at
-/// its first reading. Runs that draw nothing (and so write nothing) are not
-/// counted.
-static RUN: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-
-/// [`DRAWN_RUNS_FILE`] read (the last run of each key) and this run's
-/// number. The first reading of a run rewrites a file that has grown past
-/// twice its keys, leaving out those older than [`DRAWN_RUNS_FORGET`] runs.
-fn runs_and_this_run(dir: &Path) -> (HashMap<Key, u32>, u32) {
-    let path = dir.join(DRAWN_RUNS_FILE);
-    let (runs, lines) = read_runs(&path);
-    let run = *RUN.get_or_init(|| {
-        let run = runs.values().max().map_or(1, |&last| last.saturating_add(1));
-        if lines > 2 * runs.len() + 4096
-            && let Err(e) = rewrite_runs(&path, &runs, run)
-        {
-            tracing::debug!(error = %e, "pipelines: the drawn runs file could not be rewritten");
-        }
-        run
-    });
-    (runs, run)
-}
-
-fn this_run(dir: &Path) -> u32 {
-    RUN.get().copied().unwrap_or_else(|| runs_and_this_run(dir).1)
-}
-
-/// Rewrites `path` with one line per key of `runs` drawn within the last
-/// [`DRAWN_RUNS_FORGET`] runs before `run`: a whole new file, then renamed
-/// over the old, so a kill leaves one or the other.
-fn rewrite_runs(path: &Path, runs: &HashMap<Key, u32>, run: u32) -> io::Result<()> {
-    let fresh = path.with_extension("txt.new");
-    {
-        let mut out = BufWriter::new(std::fs::File::create(&fresh)?);
-        for (&key, &last) in runs {
-            if recent(Some(last), run, DRAWN_RUNS_FORGET) {
-                writeln!(out, "{}", RunLine(key, last))?;
-            }
-        }
-        out.flush()?;
-        out.get_ref().sync_data()?;
-    }
-    std::fs::rename(&fresh, path)
-}
-
-fn read_runs(path: &Path) -> (HashMap<Key, u32>, usize) {
-    let Ok(file) = std::fs::File::open(path) else { return (HashMap::new(), 0) };
-    read_run_lines(BufReader::new(file))
-}
-
-/// The last run of each key in `<32 hex digits> <run>` lines, and how many
-/// lines read. As [`read_key_lines_as`]: a corrupt or overlong line is
-/// passed over, LF, CRLF and an unterminated last line all read.
-fn read_run_lines(mut reader: impl BufRead) -> (HashMap<Key, u32>, usize) {
-    const MAX_LINE: usize = 32 + 1 + 10 + 2 + 1;
-    let mut runs: HashMap<Key, u32> = HashMap::new();
-    let mut lines = 0;
-    let mut buf = Vec::with_capacity(MAX_LINE);
-    loop {
-        buf.clear();
-        match (&mut reader).take(MAX_LINE as u64).read_until(b'\n', &mut buf) {
-            Ok(0) | Err(_) => break,
-            Ok(MAX_LINE) => {
-                if !buf.ends_with(b"\n") && reader.skip_until(b'\n').is_err() {
-                    break;
-                }
-                continue;
-            }
-            Ok(_) => {}
-        }
-        let line = buf.strip_suffix(b"\r\n").or_else(|| buf.strip_suffix(b"\n")).unwrap_or(&buf);
-        let Some((key, run)) = line.split_at_checked(32) else { continue };
-        let Some(run) = run.strip_prefix(b" ") else { continue };
-        if !key.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-            || run.is_empty()
-            || !run.iter().all(u8::is_ascii_digit)
-        {
-            continue;
-        }
-        let Some(run) = std::str::from_utf8(run).ok().and_then(|r| r.parse::<u32>().ok()) else { continue };
-        lines += 1;
-        let last = runs.entry(Key::of(std::str::from_utf8(key).expect("ASCII hex"))).or_insert(run);
-        *last = (*last).max(run);
-    }
-    (runs, lines)
-}
-
-/// Wave 5L: host pipelines no draw has used for minutes, let go under memory
-/// pressure.
-///
-/// Each host pipeline a draw binds holds the driver's shader code in the
-/// card's memory, in no pool: over an hour or two of open-world play 17,000
-/// drawn pipelines became 50,000 and what no pool names grew by 1.5 to 3 GB,
-/// none of it given back though the cutscene, interior and wardrobe
-/// pipelines among them had not been drawn for ten minutes and more.
-///
-/// [`Cold`] keeps each tracked pipeline's last draw. Its sweep
-/// ([`Cold::sweep`]) does nothing unless memory is short (`crate::cardmem`
-/// `cold_pipelines_wanted`: streaming pressure 1 or more, a spill recovery,
-/// or what no pool names past 30% of the budget of a card of at most
-/// 12 GiB), at most once a second, and then lets go of at most
-/// [`SWEEP_MOST`] pipelines, oldest first, none drawn within [`after_us`].
-/// Pinned pipelines (compute, lasting, the culling chain, the drawn
-/// preloads) never enter it (`make` `cold_pinned`). `make` holds each made
-/// pipeline in a replaceable slot, empties it for a pipeline let go, keeps
-/// the host pipeline past every recording that may have bound it and hands
-/// it to `crate::host::retire`, which drops it once every submission that
-/// may name it has finished. The blobs on disk stay, so a pipeline let go
-/// and drawn again is made from its blob.
-///
-/// `LARP_COLD_PSO_EVICT` (default off, nothing is let go, as 0.4.3;
-/// `1`/`on`: cold pipelines may be let go) and `LARP_COLD_PSO_AFTER_S` (seconds without a draw:
-/// default [`COLD_AFTER_S`], [`TIGHT_COLD_AFTER_S`] on a card of at most
-/// [`TIGHT_CARD`]; at least [`LEAST_AFTER_S`]).
-pub(crate) mod cold {
-    use std::collections::HashMap;
-    use std::sync::OnceLock;
-
-    use super::Key;
-
-    /// Seconds without a draw before a pipeline may be let go.
-    pub(crate) const COLD_AFTER_S: u64 = 180;
-    /// [`COLD_AFTER_S`] on a card of at most [`TIGHT_CARD`].
-    pub(crate) const TIGHT_COLD_AFTER_S: u64 = 90;
-    /// The least `LARP_COLD_PSO_AFTER_S` honoured: below it a pipeline a
-    /// scene draws every few minutes would be made again each time.
-    pub(crate) const LEAST_AFTER_S: u64 = 30;
-    /// A card's budget at most this is tight (as `crate::cardmem`'s own
-    /// line for cold pipelines).
-    pub(crate) const TIGHT_CARD: u64 = 12 << 30;
-    /// The most a sweep lets go: each one drawn again costs a make from its blob.
-    pub(crate) const SWEEP_MOST: usize = 256;
-    /// The least time between two sweeps that look, in microseconds.
-    pub(crate) const SWEEP_EVERY_US: u64 = 1_000_000;
-
-    /// Whether `budget` (bytes; 0: unknown) is a tight card's.
-    pub(crate) fn tight(budget: u64) -> bool {
-        budget != 0 && budget <= TIGHT_CARD
-    }
-
-    /// `LARP_COLD_PSO_EVICT` as `setting`: off unless set to anything but
-    /// `0`/`off`/`false`/`no` (off by default since 0.5 test5: night
-    /// pipelines let go were made again late, distant building lights popped in).
-    pub(crate) fn enabled_from(setting: Option<&str>) -> bool {
-        setting.is_some_and(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
-    }
-
-    /// Whether cold pipelines may be let go at all (`LARP_COLD_PSO_EVICT`).
-    pub(crate) fn enabled() -> bool {
-        static ON: OnceLock<bool> = OnceLock::new();
-        *ON.get_or_init(|| {
-            let on = enabled_from(std::env::var("LARP_COLD_PSO_EVICT").ok().as_deref());
-            if !on {
-                tracing::info!("pipelines: cold host pipelines are never let go (LARP_COLD_PSO_EVICT off)");
-            }
-            on
-        })
-    }
-
-    /// The microseconds without a draw after which a pipeline may be let
-    /// go, by `LARP_COLD_PSO_AFTER_S` as `setting` (whole seconds, at least
-    /// [`LEAST_AFTER_S`]) or the default for a `tight` card or not.
-    pub(crate) fn after_us_from(setting: Option<&str>, tight: bool) -> u64 {
-        let default = if tight { TIGHT_COLD_AFTER_S } else { COLD_AFTER_S };
-        let seconds = setting.and_then(|v| v.trim().parse::<u64>().ok()).map_or(default, |s| s.max(LEAST_AFTER_S));
-        seconds.saturating_mul(1_000_000)
-    }
-
-    /// [`after_us_from`] with the run's `LARP_COLD_PSO_AFTER_S`.
-    pub(crate) fn after_us(tight: bool) -> u64 {
-        static SETTING: OnceLock<Option<String>> = OnceLock::new();
-        after_us_from(SETTING.get_or_init(|| std::env::var("LARP_COLD_PSO_AFTER_S").ok()).as_deref(), tight)
-    }
-
-    /// The tracked pipelines by key (module comment): the handle and its
-    /// last draw.
-    pub(crate) struct Cold<H> {
-        entries: HashMap<Key, (H, u64)>,
-        swept_us: Option<u64>,
-    }
-
-    impl<H> Default for Cold<H> {
-        fn default() -> Self {
-            Self { entries: HashMap::new(), swept_us: None }
-        }
-    }
-
-    impl<H> Cold<H> {
-        /// The pipeline `key` was made (or bound first) at `now_us`, which
-        /// counts as a draw. A make again replaces the old.
-        pub(crate) fn made(&mut self, key: &str, handle: H, now_us: u64) -> Option<H> {
-            self.entries.insert(Key::of(key), (handle, now_us)).map(|(h, _)| h)
-        }
-
-        /// A draw bound `key` at `now_us`.
-        pub(crate) fn drawn(&mut self, key: &str, now_us: u64) {
-            if let Some((_, last)) = self.entries.get_mut(&Key::of(key)) {
-                *last = (*last).max(now_us);
-            }
-        }
-
-        /// How many pipelines are tracked.
-        pub(crate) fn len(&self) -> usize {
-            self.entries.len()
-        }
-
-        /// One sweep at `now_us` (module comment): with `wanted` false (no
-        /// memory pressure) nothing is looked at; else those not drawn for
-        /// more than `after_us` go, oldest first. Each pipeline let go goes
-        /// to `retire`, which must hold it until the card is done with it.
-        pub(crate) fn sweep(&mut self, now_us: u64, after_us: u64, wanted: bool, mut retire: impl FnMut(H)) -> usize {
-            if !wanted || self.swept_us.is_some_and(|at| now_us.saturating_sub(at) < SWEEP_EVERY_US) {
-                return 0;
-            }
-            self.swept_us = Some(now_us);
-            let mut cold: Vec<(u64, Key)> = self
-                .entries
-                .iter()
-                .filter(|(_, (_, last))| now_us.saturating_sub(*last) > after_us)
-                .map(|(&key, &(_, last))| (last, key))
-                .collect();
-            // The oldest first: only their last draws order them.
-            if cold.len() > SWEEP_MOST {
-                cold.select_nth_unstable_by_key(SWEEP_MOST, |&(last_us, _)| last_us);
-                cold.truncate(SWEEP_MOST);
-            }
-            for &(_, key) in &cold {
-                if let Some((handle, _)) = self.entries.remove(&key) {
-                    retire(handle);
-                }
-            }
-            cold.len()
-        }
-    }
+    read_keys(&dir.join(DRAWN_FILE))
 }
 
 type Shaders = Vec<(&'static str, String)>;
@@ -1229,21 +827,6 @@ pub(crate) struct Listed {
     pub(crate) shaders: Shaders,
     /// Validated subobjects in file order. An empty stream is distinct from no stream.
     state: Option<Rc<Stream>>,
-}
-
-/// How many of `list` have a compute or pixel stage a W11 profile names
-/// (`crate::uber_spec`): those whose host pipelines may make a twin.
-pub(crate) fn profiled(list: &[Listed]) -> usize {
-    let Some(profile) = crate::uber_spec::profile() else {
-        return 0;
-    };
-    profiled_by(list, |hash| profile.assumptions(hash).is_some())
-}
-
-fn profiled_by(list: &[Listed], named: impl Fn(&str) -> bool) -> usize {
-    list.iter()
-        .filter(|l| l.shaders.iter().any(|(stage, hash)| matches!(*stage, "compute" | "pixel") && named(hash)))
-        .count()
 }
 
 #[cfg(test)]
@@ -1620,24 +1203,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_profiled_compute_and_pixel_stages_count_as_twin_candidates() {
-        let listed = |shaders: &[(&'static str, &str)]| Listed {
-            shaders: shaders.iter().map(|&(stage, hash)| (stage, hash.to_owned())).collect(),
-            state: None,
-        };
-        let list = [
-            listed(&[("vertex", "aaaaaaaaaaaaaaaa"), ("pixel", "bbbbbbbbbbbbbbbb")]),
-            listed(&[("compute", "bbbbbbbbbbbbbbbb")]),
-            // A vertex stage is never specialized, even if its hash is named.
-            listed(&[("vertex", "bbbbbbbbbbbbbbbb"), ("pixel", "cccccccccccccccc")]),
-            listed(&[("compute", "dddddddddddddddd")]),
-        ];
-        assert_eq!(profiled_by(&list, |h| h == "bbbbbbbbbbbbbbbb"), 2);
-        assert_eq!(profiled_by(&list, |_| false), 0);
-        assert_eq!(profiled_by(&list, |_| true), 4);
-    }
-
-    #[test]
     fn saving_indexes_the_same_complete_shaders_as_replay() {
         for (count, len) in [(2, 8), (256, 2048)] {
             let mut bytes = SHADERS_TAG.to_vec();
@@ -1681,6 +1246,32 @@ mod tests {
     }
 
     #[test]
+    fn pipeline_hints_accept_a_utf8_signature_only_at_byte_zero() {
+        let a = "0123456789abcdef0123456789abcdef";
+        let b = "fedcba9876543210fedcba9876543210";
+        for ending in ["", "\n", "\r\n"] {
+            let text = format!("\u{feff}{a}{ending}");
+            let reader = BufReader::with_capacity(1, text.as_bytes());
+            assert_eq!(read_key_lines(reader), HashSet::from([a.to_owned()]));
+        }
+        for prefix in ["", "\u{feff}", "\u{feff}\u{feff}"] {
+            let text = format!("{prefix}{a}0\n\u{feff}{a}\n{b}");
+            assert_eq!(read_key_lines(text.as_bytes()), HashSet::from([b.to_owned()]));
+        }
+    }
+
+    #[test]
+    fn embedded_signatures_reject_only_the_affected_hint() {
+        let a = "0123456789abcdef0123456789abcdef";
+        let b = "fedcba9876543210fedcba9876543210";
+        let c = "11111111111111111111111111111111";
+        for bad in [format!("\u{feff}{b}"), format!("{}\u{feff}{}", &b[..16], &b[16..])] {
+            let text = format!("{a}\r\n{bad}\r\n{c}");
+            assert_eq!(read_key_lines(text.as_bytes()), HashSet::from([a.to_owned(), c.to_owned()]));
+        }
+    }
+
+    #[test]
     fn malformed_pipeline_hints_cannot_hide_later_drawn_or_quad_keys() -> io::Result<()> {
         let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
         let path = std::env::temp_dir().join(format!("larp-hints-{}-{nonce}", std::process::id()));
@@ -1719,44 +1310,7 @@ mod tests {
     }
 
     #[test]
-    fn packed_keys_round_trip_the_hex_the_files_hold() {
-        let text = "0123456789abcdef00112233445566ff";
-        let key = Key::of(text);
-        assert_eq!(key.0[0], 0x01);
-        assert_eq!(key.0[15], 0xff);
-        assert_eq!(key.to_string(), text);
-        assert_eq!(std::mem::size_of::<Key>(), 16, "no heap block per key");
-        assert_eq!(std::mem::size_of::<ShaderKey>(), 8);
-        // Every key `make` gives packs back to the same text.
-        let made = super::super::make::key_of(std::iter::once(("vertex", "0123456789abcdef")), None);
-        assert_eq!(Key::of(&made).to_string(), made);
-        // Anything else still meets itself, and not a hex key.
-        for odd in ["", "short", "0123456789ABCDEF0123456789ABCDEF", "0123456789abcdef0123456789abcdeg"] {
-            assert_eq!(Key::of(odd), Key::of(odd));
-            assert!(Key::of(odd) != Key::of("0123456789abcdef0123456789abcdef"), "{odd:?}");
-        }
-        // A container's packed hash is the one its logged hash packs to.
-        let container = b"some container bytes";
-        let logged = &blake3::hash(container).to_hex()[..16];
-        assert!(ShaderKey::of_container(container) == ShaderKey::of(logged));
-    }
-
-    #[test]
-    fn packed_key_files_read_as_the_text_ones() -> io::Result<()> {
-        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
-        let path = std::env::temp_dir().join(format!("larp-packed-keys-{}-{nonce}", std::process::id()));
-        let one = Key::of(&format!("{:032x}", 1));
-        let two = Key::of(&format!("{:032x}", 2));
-        append_keys(&path, &[one, two, one])?;
-        assert_eq!(std::fs::read_to_string(&path)?, format!("{one}\n{two}\n{one}\n"));
-        assert_eq!(read_packed_keys(&path), HashSet::from([one, two]));
-        assert_eq!(read_keys(&path), HashSet::from([one.to_string(), two.to_string()]));
-        std::fs::remove_file(path)
-    }
-
-    #[test]
     fn text_keys_append_once_per_line_and_read_as_a_set() -> io::Result<()> {
-
         let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
         let path = std::env::temp_dir().join(format!("larp-keys-{}-{nonce}", std::process::id()));
         let one = format!("{:032x}", 1);
@@ -1843,189 +1397,5 @@ mod tests {
         assert_eq!(std::fs::read(&path)?, expected);
         std::fs::remove_file(path)?;
         std::fs::remove_dir(dir)
-    }
-
-    fn hex_key(n: u32) -> String {
-        format!("{n:032x}")
-    }
-
-    #[test]
-    fn run_lines_keep_each_keys_last_run_and_pass_over_corrupt_lines() {
-        let one = hex_key(1);
-        let two = hex_key(2);
-        let text = format!(
-            "{one} 3\n{two} 1\r\n{one} 7\n{one} 5\nnot a key 9\n{two}\n{two} x1\n{two}  2\n{} 4\n{two} 99999999999\n{two} 4",
-            "A".repeat(32)
-        );
-        let (runs, lines) = read_run_lines(io::Cursor::new(text.into_bytes()));
-        assert_eq!(lines, 5);
-        assert_eq!(runs.len(), 2);
-        assert_eq!(runs[&Key::of(&one)], 7);
-        assert_eq!(runs[&Key::of(&two)], 4, "an unterminated last line reads too");
-        // A line too long to be one is passed over without ending the scan.
-        let long = format!("{one} 1{}\n{two} 6\n", "9".repeat(4096));
-        let (runs, lines) = read_run_lines(io::Cursor::new(long.into_bytes()));
-        assert_eq!((runs.len(), lines), (1, 1));
-        assert_eq!(runs[&Key::of(&two)], 6);
-    }
-
-    #[test]
-    fn only_tight_cards_trim_the_drawn_preload_and_it_can_be_turned_off() {
-        const GIB: u64 = 1 << 30;
-        // An RTX 4060 (7.0 GB budget) and a 12 GB card trim; a 16 GB RTX 4080 never.
-        assert_eq!(keep_runs(Some(7 * GIB), None), Some(DRAWN_KEEP_RUNS));
-        assert_eq!(keep_runs(Some(DRAWN_TRIM_CARD), None), Some(DRAWN_KEEP_RUNS));
-        assert_eq!(keep_runs(Some(DRAWN_TRIM_CARD + 1), None), None);
-        assert_eq!(keep_runs(Some(15 * GIB), Some("3")), None);
-        // No figures (offline preparation) or no usable budget: every key.
-        assert_eq!(keep_runs(None, None), None);
-        assert_eq!(keep_runs(Some(0), None), None);
-        // LARP_DRAWN_KEEP_RUNS.
-        for off in ["0", " off ", "false", "no"] {
-            assert_eq!(keep_runs(Some(7 * GIB), Some(off)), None, "{off:?}");
-        }
-        assert_eq!(keep_runs(Some(7 * GIB), Some(" 3 ")), Some(3));
-        assert_eq!(keep_runs(Some(7 * GIB), Some("lots")), Some(DRAWN_KEEP_RUNS));
-    }
-
-    #[test]
-    fn the_drawn_preload_keeps_the_last_runs_and_old_keys_age_out() {
-        let keys: HashSet<String> = (0..5).map(hex_key).collect();
-        // Key 0 has no run (drawn before runs were kept); key 4 was drawn in this run.
-        let runs = HashMap::from([
-            (Key::of(&hex_key(1)), 2),
-            (Key::of(&hex_key(2)), 9),
-            (Key::of(&hex_key(3)), 10),
-            (Key::of(&hex_key(4)), 12),
-        ]);
-        let keep = 3;
-        // Early runs keep even the keys with no run.
-        let (kept, trimmed) = trim_drawn(keys.clone(), &runs, keep, keep);
-        assert_eq!((kept.len(), trimmed), (5, 0));
-        // Run 12: the last three runs are 9 to 11 (and this one).
-        let (kept, trimmed) = trim_drawn(keys.clone(), &runs, 12, keep);
-        assert_eq!(trimmed, 2);
-        assert_eq!(kept, HashSet::from([hex_key(2), hex_key(3), hex_key(4)]));
-        assert!(recent(Some(9), 12, 3) && !recent(Some(8), 12, 3));
-        assert!(recent(None, 3, 3) && !recent(None, 4, 3));
-        assert!(recent(Some(u32::MAX), 1, 0), "a run from the future is never trimmed");
-    }
-
-    #[test]
-    fn the_runs_file_appends_reads_back_and_is_rewritten_without_the_forgotten() -> io::Result<()> {
-        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
-        let dir = std::env::temp_dir().join(format!("larp-drawn-runs-{}-{nonce}", std::process::id()));
-        std::fs::create_dir_all(&dir)?;
-        let path = dir.join(DRAWN_RUNS_FILE);
-        let (a, b, c) = (Key::of(&hex_key(10)), Key::of(&hex_key(11)), Key::of(&hex_key(12)));
-        append_keys(&path, &[RunLine(a, 1), RunLine(b, 1)])?;
-        append_keys(&path, &[RunLine(a, 70), RunLine(c, 2)])?;
-        assert_eq!(std::fs::read_to_string(&path)?, format!("{a} 1\n{b} 1\n{a} 70\n{c} 2\n"));
-        let (runs, lines) = read_runs(&path);
-        assert_eq!(lines, 4);
-        assert_eq!(runs, HashMap::from([(a, 70), (b, 1), (c, 2)]));
-        // Run 66: `b` (run 1) is past the 64 forgotten runs, `c` (run 2) not quite.
-        rewrite_runs(&path, &runs, 66)?;
-        let (rewritten, lines) = read_runs(&path);
-        assert_eq!(lines, 2);
-        assert_eq!(rewritten, HashMap::from([(a, 70), (c, 2)]));
-        assert!(!dir.join("drawn-runs.txt.new").exists());
-        std::fs::remove_file(path)?;
-        std::fs::remove_dir(dir)
-    }
-
-    use super::cold::{
-        COLD_AFTER_S, Cold, LEAST_AFTER_S, SWEEP_EVERY_US, SWEEP_MOST, TIGHT_CARD, TIGHT_COLD_AFTER_S,
-        after_us_from, enabled_from, tight,
-    };
-
-    const MINUTE_US: u64 = 60_000_000;
-    const AFTER_US: u64 = COLD_AFTER_S * 1_000_000;
-
-    #[test]
-    fn no_cold_pipeline_is_let_go_without_memory_pressure() {
-        let mut cold = Cold::default();
-        for n in 0..100 {
-            cold.made(&hex_key(n), n, 0);
-        }
-        // Level 0 on a card with room: an hour later, nothing.
-        let mut retired = Vec::new();
-        assert_eq!(cold.sweep(60 * MINUTE_US, AFTER_US, false, |h| retired.push(h)), 0);
-        assert!(retired.is_empty());
-        assert_eq!(cold.len(), 100);
-    }
-
-    #[test]
-    fn under_pressure_only_stale_pipelines_go_and_to_the_retire_queue() {
-        let mut cold = Cold::default();
-        let now = 20 * MINUTE_US;
-        // A cutscene's pipeline drawn 15 minutes ago, an interior's 6.
-        cold.made(&hex_key(1), "cutscene", 5 * MINUTE_US);
-        cold.made(&hex_key(2), "interior", 0);
-        cold.drawn(&hex_key(2), 14 * MINUTE_US);
-        // Drawn exactly the cold age ago, or a minute ago: hot.
-        cold.made(&hex_key(3), "street", 0);
-        cold.drawn(&hex_key(3), now - AFTER_US);
-        cold.made(&hex_key(4), "car", now - MINUTE_US);
-        // A draw never moves a last draw back.
-        cold.drawn(&hex_key(1), 0);
-        // The retire queue holds what goes until the submissions finish.
-        let mut retiring = Vec::new();
-        assert_eq!(cold.sweep(now, AFTER_US, true, |h| retiring.push(h)), 2);
-        retiring.sort_unstable();
-        assert_eq!(retiring, ["cutscene", "interior"]);
-        assert_eq!(cold.len(), 2);
-        // Drawn again, made again from its blob: tracked anew.
-        assert!(cold.made(&hex_key(1), "cutscene again", now).is_none());
-        assert_eq!(cold.len(), 3);
-        // A tight card's shorter age lets the street's go a second later.
-        assert_eq!(cold.sweep(now + SWEEP_EVERY_US, TIGHT_COLD_AFTER_S * 1_000_000, true, |h| retiring.push(h)), 1);
-        assert_eq!(retiring.last(), Some(&"street"));
-    }
-
-    #[test]
-    fn a_sweep_lets_go_of_the_oldest_first_at_most_once_a_second() {
-        let mut cold = Cold::default();
-        let count = SWEEP_MOST as u32 + 44;
-        for n in 0..count {
-            cold.made(&hex_key(n), n, u64::from(n));
-        }
-        let now = AFTER_US + 10 * MINUTE_US;
-        let mut retired = Vec::new();
-        assert_eq!(cold.sweep(now, AFTER_US, true, |h| retired.push(h)), SWEEP_MOST);
-        retired.sort_unstable();
-        assert_eq!(retired, (0..SWEEP_MOST as u32).collect::<Vec<_>>(), "the oldest draws first");
-        // Within a second of the last look: nothing, whatever the pressure.
-        assert_eq!(cold.sweep(now + SWEEP_EVERY_US - 1, AFTER_US, true, |_| unreachable!()), 0);
-        assert_eq!(cold.sweep(now + SWEEP_EVERY_US, AFTER_US, true, |h| retired.push(h)), 44);
-        assert_eq!(cold.len(), 0);
-        // A sweep with no pressure does not count as a look.
-        let mut cold = Cold::default();
-        cold.made(&hex_key(0), 0, 0);
-        assert_eq!(cold.sweep(now, AFTER_US, false, |_| unreachable!()), 0);
-        assert_eq!(cold.sweep(now, AFTER_US, true, |_| {}), 1);
-    }
-
-    #[test]
-    fn the_cold_switches_read_their_settings() {
-        // LARP_COLD_PSO_EVICT: off unless turned on.
-        assert!(!enabled_from(None));
-        assert!(enabled_from(Some("1")));
-        assert!(enabled_from(Some("on")));
-        for off in ["0", "off", " FALSE ", "no"] {
-            assert!(!enabled_from(Some(off)), "{off}");
-        }
-        // LARP_COLD_PSO_AFTER_S: 180 s, 90 s on a tight card, at least 30 s.
-        assert_eq!(after_us_from(None, false), 180_000_000);
-        assert_eq!(after_us_from(None, true), 90_000_000);
-        assert_eq!(after_us_from(Some("600"), true), 600_000_000);
-        assert_eq!(after_us_from(Some(" 240 "), false), 240_000_000);
-        assert_eq!(after_us_from(Some("5"), false), LEAST_AFTER_S * 1_000_000);
-        assert_eq!(after_us_from(Some("soon"), false), 180_000_000);
-        // A 12 GiB card is tight; an unknown budget or a 16 GB one not.
-        assert!(tight(TIGHT_CARD));
-        assert!(tight(8 << 30));
-        assert!(!tight(TIGHT_CARD + 1));
-        assert!(!tight(0));
     }
 }

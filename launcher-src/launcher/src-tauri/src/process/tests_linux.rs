@@ -23,7 +23,7 @@ fn fake_package(command: &mut Command, root: &Path) {
         b"game",
     )
     .unwrap();
-    fs::write(install.join("vodka.exe"), b"core").unwrap();
+    fs::write(install.join("water.exe"), b"core").unwrap();
     fs::write(install.join("shader-replace/test.dxil"), b"shader").unwrap();
     fs::write(install.join("d3dcompiler_47.dll"), b"fixture").unwrap();
     let common = include_str!("../../../../linux/common.sh").replace(
@@ -84,7 +84,7 @@ fn native_argv_environment_checks_and_fallback() {
     isolated(fake_package, |root| {
         let base = root.join(".config/vodka");
         let mut c = Config::initial(&base);
-        assert_eq!(c.paths.larp_exe, root.join("install/vodka.exe"));
+        assert_eq!(c.paths.larp_exe, root.join("install/water.exe"));
         assert_eq!(c.paths.data_dir, root.join(".local/share/vodka/data"));
         assert_eq!(c.paths.cache_dir, root.join(".cache/vodka"));
         c.paths.game_dir = root.join("日本 '$ test");
@@ -148,7 +148,8 @@ fn native_argv_environment_checks_and_fallback() {
                 if kind == Kind::Shaders {
                     assert_eq!(a[1], "prepare-shaders");
                     assert_eq!(a[2], mapped(&c.paths.game_dir));
-                    assert_eq!(a[3..], *prepare_args(mode));
+                    assert_eq!(&a[3..5], ["--console", "series-s"]);
+                    assert_eq!(a[5..], *prepare_args(mode));
                     let report = RunReport {
                         exit: out.status,
                         unknown_prepare: unsupported_preparation(&String::from_utf8_lossy(
@@ -226,11 +227,11 @@ fn migration_is_explicit_once_and_preserves_the_source() {
         assert!(platform::prior(&base).is_err());
         assert!(Config::load(&base).is_err());
         assert!(platform::accept(&base, true).is_err());
-        assert!(!base.join("launcher-config.json").exists());
+        assert!(!base.join("water-config.json").exists());
         let old = r#"{"runner":"Wine","game":"~/日本 '$ test","future":5,"cache":"~/cache","mode":"Fast","wine_prefix":"~/wine"}"#;
         fs::write(&legacy, old).unwrap();
         assert!(platform::prior(&base).unwrap().is_some());
-        assert!(!base.join("launcher-config.json").exists());
+        assert!(!base.join("water-config.json").exists());
         let c = platform::accept(&base, true).unwrap();
         assert_eq!(c.paths.game_dir, root.join("日本 '$ test/game"));
         assert_eq!(c.launch.prepare_mode, "fast");

@@ -276,8 +276,9 @@ pub const USER_GROUP_BASE: u32 = 0x104;
 /// (`sites::USER_RTAS` takes 0x105 to 0x108.)
 pub const USER_QUAD_MASK: u32 = 0x109;
 /// `RootType::Other` code of a user-data dword the host sets to 0. On NVIDIA,
-/// every other user-data read of a graphics stage adds it to its row
-/// (`lower.rs` `user_at`, `user_zero_wanted`), so the
+/// every other user-data read of a translated graphics stage, and every read of
+/// a table's constant buffer promoted to a root CBV, adds it to its row
+/// (`lower.rs` `unknown_row`, `user_zero_wanted`), so the
 /// row is one the driver cannot know when it compiles the program: NVIDIA
 /// drivers (seen on generations 20 to 50, drivers 566 to 621) return stale
 /// values for some reads of root constants at a row the code names, in pixel
@@ -349,6 +350,7 @@ static VIEW_LIMIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::
 /// See [`VIEW_LIMIT`]: `null_slot` is the last slot of the host's view heap, kept null.
 pub fn set_view_heap_limit(null_slot: u32) {
     VIEW_LIMIT.store(null_slot, std::sync::atomic::Ordering::Relaxed);
+    super::key::settings_changed();
 }
 
 /// See [`VIEW_LIMIT`]: the null slot shaders translated now clamp view indices to (0: none).
@@ -365,6 +367,7 @@ static TITLE_LIMIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32:
 /// See [`TITLE_LIMIT`].
 pub fn set_view_title_limit(null_slot: u32) {
     TITLE_LIMIT.store(null_slot, std::sync::atomic::Ordering::Relaxed);
+    super::key::settings_changed();
 }
 
 /// See [`TITLE_LIMIT`].
@@ -413,9 +416,6 @@ pub(crate) struct Shader {
     pub threads: Option<[u32; 3]>,
     /// The wave size a compute shader requires (`WaveSize`).
     pub wave_size: Option<u32>,
-    /// A compute shader that reads the host's group base (`USER_GROUP_BASE`): its host
-    /// groups are the console's ([`super::bitcode::opt::widen_32_groups`] leaves it).
-    pub group_base: bool,
     /// Thread-group shared memory, in dwords.
     pub lds_dwords: u32,
     lds: Option<V>,
@@ -477,7 +477,6 @@ impl Shader {
         m.ptr(main_ty);
         let main = m.function("main", main_ty, None, true);
         let entry = m.new_block();
-        super::bitcode::opt::reset_wave4_notes();
         Shader {
             m,
             t: Types {
@@ -512,7 +511,6 @@ impl Shader {
             coherent_views: false,
             threads: None,
             wave_size: None,
-            group_base: false,
             lds_dwords: 0,
             lds: None,
             main,
@@ -1053,19 +1051,6 @@ impl Shader {
         }
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
-            // `LARP_W4_TABLE_SPAN` (NVIDIA wave32, opt-in; larp-more-better v0.6.3,
-            // GPL-3.0-or-later): a descriptor table's consecutive slot-list dwords as one load,
-            // found on the lowered code before the clean-up's CSE hides the guest addresses.
-            // Not for lane pairs (two console lanes a thread: the words are per console lane),
-            // nor where the tune table keeps the program's loads apart (`load_vec_span: 0`).
-            // A rewrite that leaves the module malformed is rolled back.
-            if passes & super::bitcode::opt::LOADS != 0
-                && super::w4_table_span()
-                && !super::lower::in_lane_pairs()
-                && super::by_hash::current_tune().and_then(|tv| tv.load_vec_span) != Some(0)
-            {
-                self.m.checked_rewrite(|m| m.join_table_words() != 0);
-            }
             self.m.optimise(passes);
             if (self.threads.is_some() || self.pixel)
                 && self.mesh.is_none()
@@ -1073,75 +1058,6 @@ impl Shader {
                 && passes & super::bitcode::opt::GUARDS != 0
             {
                 self.m.guard_material_work();
-            }
-            if self.lds_dwords > 0 {
-                let new_lds = self.m.strip_dead_lds(self.lds_dwords);
-                if new_lds == 0 {
-                    self.lds = None;
-                    self.lds_dwords = 0;
-                } else {
-                    self.lds_dwords = new_lds;
-                }
-            }
-            // The tune table's `mesh_fold: Off` keeps the program's mesh group as it is
-            // (larp-more-better v0.6.3, GPL-3.0-or-later); its other modes take the fold.
-            if self.mesh.is_some()
-                && super::by_hash::current_tune().and_then(|tv| tv.mesh_fold)
-                    != Some(super::by_hash::tune_table::MeshFoldMode::Off)
-                && self.try_fold_mesh_wave32(passes)
-                && passes & super::bitcode::opt::DEAD != 0
-            {
-                self.m.drop_dead();
-            }
-            // One-wave compute groups as host groups of two (Ada's 24 resident groups per SM).
-            if let Some(threads) = self.threads
-                && !self.pixel
-                && self.mesh.is_none()
-                && self.geometry.is_none()
-                && self.wave_size.is_none()
-                && self.lds_dwords == 0
-                && self.lds.is_none()
-                && super::bitcode::opt::widen_32_groups()
-                && let Some(host) = self.m.widen_thread_groups(threads, self.group_base)
-            {
-                self.threads = Some(host);
-            }
-            if let Some(threads) = self.threads
-                && !self.pixel
-                && self.mesh.is_none()
-                && self.geometry.is_none()
-                && super::bitcode::lds_preload::run_lds_preload(
-                    &mut self.m,
-                    threads,
-                    &mut self.lds,
-                    &mut self.lds_dwords,
-                )
-                && passes & (super::bitcode::opt::DEAD | super::bitcode::opt::FOLD) != 0
-            {
-                self.m.optimise(passes & (super::bitcode::opt::DEAD | super::bitcode::opt::FOLD));
-            }
-            if passes & super::bitcode::opt::DEAD != 0
-                && (self.threads.is_some() || self.mesh.is_some())
-            {
-                let host_wave = if super::host_uses_wave32() { 32 } else { 64 };
-                let ctx = super::bitcode::d2::OptContext {
-                    is_compute: self.threads.is_some()
-                        && !self.pixel
-                        && self.mesh.is_none()
-                        && self.geometry.is_none(),
-                    is_mesh: self.mesh.is_some(),
-                    threads: self.threads,
-                    wave_size: self.wave_size,
-                    host_wave_min: host_wave,
-                    host_wave_max: host_wave,
-                };
-                if self.m.run_d2_passes(&ctx) {
-                    self.m.drop_dead();
-                }
-            }
-            static METADATA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            if *METADATA.get_or_init(|| std::env::var("LARP_PASS_METADATA").is_ok_and(|v| v == "1")) {
-                self.m.report_pass(self.lds_dwords * 4);
             }
             let used = self.m.usage();
             for (flag, used) in [
@@ -1289,6 +1205,8 @@ impl Shader {
                             (6, _) => "class.Texture1DArray<vector<float, 4> >",
                             (7, 5) => "class.Texture2DArray<vector<uint, 4> >",
                             (7, _) => "class.Texture2DArray<vector<float, 4> >",
+                            (9, 5) => "class.TextureCubeArray<vector<uint, 4> >",
+                            (9, _) => "class.TextureCubeArray<vector<float, 4> >",
                             (10, 5) => "class.Buffer<vector<uint, 4> >",
                             _ => "class.Buffer<vector<float, 4> >",
                         };
@@ -1611,6 +1529,9 @@ impl Shader {
 
         // dxil-spirv's structurizer (vkd3d-proton v3.1-83 and later) takes
         // the module as the lowering made it, once every loop has one latch.
+        if super::translator_facts().join_edges {
+            self.m.skip_empty_edges();
+        }
         self.m.single_latches();
         self.m.shape_loops();
         let bitcode = self.m.write();

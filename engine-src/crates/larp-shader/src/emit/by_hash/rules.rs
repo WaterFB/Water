@@ -1,13 +1,6 @@
 // The entries of `by_hash::TABLE`: data only, read by the code there (which says what
 // an entry means); not part of the translator's identity (`crate::sources`): each
 // program's cache key takes what applies to it (`crate::emit::rules_for`).
-//
-// The finite-math rules by program hash ported from larp-more-better v0.6.1 are not lowering
-// overrides of this table's kind (`Rules`): they live with the lowering that reads them, in
-// `emit/lower.rs` (`SOUND_LEGACY_MULS`, 57 audited bloom / corona / RT / GI / shadow-mask /
-// decal passes, `LARP_SOUND_LEGACY_MULS`; `FINITE_BLOOM`, 7c649c422f6208e4 and
-// 6318f669e4f17d65, and `DECAL_FINITE_MATH`, b96880482a17f632 and c4183d3cbee28e8e,
-// `LARP_FINITE_BLOOM`), so they are part of the translator's identity.
 &[
     // CS_AlphTransmissionPrefilterMip: a mip chain reduced within the wave. Each lane's quad
     // result goes up through `ds_swizzle` with xor 4, 8 and 16 (0x6d4-0x748, 0x884-0x8a8) under

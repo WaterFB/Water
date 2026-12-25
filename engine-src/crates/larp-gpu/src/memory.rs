@@ -1,4 +1,3 @@
-// Adapted from VODKA v0.8.0 / larp-more-better v0.7.0, GPL-3.0-or-later
 //! Title memory by address, for translated shaders that read and write
 //! through raw 40-bit addresses (`larp_shader::emit::SLOT_MEMORY`: the
 //! title's programs that walk the console's ray-tracing structures, the
@@ -38,6 +37,7 @@
 //! bytes are compared on the CPU afterwards, as for any unordered access
 //! view): a dirty-page mask written by the shader would bound both.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use larp_shader::emit::{MEMORY_FAULTS, MEMORY_PAGES};
@@ -45,7 +45,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::askwhy::{Ask, Who};
 use crate::descriptor::host::HostHeap;
-use crate::host::{FastMap, FastSet, HostList, host};
+use crate::host::{HostList, host};
 use crate::shadow::Shadow;
 
 /// Copies that can be numbered (the run of heap slots is one longer). A
@@ -73,10 +73,7 @@ struct Memory {
     copies: Vec<Option<Numbered>>,
     /// Numbered copies by their `Arc` (its address while numbered) and
     /// section ([`Numbered::section`]; `u64::MAX` for a whole copy).
-    /// Pointers, heap addresses and page numbers key these maps, each
-    /// looked up under [`MEMORY`] per dispatch of such a shader: one word
-    /// mix each ([`FastMap`]), no SipHash.
-    by_shadow: FastMap<(usize, u64), u32>,
+    by_shadow: HashMap<(usize, u64), u32>,
     /// Numbers given back, free.
     free: Vec<u32>,
     /// Numbers handed out so far: each hand-out's id (`Numbered::id`).
@@ -84,13 +81,13 @@ struct Memory {
     /// Per host view heap (by address): the first slot of its run, the
     /// hand-out whose view each slot shows (0: the null view), and
     /// `handed` when the run was last brought up to date.
-    heaps: FastMap<usize, HeapRun>,
+    heaps: HashMap<usize, HeapRun>,
     /// The frame the faults were last read in.
     frame: u64,
     /// The frame now, for `Numbered::used`.
     now: u64,
     /// Pages asked for this frame that are not the title's memory.
-    refused: FastSet<u64>,
+    refused: std::collections::HashSet<u64>,
 }
 
 /// A numbered copy.
@@ -160,27 +157,6 @@ pub(crate) struct Ready {
     pub(crate) base: u32,
 }
 
-/// # Safety
-/// `directory` must be mapped writable for `entries.len()` dwords.
-unsafe fn publish_pages(directory: *mut u32, entries: &[u32], pages: &[u32]) {
-    if pages.is_empty() {
-        return;
-    }
-    for &page in pages {
-        let at = page as usize * 2 + 1;
-        let offset = entries[at];
-        // SAFETY: the mirror bounds the mapping.
-        unsafe { directory.add(at).write_volatile(offset) };
-    }
-    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-    for &page in pages {
-        let at = page as usize * 2;
-        let number = entries[at];
-        // SAFETY: the mirror bounds the mapping.
-        unsafe { directory.add(at).write_volatile(number) };
-    }
-}
-
 impl Memory {
     fn new() -> Option<Memory> {
         let host = host()?;
@@ -232,10 +208,10 @@ impl Memory {
             entries: vec![0; dwords as usize],
             faults,
             copies: Vec::new(),
-            by_shadow: FastMap::default(),
+            by_shadow: HashMap::new(),
             free: Vec::new(),
             handed: 0,
-            heaps: FastMap::default(),
+            heaps: HashMap::new(),
             frame: u64::MAX,
             now: crate::frame::current(),
             refused: Default::default(),
@@ -319,13 +295,11 @@ impl Memory {
                 let mut at = first.next_multiple_of(PAGE);
                 while at + PAGE <= first + len && at / PAGE < u64::from(MEMORY_PAGES) - 1 {
                     if self.entry(at / PAGE).0 == 0 {
-                        self.note(at / PAGE, n as u32 + 1, (at - first) as u32);
+                        self.fill(at / PAGE, n as u32 + 1, (at - first) as u32);
                         pages.push((at / PAGE) as u32);
                     }
                     at += PAGE;
                 }
-                // Publish every offset before any copy number, with one fence per batch.
-                self.publish(&pages);
                 self.copies[n] = Some(Numbered {
                     shadow: shadow.clone(),
                     id: self.handed,
@@ -356,25 +330,21 @@ impl Memory {
         (self.entries[at], self.entries[at + 1])
     }
 
-    /// Publish one page added to an already numbered copy.
+    /// Fills directory entry `page`: the offset first, then the number, so
+    /// that a shader that sees the number sees the offset too (the fence
+    /// keeps the order for a directory in the card's memory, whose mapping
+    /// combines writes).
     fn fill(&mut self, page: u64, n: u32, offset: u32) {
-        self.note(page, n, offset);
-        self.publish(&[page as u32]);
-    }
-
-    /// Notes directory entry `page` on the CPU only; [`Memory::publish`]
-    /// writes it to the directory.
-    fn note(&mut self, page: u64, n: u32, offset: u32) {
         let at = page as usize * 2;
         self.entries[at + 1] = offset;
         self.entries[at] = n;
-    }
-
-    /// The directory can be write-combined. Shaders that see a nonzero
-    /// number must also see the corresponding offset.
-    fn publish(&mut self, pages: &[u32]) {
-        // SAFETY: the directory maps exactly as many dwords as the CPU mirror.
-        unsafe { publish_pages(self.directory.1, &self.entries, pages) };
+        // SAFETY: inside the directory's mapping.
+        unsafe {
+            let entry = self.directory.1.add(at);
+            entry.add(1).write_volatile(offset);
+            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+            entry.write_volatile(n);
+        }
     }
 
     /// Empties directory entry `page`: the number first, so that a shader
@@ -632,17 +602,14 @@ pub(crate) fn ready(
         }
     }
     let key = std::ptr::from_ref(heap) as usize;
+    if !m.heaps.contains_key(&key) {
+        // Held for the heap's life: not given back with a list's slots.
+        let base = heap.dynamic(COPIES + 1)?;
+        heap.null_raw_uav_at(base);
+        m.heaps.insert(key, HeapRun { base, shown: Vec::new(), handed: 0 });
+    }
     let (handed, copies) = (m.handed, &m.copies);
-    // One lookup per dispatch once the heap has its run.
-    let run = match m.heaps.entry(key) {
-        std::collections::hash_map::Entry::Occupied(run) => run.into_mut(),
-        std::collections::hash_map::Entry::Vacant(slot) => {
-            // Held for the heap's life: not given back with a list's slots.
-            let base = heap.dynamic(COPIES + 1)?;
-            heap.null_raw_uav_at(base);
-            slot.insert(HeapRun { base, shown: Vec::new(), handed: 0 })
-        }
-    };
+    let run = m.heaps.get_mut(&key)?;
     if run.handed != handed {
         // Slots of numbers handed out (or given back) since: the copy that
         // has the number now, or the null view.
@@ -731,56 +698,4 @@ pub(crate) fn ready(
         list.keep(&m.faults.0);
     }
     Some(Ready { directory: m.directory.2, faults: m.faults.2, base })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn fast_keys_keep_pages_heaps_and_copies_apart() {
-        // Directory pages, 64 KiB title addresses in page units: dense runs
-        // and runs a 4 MiB window apart.
-        let mut refused = FastSet::<u64>::default();
-        for page in (0..4096u64).chain((0..4096).map(|n| 0x10_0000 + n * (CELL / PAGE))) {
-            assert!(refused.insert(page));
-        }
-        assert_eq!(refused.len(), 8192);
-        assert!(refused.contains(&0x10_0000) && !refused.contains(&u64::from(MEMORY_PAGES)));
-        // Copies by `Arc` address (16-byte aligned) and section: a whole
-        // copy and its sections stay distinct keys.
-        let mut by_shadow = FastMap::<(usize, u64), u32>::default();
-        for (n, ptr) in (0..1024usize).map(|i| 0x7FF0_0000_0000 + i * 16).enumerate() {
-            for section in [u64::MAX, 0, SECTION] {
-                assert!(by_shadow.insert((ptr, section), n as u32).is_none());
-            }
-        }
-        assert_eq!(by_shadow.len(), 3 * 1024);
-        assert_eq!(by_shadow.get(&(0x7FF0_0000_0000 + 16, SECTION)), Some(&1));
-        // Host heaps by address: the entry made once is found again.
-        let mut heaps = FastMap::<usize, HeapRun>::default();
-        for at in [0x1000usize, 0x2000] {
-            heaps.entry(at).or_insert(HeapRun { base: at as u32, shown: Vec::new(), handed: 0 });
-        }
-        let run = match heaps.entry(0x1000) {
-            std::collections::hash_map::Entry::Occupied(run) => run.into_mut(),
-            std::collections::hash_map::Entry::Vacant(_) => unreachable!("the run was made"),
-        };
-        assert_eq!(run.base, 0x1000);
-    }
-
-    #[test]
-    fn directory_publish_only_updates_the_noted_pages() {
-        let entries = [1, 0, 2, 0, 1, 2 << 16, 1, 3 << 16, 0, 0];
-        let mut directory = [0, 0, 9, 123, 0, 0, 0, 0, 0, 0];
-        // SAFETY: this writable array is the size of the mirror.
-        unsafe {
-            publish_pages(directory.as_mut_ptr(), &entries, &[]);
-            assert_eq!(directory, [0, 0, 9, 123, 0, 0, 0, 0, 0, 0]);
-            publish_pages(directory.as_mut_ptr(), &entries, &[0, 2, 3]);
-            assert_eq!(directory, [1, 0, 9, 123, 1, 2 << 16, 1, 3 << 16, 0, 0]);
-            publish_pages(directory.as_mut_ptr(), &entries, &[1]);
-            assert_eq!(directory, entries);
-        }
-    }
 }

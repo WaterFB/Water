@@ -145,7 +145,7 @@ export async function runRunnerAction(action: string): Promise<void> {
     if (!await confirmAction(t('Microsoft shader compiler'), `<p>${tx('Review the Microsoft Windows SDK license before continuing.')}</p>
       <button type="button" class="link-btn" data-link="sdk-license">${tx('Read the Windows SDK license')}</button>
       <p role="alert"></p>
-      <p>${tx('Download the compiler from Microsoft, verify both checksums and install it beside the Water engine exe?')}</p>`, t('Download and install'))) return
+      <p>${tx('Download the compiler from Microsoft, verify both checksums and install it beside the Water engine?')}</p>`, t('Download and install'))) return
   } else if (action !== 'check' || !facts.actions.includes('checkSetup')) return
   if (runnerBlocked()) return
   state.setupBusy = compiler ? 'runner-compiler' : 'runner-check'
@@ -161,6 +161,7 @@ export async function runRunnerAction(action: string): Promise<void> {
     config = JSON.stringify(state.config)
     if (compiler) {
       // Split installation and recheck so the UI can announce each phase.
+      if (state.runtimeAuto?.active) await state.runtimeAuto.stop()
       await installCompiler(true)
       installed = t('Shader compiler installed.') + ' '
       state.setupBusy = 'runner-check'
@@ -188,6 +189,7 @@ export async function runRunnerAction(action: string): Promise<void> {
       }
     }
     views.updateChrome()
+    state.runtimeAuto?.settled()
     if (restore && document.activeElement === document.body) document.getElementById('runner-' + action)?.focus({ preventScroll: true })
   }
 }

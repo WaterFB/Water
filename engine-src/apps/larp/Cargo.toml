@@ -1,14 +1,14 @@
 [package]
 name = "larp"
 description = "Command-line front end: inspect, census, convert, run."
-version.workspace = true
+version = "0.2.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
 [[bin]]
-name = "tequila"
+name = "vodka"
 path = "src/main.rs"
 
 [dependencies]
@@ -28,8 +28,6 @@ clap.workspace = true
 walkdir.workspace = true
 larp-tracy.workspace = true
 larp-ultrawide.workspace = true
-larp-modman.workspace = true
-larp-recomp.workspace = true
 tracing.workspace = true
 
 [features]
@@ -50,8 +48,8 @@ tracy = ["larp-tracy/tracy"]
 # NVIDIA's Aftermath on Windows (`larp-gpu` `aftermath.rs`, `LARP_AFTERMATH`): built only
 # when asked for (`--features aftermath`).
 aftermath = ["larp-hle/aftermath"]
-# VODKA v0.7.7 1e913fe (GPL-3.0-or-later). Training only, link with
-# -Cprofile-generate. Leave off for -Cprofile-use and normal builds.
+# Periodically flush LLVM PGO counters during -Cprofile-generate training runs
+# (VODKA exits via TerminateProcess so atexit handlers do not run).
 pgo-flush = []
 
 [lints]

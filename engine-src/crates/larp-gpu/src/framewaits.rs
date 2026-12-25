@@ -145,7 +145,7 @@ impl Drop for Timed {
     }
 }
 
-/// A wait for a frame event slept `us` microseconds.
+/// A frame event or the final present gate slept `us` microseconds.
 pub(crate) fn slept(us: u64) {
     if us > 0 && crate::cardzones::times() {
         SLEPT[0].fetch_add(1, Relaxed);
@@ -169,8 +169,11 @@ static FENCES: Mutex<Fences> = Mutex::new(Fences { pending: Vec::new(), sums: Ve
 /// from the pending ones here.
 const PENDING_MOST: usize = 4096;
 
-/// The title called a queue's `Signal` of `fence` to `value`.
+/// The title called a queue's `Signal` of `fence` to `value`. Always told
+/// to the fence ([`crate::fence::asked`]): a CPU wait for a value the
+/// signal covers then waits for that signal alone, not every flight.
 pub(crate) fn signalled(fence: usize, value: u64) {
+    crate::fence::asked(fence as crate::object::This, value);
     if !crate::cardzones::times() {
         return;
     }
@@ -357,11 +360,30 @@ pub(crate) fn report(frames: f64) {
     }
     tracing::info!(
         "the title's frame in the layer (LARP_CARD_TIMES), per frame over {frames:.0} frames: its calls as ms inside (calls a \
-         frame, the longest in ms): {}; of the waits for a frame event {:.1} a frame slept, {:.2} ms; from the title's signal \
+         frame, the longest in ms): {}; frame events and present gate slept {:.1} times a frame, {:.2} ms; from the title's signal \
          of a fence to the fence's value: {}",
         calls.join("; "),
         slept as f64 / frames,
         slept_us as f64 / 1e3 / frames,
         if fences.is_empty() { "none signalled".to_owned() } else { fences.join("; ") },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::object::{S_OK, This};
+
+    #[test]
+    fn a_queue_signal_tells_the_fence_what_value_is_coming() {
+        let mut fence: This = std::ptr::null();
+        let made = crate::fence::create(std::ptr::null(), 0, 0, &crate::fence::FENCE_IIDS[0], &mut fence);
+        assert_eq!(made, S_OK);
+        // Recorded with the card's times off too: the wait depends on it.
+        signalled(fence as usize, 7);
+        signalled(fence as usize, 3);
+        assert!(crate::fence::covers(fence, 7));
+        assert!(!crate::fence::covers(fence, 8));
+        crate::object::release(fence);
+    }
 }

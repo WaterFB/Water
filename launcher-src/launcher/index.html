@@ -3,10 +3,17 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Water 0.1.0</title>
+  <title>Water</title>
+  <link rel="stylesheet" href="/boot-splash.css">
 </head>
 <body>
   <div id="app"></div>
+  <div id="boot-splash" class="boot-splash" aria-hidden="true" data-tauri-drag-region>
+    <div class="boot-splash-lockup">
+      <img class="boot-splash-mark" src="/droplet.svg" width="112" height="112" alt="" draggable="false">
+      <span class="boot-splash-word">Water</span>
+    </div>
+  </div>
   <script type="module" src="/src/main.ts"></script>
 </body>
 </html>

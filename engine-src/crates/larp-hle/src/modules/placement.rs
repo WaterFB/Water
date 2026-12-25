@@ -11,10 +11,7 @@
 //!
 //! `LARP_CORES` says what is done:
 //! - `fast`, the default: the threads that run the title are bound to the
-//!   host's better cores ([`better`]) when those give at least the console's
-//!   fourteen processors (a 6P+8E or 8P+16E hybrid's twelve or eight P-core
-//!   processors would be oversubscribed: there the title's threads stay free
-//!   and the host scheduler prefers the P-cores itself), with the layer's threads that do a
+//!   host's better cores ([`better`]), with the layer's threads that do a
 //!   frame's work and the audio workers beside them. The host's scheduler
 //!   spreads them over those cores, ignoring the title's masks. Every other
 //!   thread runs on all the processors the process was started with, so
@@ -55,29 +52,12 @@
 //!   a core of its own gets no placement.
 //! - `free`: nothing is bound and no mask is passed on.
 //!
-//! In every mode a hybrid host's spare efficiency cores still take the
-//! layer's background decompression and in-world pipeline workers
-//! (`LARP_BG_ECORES=0` keeps them everywhere), whether or not the title's
-//! threads are bound (after larp-more-better, GPL-3.0-or-later).
-//!
-//! Title threads started through the title's thread trampoline are known by
-//! their real entry ([`SetThreadPriority`]): the Render and Subrender
-//! recording threads ask for `HIGHEST` (+2) and SysDependency job workers
-//! drop from +2 to `NORMAL`, so background jobs stop preempting command-list
-//! recording (larp-more-better's priority-inversion fix, GPL-3.0-or-later).
-//!
 //! `LARP_AUDIO_CORES` defaults to `fast` (follow the frame pool). `primary`
 //! avoids SMT siblings for audio alone and `all` leaves layer audio workers unbound.
 //! With `LARP_CORES=title`, title audio threads keep their translated masks
 //! even when `LARP_AUDIO_CORES=primary` is set.
 //! `LARP_AUDIO_MMCSS=1` opts APU, DSP and time-critical title threads into
 //! Pro Audio. XMA decoders retain their separate `LARP_AUDIO_PRIORITY` policy.
-//!
-//! The threads that run the title (its main thread, the threads its images
-//! create, the layer's threads that run title code) in every mode, and the
-//! layer's frame threads where they are bound, opt out of Windows 11 EcoQoS
-//! one by one as they start ([`full_speed`]; `LARP_DISABLE_ECOQOS=0` leaves
-//! them to the process's own opt-out).
 #![allow(non_snake_case)]
 // Title code calls this through its import table, passing pointers the real
 // API would trust.
@@ -298,43 +278,30 @@ fn mode() -> Mode {
 /// bound to, and has the layer's frame threads bound as they start. Called
 /// once, before any title code runs.
 pub fn start() {
-    if let Some(frame) = placement().frame_threads {
-        larp_gpu::set_frame_threads(frame);
+    if let Some(mask) = bound_to() {
+        larp_gpu::set_frame_threads(mask.count_ones() as usize);
         larp_gpu::on_frame_thread(frame_thread);
+        if background_ecores_mask().is_some() {
+            larp_gpu::on_background_thread(bind_background_ecores);
+        }
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(report);
-    }
-    // Decoupled from binding: background workers go to E-cores even when the
-    // title's threads are free (`LARP_CORES=free`, or a P-core pool < 14).
-    if background_ecores_mask().is_some() {
-        larp_gpu::on_background_thread(bind_background_ecores);
     }
 }
 
 static BACKGROUND_MASK: AtomicU64 = AtomicU64::new(0);
-fn l3_covered_mask() -> u64 {
-    const CACHE: u32 = 2;
-    described(CACHE).unwrap_or_default().iter()
-        .filter(|entry| entry.len() >= 56 && entry[8] == 3 && word(entry, 48, 2) == 0)
-        .fold(0, |mask, entry| mask | word(entry, 40, 8))
-}
-
 fn spare_cores(allowed: u64, fast: u64) -> u64 {
     let slow = allowed & !fast;
     if slow.count_ones() >= 4 && (allowed & fast).count_ones() >= 4 { slow } else { 0 }
 }
 
-fn background_ecores_allowed(free: bool, asked: Option<&str>) -> bool {
-    let forced = asked.is_some_and(|v| v.trim() == "1");
-    (forced || !free) && !matches!(asked.map(str::trim), Some("0" | "off" | "false" | "OFF" | "FALSE"))
-}
-
 fn background_ecores_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let asked = std::env::var("LARP_BG_ECORES").ok();
-        let free = std::env::var("LARP_CORES").ok().is_some_and(|v| v.trim().eq_ignore_ascii_case("free"));
-        background_ecores_allowed(free, asked.as_deref())
+        !matches!(
+            std::env::var("LARP_BG_ECORES").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "false" | "OFF" | "FALSE")
+        )
     })
 }
 
@@ -384,14 +351,9 @@ pub(crate) fn bind_background_ecores(ecores_only: bool) {
 
 #[derive(Clone, Copy, Default)]
 struct Placement {
-    /// The mask title and frame threads are hard-bound to.
     bound: Option<usize>,
     primary: Option<usize>,
     physical: usize,
-    /// Logical processors of the frame pool in `fast` / `primary` mode where
-    /// it differs from the process's: the bound mask's, or the better cores'
-    /// when too few to bind (still the pool `<=12T` guards and pool sizing use).
-    frame_threads: Option<usize>,
 }
 
 fn placement() -> Placement {
@@ -426,85 +388,53 @@ fn select_cores(cores: &[(u8, u64)], allowed: u64, preferred: u64, fast: u64, mo
         all | (available & available.wrapping_neg())
     });
     let restrict = |mask: u64| (mask != 0 && mask != allowed).then_some(mask as usize);
-    // Hard-binding the title's threads to fewer than the console's 14
-    // processors oversubscribes them (Intel 6P+8E: 12 P-core processors;
-    // Arrow Lake 8P+16E: 8). `primary` is an explicit opt-in to one processor
-    // per core and keeps its narrower mask. After larp-more-better
-    // (GPL-3.0-or-later) `placement_for_topology`.
-    let console_sized = |mask: usize| mask.count_ones() as usize >= CONSOLE_PROCESSORS;
     let bound = match mode {
-        Mode::Fast => restrict(frame).filter(|&mask| console_sized(mask)),
+        Mode::Fast => restrict(frame),
         Mode::Primary => restrict(primary).or_else(|| restrict(frame)),
-        Mode::Title | Mode::Free => None,
-    };
-    let frame_threads = match mode {
-        Mode::Fast | Mode::Primary => bound.or_else(|| restrict(frame)).map(|mask| mask.count_ones() as usize),
         Mode::Title | Mode::Free => None,
     };
     Placement {
         bound,
         primary: restrict(primary),
         physical: primary.count_ones() as usize,
-        frame_threads,
     }
 }
 
 fn chosen() -> Placement {
     let cores = classed_cores().unwrap_or_default();
-    let unbound_mode = matches!(mode(), Mode::Title | Mode::Free);
-    let unbound_topology = |background: usize| {
-        if unbound_mode && !cores.is_empty() {
-            larp_gpu::list::set_stream_topology(cores.len(), background);
-        }
-    };
+    if matches!(mode(), Mode::Title | Mode::Free) && !cores.is_empty() {
+        larp_gpu::list::set_stream_topology(cores.len(), 0);
+    }
     let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
     let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
     let (mut allowed, mut system) = (0usize, 0usize);
     if get(process, &mut allowed, &mut system) == 0 {
-        unbound_topology(0);
         tracing::warn!("thread placement: the host would not say the process's processors; nothing is bound");
         return Placement::default();
     }
     let Some((better, fast)) = better(&cores) else {
-        unbound_topology(0);
         tracing::info!("thread placement: the host does not describe its cores in one group; nothing is bound");
         return Placement::default();
     };
-    // Decoupled from `selected.bound` (larp-more-better B4): spare E-cores
-    // take background workers in every mode, bound title threads or not.
-    BACKGROUND_MASK.store(spare_cores(allowed as u64, fast) & l3_covered_mask(), Relaxed);
     let selected = select_cores(&cores, allowed as u64, better, fast, mode());
-    let background = background_ecores_mask().map(|m| listed(m as u64));
-    if unbound_mode {
-        unbound_topology(background_ecores_count());
-        if background.is_some() {
-            tracing::info!(?background, "thread placement: title threads free; background workers offloaded to E-cores");
-        }
+    if matches!(mode(), Mode::Title | Mode::Free) {
         return selected;
     }
     let physical = selected.physical;
-    larp_gpu::list::set_stream_topology(physical, background_ecores_count());
     let Some(wanted) = selected.bound else {
-        match selected.frame_threads {
-            Some(frame) => tracing::info!(
-                better = listed(better & allowed as u64),
-                frame,
-                ?background,
-                "thread placement: the better cores give fewer than the console's {CONSOLE_PROCESSORS} processors; \
-                 title threads are not hard-bound (the host scheduler prefers them)"
-            ),
-            None => tracing::info!(
-                processors = listed(allowed as u64),
-                ?background,
-                "thread placement: the host's cores are all alike to the process; nothing is bound"
-            ),
-        }
+        larp_gpu::list::set_stream_topology(physical, 0);
+        tracing::info!(
+            processors = listed(allowed as u64),
+            "thread placement: the host's cores are all alike to the process; nothing is bound"
+        );
         return selected;
     };
+    BACKGROUND_MASK.store(spare_cores(allowed as u64, fast), Relaxed);
+    larp_gpu::list::set_stream_topology(physical, background_ecores_count());
     tracing::info!(
         bound = listed(wanted as u64),
         free = listed(allowed as u64),
-        ?background,
+        background = ?background_ecores_mask().map(|m| listed(m as u64)),
         "thread placement: selected title and background processors"
     );
     selected
@@ -687,49 +617,6 @@ fn ensure_title_audio(priority: i32, register: impl FnOnce() -> Option<ProAudio>
 pub fn title_thread() {
     console_float_mode();
     bind(current_thread(), Side::Title);
-    full_speed(current_thread());
-}
-
-fn ecoqos_opt_out(asked: Option<&str>) -> bool {
-    !asked
-        .map(str::trim)
-        .is_some_and(|v| ["0", "off", "false", "no", "allow"].iter().any(|k| v.eq_ignore_ascii_case(k)))
-}
-
-/// Whether the threads that run the title and the layer's frame threads opt
-/// out of Windows 11 EcoQoS one by one (`LARP_DISABLE_ECOQOS`, default on;
-/// `=0` leaves them to the process's setting).
-fn ecoqos_disabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| ecoqos_opt_out(std::env::var("LARP_DISABLE_ECOQOS").ok().as_deref()))
-}
-
-/// The thread's own EcoQoS opt-out (`THREAD_POWER_THROTTLING_EXECUTION_SPEED`
-/// controlled and cleared). The process opts out as a whole
-/// (`runtime::use_console_timers`); a thread's explicit state takes
-/// precedence over the process's and over the scheduler's own QoS guess for
-/// a thread of a window in the background, so a recording, submitting or
-/// frame thread is never slowed down or steered to an efficiency core for
-/// power's sake. No effect on placement or priority.
-fn full_speed(thread: *mut c_void) {
-    use windows_sys::Win32::System::Threading::{
-        SetThreadInformation, THREAD_POWER_THROTTLING_CURRENT_VERSION, THREAD_POWER_THROTTLING_EXECUTION_SPEED,
-        THREAD_POWER_THROTTLING_STATE, ThreadPowerThrottling,
-    };
-    if !ecoqos_disabled() {
-        return;
-    }
-    let state = THREAD_POWER_THROTTLING_STATE {
-        Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
-        ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
-        StateMask: 0,
-    };
-    // SAFETY: `thread` is the calling thread's pseudo-handle or a handle
-    // `CreateThread` just returned (full access); `state` outlives the call.
-    // Windows 10 before 1709 and Wine refuse the class: nothing changes.
-    unsafe {
-        SetThreadInformation(thread, ThreadPowerThrottling, (&raw const state).cast(), size_of_val(&state) as u32);
-    }
 }
 
 /// MXCSR's flush-to-zero (results) and denormals-are-zero (inputs) bits.
@@ -799,7 +686,6 @@ extern "system" fn title_start(start: *mut c_void) -> u32 {
 /// Binds a thread of the layer's that does a frame's work (`larp_gpu::on_frame_thread`).
 fn frame_thread() {
     bind(current_thread(), Side::Layer);
-    full_speed(current_thread());
 }
 
 /// The report's line, when threads were bound since the last one.
@@ -836,8 +722,6 @@ pub extern "system" fn CreateThread(
     id: *mut u32,
 ) -> *mut c_void {
     let create = host!("kernel32.dll", "CreateThread": extern "system" fn(*const c_void, usize, *const c_void, *mut c_void, u32, *mut u32) -> *mut c_void);
-    // Read before the thread can run and free its start block.
-    let entry = title_entry_rva(start, parameter);
     let (start, parameter, wrapped) = if !start.is_null() {
         // SAFETY: the title passes a thread start routine with this signature.
         let routine = unsafe { std::mem::transmute::<*const c_void, extern "system" fn(*mut c_void) -> u32>(start) };
@@ -849,93 +733,18 @@ pub extern "system" fn CreateThread(
     let bind_before_start = bound_to().is_some();
     let host_flags = if bind_before_start { flags | CREATE_SUSPENDED } else { flags };
     let thread = create(attributes, stack, start, parameter, host_flags, id);
-    if let Some(rva) = entry {
-        record_thread_entry(thread, rva);
-    }
     if thread.is_null() {
         if let Some(wrapped) = wrapped {
             // SAFETY: Windows did not create a thread to take ownership.
             drop(unsafe { Box::from_raw(wrapped) });
         }
-    } else if !bind_before_start {
-        full_speed(thread);
-    } else {
+    } else if bind_before_start {
         bind(thread, Side::Title);
-        full_speed(thread);
         if flags & CREATE_SUSPENDED == 0 {
             host!("kernel32.dll", "ResumeThread": extern "system" fn(*mut c_void) -> u32)(thread);
         }
     }
     thread
-}
-
-/// The title's thread-start trampoline: its parameter is `[real_fn, real_arg, handle]`.
-const TITLE_THREAD_TRAMPOLINE: usize = 0x221_5EA0;
-/// Subrender command-list recording workers.
-const TITLE_SUBRENDER_ENTRY: usize = 0x43C_4140;
-/// Render thread (`0x23cefb0` tail-calls `0x23cefe0`).
-const TITLE_RENDER_ENTRIES: [usize; 2] = [0x23C_EFB0, 0x23C_EFE0];
-/// Shared by SysDependency job workers (+2) and the audio mixer (time critical).
-const TITLE_JOB_WORKER_ENTRY: usize = 0x221_C1F0;
-
-/// Real guest entry RVA of a title thread started through the title's
-/// trampoline (`title + 0x2215ea0`), else `None`. Ported from larp-more-better
-/// (GPL-3.0-or-later) `record_thread_entry`.
-fn title_entry_rva(start: *const c_void, parameter: *mut c_void) -> Option<usize> {
-    if start.is_null() || parameter.is_null() {
-        return None;
-    }
-    let base = crate::runtime::main_image()?;
-    if (start as usize).wrapping_sub(base) != TITLE_THREAD_TRAMPOLINE {
-        return None;
-    }
-    // SAFETY: the title's trampoline takes a live `[real_fn, real_arg, handle]`
-    // block, owned by the creator until the new thread starts.
-    let real_fn = unsafe { parameter.cast::<usize>().read_unaligned() };
-    let rva = real_fn.wrapping_sub(base);
-    (rva < crate::runtime::image_size(base)).then_some(rva)
-}
-
-/// Entry RVA of each title thread by thread ID (IDs, unlike handles, also
-/// match the pseudo-handle a thread uses on itself).
-static THREAD_ENTRY_RVA: Mutex<Option<std::collections::HashMap<u32, usize>>> = Mutex::new(None);
-
-fn record_thread_entry(thread: *mut c_void, rva: usize) {
-    if thread.is_null() {
-        return;
-    }
-    // SAFETY: a thread handle the host just returned.
-    let id = unsafe { windows_sys::Win32::System::Threading::GetThreadId(thread) };
-    if id == 0 {
-        return;
-    }
-    let mut map = THREAD_ENTRY_RVA.lock().unwrap_or_else(|e| e.into_inner());
-    map.get_or_insert_with(std::collections::HashMap::new).insert(id, rva);
-}
-
-fn thread_entry_rva(thread: *mut c_void) -> Option<usize> {
-    // SAFETY: the title passes a thread handle; a bad one returns 0.
-    let id = unsafe { windows_sys::Win32::System::Threading::GetThreadId(thread) };
-    if id == 0 {
-        return None;
-    }
-    THREAD_ENTRY_RVA.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.get(&id).copied()
-}
-
-/// Console-vs-PC priority inversion: on the console the recording threads
-/// own their cores, on a PC wake-boosted SysDependency job workers (+2)
-/// preempt them mid command list. Boost Subrender/Render to `HIGHEST` (+2)
-/// and drop job workers to `NORMAL`; the title cap ([`title_priority_max`])
-/// still applies afterwards. Time-critical (mixer) requests are untouched.
-/// Ported from larp-more-better (GPL-3.0-or-later) `SetThreadPriority`.
-fn title_priority_for_entry(rva: Option<usize>, priority: i32) -> i32 {
-    use windows_sys::Win32::System::Threading::{THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_NORMAL};
-    match rva {
-        Some(TITLE_SUBRENDER_ENTRY) if priority < THREAD_PRIORITY_HIGHEST => THREAD_PRIORITY_HIGHEST,
-        Some(rva) if TITLE_RENDER_ENTRIES.contains(&rva) && priority < THREAD_PRIORITY_HIGHEST => THREAD_PRIORITY_HIGHEST,
-        Some(TITLE_JOB_WORKER_ENTRY) if priority == THREAD_PRIORITY_HIGHEST => THREAD_PRIORITY_NORMAL,
-        _ => priority,
-    }
 }
 
 /// A title image's mask for a thread: in [`Mode::Fast`] not passed on (the
@@ -1071,11 +880,11 @@ pub extern "system" fn SetThreadGroupAffinity(
 }
 
 /// Effective logical processor count available to title and frame threads
-/// (the P-core / L3-domain pool in fast or primary mode, bound or not, else
-/// total logical processors).
+/// (the bound P-core / L3-domain pool when fast or primary mode binds, else total
+/// logical processors).
 pub fn effective_frame_threads() -> usize {
-    placement()
-        .frame_threads
+    bound_to()
+        .map(|m| m.count_ones() as usize)
         .unwrap_or_else(|| std::thread::available_parallelism().map_or(8, |n| n.get()))
 }
 
@@ -1174,23 +983,7 @@ fn record_at_priority<T>(
 /// while ALWAYS preserving `THREAD_PRIORITY_TIME_CRITICAL` (`>= 15`) so the title's
 /// real-time audio mixer never drops below audio priority (fixes v0.5.0 audio crackle).
 pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
-    let adjusted = if priority >= THREAD_PRIORITY_TIME_CRITICAL {
-        priority
-    } else {
-        let rva = thread_entry_rva(thread);
-        let adjusted = title_priority_for_entry(rva, priority);
-        if adjusted != priority {
-            tracing::debug!(
-                entry = format_args!("title+{:#x}", rva.unwrap_or_default()),
-                from = priority,
-                to = adjusted,
-                cap = ?title_priority_max(),
-                "thread priority adjusted for PC scheduling"
-            );
-        }
-        adjusted
-    };
-    set_thread_priority(thread, adjusted, audio_mmcss(), register_pro_audio)
+    set_thread_priority(thread, priority, audio_mmcss(), register_pro_audio)
 }
 
 fn set_thread_priority(
@@ -1289,82 +1082,7 @@ pub(crate) mod tests {
         let allowed = (1 << (width * physical + efficiency)) - 1;
         let fast = fastest_mask(&cores).unwrap();
         let selected = select_cores(&cores, allowed, fast, fast, Mode::Fast);
-        (selected.frame_threads.unwrap_or(allowed.count_ones() as usize), selected.physical)
-    }
-
-    #[test]
-    fn fast_mode_hard_binds_only_console_sized_pools() {
-        use super::Placement;
-        // (P cores, SMT, E cores) -> (bound, frame pool).
-        let run = |physical: usize, smt: bool, efficiency: usize, mode: Mode| -> (Placement, u64) {
-            let width = if smt { 2 } else { 1 };
-            let mut cores = (0..physical)
-                .map(|i| (1u8, ((1u64 << width) - 1) << (width * i)))
-                .collect::<Vec<_>>();
-            cores.extend((0..efficiency).map(|i| (0u8, 1u64 << (width * physical + i))));
-            let allowed = (1u64 << (width * physical + efficiency)) - 1;
-            let fast = fastest_mask(&cores).unwrap();
-            (select_cores(&cores, allowed, fast, fast, mode), fast)
-        };
-        // i5-14600K 6P+8E: 12 P processors, not hard-pinned; pool still 12.
-        let (p, _) = run(6, true, 8, Mode::Fast);
-        assert_eq!(p.bound, None);
-        assert_eq!(p.frame_threads, Some(12));
-        // Arrow Lake 8P+16E: 8 P processors, not hard-pinned.
-        let (p, _) = run(8, false, 16, Mode::Fast);
-        assert_eq!(p.bound, None);
-        assert_eq!(p.frame_threads, Some(8));
-        // i9-14900K 8P+16E: 16 P processors, bound to the P-cores.
-        let (p, fast) = run(8, true, 16, Mode::Fast);
-        assert_eq!(p.bound, Some(fast as usize));
-        assert_eq!(p.frame_threads, Some(16));
-        // Exactly the console's 14 binds.
-        let (p, fast) = run(7, true, 4, Mode::Fast);
-        assert_eq!(p.bound, Some(fast as usize));
-        assert_eq!(fast.count_ones() as usize, CONSOLE_PROCESSORS);
-        // free and title never bind and leave the pool to the host.
-        for mode in [Mode::Free, Mode::Title] {
-            let (p, _) = run(8, true, 16, mode);
-            assert_eq!((p.bound, p.frame_threads), (None, None));
-        }
-        // Homogeneous: nothing to prefer.
-        let (p, _) = run(8, true, 0, Mode::Fast);
-        assert_eq!((p.bound, p.frame_threads), (None, None));
-    }
-
-    #[test]
-    fn free_core_mode_leaves_background_workers_unbound_unless_forced() {
-        assert!(!super::background_ecores_allowed(true, None));
-        assert!(!super::background_ecores_allowed(true, Some("0")));
-        assert!(super::background_ecores_allowed(true, Some("1")));
-        assert!(super::background_ecores_allowed(false, None));
-    }
-
-    #[test]
-    fn background_ecores_are_decoupled_from_binding() {
-        // A 6P+8E host is not hard-bound but still has spare E-cores.
-        assert_eq!(super::spare_cores(0xf_ffff, 0x0fff), 0xf_f000);
-        // Arrow Lake 8P (no SMT) + 16E.
-        assert_eq!(super::spare_cores(0xff_ffff, 0xff), 0xff_ff00);
-    }
-
-    #[test]
-    fn title_entry_priorities_fix_the_console_inversion() {
-        use super::{TITLE_JOB_WORKER_ENTRY, TITLE_RENDER_ENTRIES, TITLE_SUBRENDER_ENTRY, title_priority_for_entry};
-        assert_eq!(title_priority_for_entry(Some(TITLE_SUBRENDER_ENTRY), 0), 2);
-        assert_eq!(title_priority_for_entry(Some(TITLE_SUBRENDER_ENTRY), 2), 2);
-        for render in TITLE_RENDER_ENTRIES {
-            assert_eq!(title_priority_for_entry(Some(render), 1), 2);
-        }
-        // SysDependency jobs drop below recording; other job requests pass.
-        assert_eq!(title_priority_for_entry(Some(TITLE_JOB_WORKER_ENTRY), 2), 0);
-        assert_eq!(title_priority_for_entry(Some(TITLE_JOB_WORKER_ENTRY), 1), 1);
-        assert_eq!(title_priority_for_entry(Some(TITLE_JOB_WORKER_ENTRY), 15), 15);
-        // Unknown threads and lowerings below the request are untouched.
-        assert_eq!(title_priority_for_entry(None, 2), 2);
-        assert_eq!(title_priority_for_entry(Some(0x1234), 2), 2);
-        assert_eq!(title_priority_for_entry(Some(TITLE_SUBRENDER_ENTRY), 15), 15);
-        assert_eq!(super::title_entry_rva(std::ptr::null(), std::ptr::null_mut()), None);
+        (selected.bound.unwrap_or(allowed as usize).count_ones() as usize, selected.physical)
     }
 
     #[test]
@@ -1399,11 +1117,11 @@ pub(crate) mod tests {
         let plain: Vec<_> = (0..8).map(|i| (0, 1 << i)).collect();
         for (cores, allowed, fast, primary, physical) in [
             (&uniform, 0xffff, None, Some(0x5555), 8),
-            (&hybrid, 0xfffff, None, Some(0x0555), 6),
+            (&hybrid, 0xfffff, Some(0x0fff), Some(0x0555), 6),
             (&plain, 0xff, None, None, 8),
             (&uniform, 0x0002, None, None, 1),
             (&uniform, 0x000e, None, Some(0x0006), 2),
-            (&hybrid, 0xff002, None, Some(2), 1),
+            (&hybrid, 0xff002, Some(2), Some(2), 1),
         ] {
             let mask = fastest_mask(cores).unwrap();
             let selected = select_cores(cores, allowed, mask, mask, Mode::Fast);
@@ -1611,40 +1329,6 @@ pub(crate) mod tests {
                 },
             );
             assert_eq!(priority.get(), changed);
-        }
-    }
-
-    #[test]
-    fn ecoqos_opt_out_is_default_on_with_an_off_switch() {
-        for value in [None, Some(""), Some("1"), Some("on"), Some("TRUE")] {
-            assert!(super::ecoqos_opt_out(value));
-        }
-        for value in ["0", "off", "OFF", "false", "no", " allow "] {
-            assert!(!super::ecoqos_opt_out(Some(value)));
-        }
-    }
-
-    #[test]
-    fn full_speed_opt_out_succeeds_on_this_thread() {
-        use windows_sys::Win32::System::Threading::{
-            GetCurrentThread, GetThreadInformation, THREAD_POWER_THROTTLING_CURRENT_VERSION,
-            THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_STATE, ThreadPowerThrottling,
-        };
-        // SAFETY: the calling thread's pseudo-handle, used synchronously.
-        let thread = unsafe { GetCurrentThread() };
-        super::full_speed(thread);
-        let mut state = THREAD_POWER_THROTTLING_STATE {
-            Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
-            ControlMask: 0,
-            StateMask: 0,
-        };
-        // SAFETY: `state` outlives the call.
-        let ok = unsafe {
-            GetThreadInformation(thread, ThreadPowerThrottling, (&raw mut state).cast(), size_of_val(&state) as u32)
-        };
-        if ok != 0 {
-            assert_eq!(state.ControlMask & THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_EXECUTION_SPEED);
-            assert_eq!(state.StateMask & THREAD_POWER_THROTTLING_EXECUTION_SPEED, 0);
         }
     }
 

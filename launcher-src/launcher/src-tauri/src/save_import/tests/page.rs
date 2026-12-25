@@ -170,7 +170,7 @@ fn manual_and_update_backups_preserve_dates_and_do_not_migrate_config() {
     let base = temp.path();
     let data = base.join("custom-data");
     let title = data.join(TITLE);
-    let config = base.join("launcher-config.json");
+    let config = base.join("water-config.json");
     let bytes = serde_json::to_vec(&serde_json::json!({
         "paths": { "dataDir": data }, "language": "unknown", "future": 1
     }))
@@ -195,6 +195,22 @@ fn manual_and_update_backups_preserve_dates_and_do_not_migrate_config() {
     write(&config, b"invalid");
     assert!(before_update(base, "2.0").is_err());
     assert_eq!(backup::list(&title).unwrap().len(), 3);
+}
+
+#[test]
+fn no_backup_is_ever_removed() {
+    let temp = tempfile::tempdir().unwrap();
+    let title = temp.path();
+    write(&title.join(LEGACY), b"now");
+    for day in 1..=30u64 {
+        let id = format!("saves-backup-v1-{}", day * 86_400_000_000_000);
+        let record = serde_json::json!({ "id": id, "reason": "Manual backup", "slots": 1 });
+        write(&title.join(&id).join(LEGACY), b"old");
+        write(&title.join(&id).join("backup.json"), &serde_json::to_vec(&record).unwrap());
+    }
+    let latest = backup::snapshot(title, Reason::Manual).unwrap();
+    backup::restore(title, &latest.id).unwrap();
+    assert_eq!(backup::list(title).unwrap().len(), 32);
 }
 
 #[test]
@@ -230,7 +246,7 @@ fn locked_save_aborts_manual_and_update_backups_without_publishing_partial_files
     let title = data.join(TITLE);
     write(&title.join(LEGACY), b"original");
     write(
-        &temp.path().join("launcher-config.json"),
+        &temp.path().join("water-config.json"),
         &serde_json::to_vec(&serde_json::json!({"paths":{"dataDir": data}})).unwrap(),
     );
     let lock = fs::File::options()

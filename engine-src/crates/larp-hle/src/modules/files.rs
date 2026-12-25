@@ -16,15 +16,12 @@
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
-use std::sync::RwLock;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Mutex, MutexGuard};
 
 use windows_sys::Win32::Globalization::{CP_ACP, MultiByteToWideChar};
 use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
 
 use crate::{HleExport, HleModule, hle_export};
-
-mod opens;
 
 /// The host's own function: what the import would have been bound to.
 macro_rules! host {
@@ -42,21 +39,17 @@ pub(crate) use host;
 
 /// Mounted drives: upper-case letter and host root (UTF-16, no trailing
 /// separator, no NUL).
-static DRIVES: RwLock<Vec<(u16, Vec<u16>)>> = RwLock::new(Vec::new());
-// Mounts are only added or replaced. Publish the bit while holding the
-// writer lock so a matching reader always finds a complete root.
-static MOUNTED_MASK: AtomicU32 = AtomicU32::new(0);
+static DRIVES: Mutex<Vec<(u16, Vec<u16>)>> = Mutex::new(Vec::new());
 
-fn mounted(letter: u8) -> bool {
-    let index = letter.to_ascii_uppercase().wrapping_sub(b'A');
-    index < 26 && MOUNTED_MASK.load(Ordering::Acquire) & (1 << index) != 0
+fn drives() -> MutexGuard<'static, Vec<(u16, Vec<u16>)>> {
+    DRIVES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Gives the host folder `root` a drive letter (the same one if it already
 /// has one): the highest letter neither the host nor another mount uses.
 pub fn mount(root: &Path) -> Option<char> {
     let wide = root_wide(root);
-    let mut drives = DRIVES.write().unwrap_or_else(|e| e.into_inner());
+    let mut drives = drives();
     if let Some(&(letter, _)) = drives.iter().find(|(_, r)| *r == wide) {
         return char::from_u32(letter.into());
     }
@@ -67,7 +60,6 @@ pub fn mount(root: &Path) -> Option<char> {
     })?;
     tracing::debug!(drive = %char::from(letter), root = %root.display(), "virtual drive: mounted");
     drives.push((letter.into(), wide));
-    MOUNTED_MASK.fetch_or(1 << (letter - b'A'), Ordering::Release);
     Some(letter.into())
 }
 
@@ -85,10 +77,9 @@ pub fn mount_at(letter: char, root: &Path) {
     // SAFETY: no arguments.
     let hides_host_drive = unsafe { GetLogicalDrives() } >> index & 1 != 0;
     tracing::debug!(drive = %letter, root = %root.display(), hides_host_drive, "virtual drive: mounted");
-    let mut drives = DRIVES.write().unwrap_or_else(|e| e.into_inner());
+    let mut drives = drives();
     drives.retain(|(l, _)| u32::from(*l) != u32::from(letter));
     drives.push((letter as u16, root_wide(root)));
-    MOUNTED_MASK.fetch_or(1 << index, Ordering::Release);
 }
 
 /// `root` as UTF-16, absolute, without trailing separators (a drive root
@@ -157,9 +148,9 @@ pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
     if colon != u16::from(b':') {
         return None;
     }
-    let letter = u8::try_from(letter).ok().filter(|&l| mounted(l))?;
+    let letter = u8::try_from(letter).ok().filter(u8::is_ascii_alphabetic)?;
     let letter = u16::from(letter.to_ascii_uppercase());
-    let drives = DRIVES.read().unwrap_or_else(|e| e.into_inner());
+    let drives = drives();
     let (_, root) = drives.iter().find(|(l, _)| *l == letter)?;
     let tail = &rest[2..];
     if prefix.is_empty() && root.len() + tail.len() >= LONG {
@@ -228,7 +219,7 @@ fn narrow(path: *const c_char) -> Option<Vec<u16>> {
     let bytes = unsafe { CStr::from_ptr(path) }.to_bytes();
     // The drive part is ASCII in every code page; decode only candidates.
     match bytes.strip_prefix(br"\\?\").unwrap_or(bytes) {
-        [letter, b':', ..] if mounted(*letter) => {}
+        [letter, b':', ..] if letter.is_ascii_alphabetic() => {}
         _ => {
             tracing::trace!(path = %String::from_utf8_lossy(bytes), "title path: passed to the host");
             return None;
@@ -262,27 +253,7 @@ type File = *mut c_void;
 
 // kernel32 and its file API sets.
 
-// The title's opens take their flags from `opens::flags_for`
-// (`LARP_FILES_BUFFERED`): read-only opens lose `FILE_FLAG_NO_BUFFERING` and
-// gain `FILE_FLAG_SEQUENTIAL_SCAN`, so they hit the system's file cache.
-
 pub extern "system" fn CreateFileW(
-    path: *const u16,
-    access: u32,
-    share: u32,
-    security: *const c_void,
-    disposition: u32,
-    flags: u32,
-    template: Handle,
-) -> Handle {
-    let given = opens::flags_for(access, flags, opens::buffered());
-    opens::note(access, flags, given);
-    open_w_as_given(path, access, share, security, disposition, given, template)
-}
-
-/// `CreateFileW` with the flags as given, never rewritten: for our own
-/// opens (DirectStorage's), whose handles its workers read at random.
-pub(crate) fn open_w_as_given(
     path: *const u16,
     access: u32,
     share: u32,
@@ -312,9 +283,6 @@ pub extern "system" fn CreateFileA(
     flags: u32,
     template: Handle,
 ) -> Handle {
-    let given = opens::flags_for(access, flags, opens::buffered());
-    opens::note(access, flags, given);
-    let flags = given;
     match narrow(path) {
         Some(p) => {
             host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
@@ -350,8 +318,6 @@ pub extern "system" fn CreateFile2(
     params: *const c_void,
 ) -> Handle {
     let p = wide(path);
-    let own = create_file2_params(access, params, opens::buffered());
-    let params = own.as_ref().map_or(params, |copy| std::ptr::from_ref(copy).cast());
     host!("kernel32.dll", "CreateFile2": extern "system" fn(*const u16, u32, u32, u32, *const c_void) -> Handle)(
         p.ptr(),
         access,
@@ -359,32 +325,6 @@ pub extern "system" fn CreateFile2(
         disposition,
         params,
     )
-}
-
-/// A copy of `CreateFile2`'s params with the flags [`opens::flags_for`]
-/// gives, if they differ (the title's own params are left as they were).
-/// The flags are the params' `dwFileFlags`; only params of the size we know
-/// are copied (a copy of others would lose or invent bytes).
-fn create_file2_params(
-    access: u32,
-    params: *const c_void,
-    buffered: bool,
-) -> Option<windows_sys::Win32::Storage::FileSystem::CREATEFILE2_EXTENDED_PARAMETERS> {
-    use windows_sys::Win32::Storage::FileSystem::CREATEFILE2_EXTENDED_PARAMETERS;
-    const SIZE: usize = size_of::<CREATEFILE2_EXTENDED_PARAMETERS>();
-    // SAFETY: the title's params begin with their size.
-    if params.is_null() || unsafe { params.cast::<u32>().read_unaligned() } as usize != SIZE {
-        return None;
-    }
-    // SAFETY: the title's params, a struct of this layout and size.
-    let mut copy = unsafe { params.cast::<CREATEFILE2_EXTENDED_PARAMETERS>().read_unaligned() };
-    let flags = copy.dwFileFlags;
-    let given = opens::flags_for(access, flags, buffered);
-    opens::note(access, flags, given);
-    (given != flags).then(|| {
-        copy.dwFileFlags = given;
-        copy
-    })
 }
 
 pub extern "system" fn DeleteFileA(path: *const c_char) -> i32 {
@@ -875,60 +815,5 @@ pub(crate) fn module() -> HleModule {
                 address: fiopen_wide as *const () as usize,
             },
         ],
-    }
-}
-
-#[cfg(test)]
-mod drive_tests {
-    use super::*;
-
-    #[test]
-    fn unmounted_host_paths_skip_even_a_held_writer() {
-        let _writer = DRIVES.write().unwrap();
-        assert!(!mounted(b'C'));
-        assert!(!mounted(b'@'));
-        assert!(!mounted(b'['));
-        assert!(translate(&r"\\?\c:\host".encode_utf16().collect::<Vec<_>>()).is_none());
-        assert!(narrow(c"C:/host".as_ptr()).is_none());
-    }
-
-    #[test]
-    fn fixed_mount_publishes_and_replaces_a_case_insensitive_root() {
-        let path = "q:/child".encode_utf16().collect::<Vec<_>>();
-        for root in [r"C:\one", r"C:\two"] {
-            mount_at('q', Path::new(root));
-            assert!(mounted(b'Q') && mounted(b'q'));
-            let expected: Vec<u16> = format!("{root}/child\0").encode_utf16().collect();
-            assert_eq!(translate(&path).unwrap(), expected);
-            assert_eq!(narrow(c"Q:/child".as_ptr()).unwrap(), expected);
-        }
-        let mut drives = DRIVES.write().unwrap();
-        drives.retain(|(l, _)| *l != u16::from(b'Q'));
-        MOUNTED_MASK.fetch_and(!(1 << (b'Q' - b'A')), Ordering::Release);
-    }
-
-    #[test]
-    fn create_file2_copies_only_known_params_whose_flags_change() {
-        use windows_sys::Win32::Storage::FileSystem::CREATEFILE2_EXTENDED_PARAMETERS;
-        const GENERIC_READ: u32 = 0x8000_0000;
-        const GENERIC_WRITE: u32 = 0x4000_0000;
-        // SAFETY: plain data: integers and null pointers, all-zero is valid.
-        let zero: CREATEFILE2_EXTENDED_PARAMETERS = unsafe { std::mem::zeroed() };
-        let title = CREATEFILE2_EXTENDED_PARAMETERS {
-            dwSize: size_of::<CREATEFILE2_EXTENDED_PARAMETERS>() as u32,
-            dwFileAttributes: 0x80,
-            dwFileFlags: opens::NO_BUFFERING,
-            ..zero
-        };
-        let at = std::ptr::from_ref(&title).cast::<c_void>();
-        let copy = create_file2_params(GENERIC_READ, at, true).unwrap();
-        assert_eq!(copy.dwFileFlags, opens::SEQUENTIAL_SCAN);
-        assert_eq!(copy.dwFileAttributes, 0x80);
-        assert_eq!(title.dwFileFlags, opens::NO_BUFFERING, "the title's params are left alone");
-        assert!(create_file2_params(GENERIC_READ, at, false).is_none());
-        assert!(create_file2_params(GENERIC_READ | GENERIC_WRITE, at, true).is_none());
-        assert!(create_file2_params(GENERIC_READ, std::ptr::null(), true).is_none());
-        let short = CREATEFILE2_EXTENDED_PARAMETERS { dwSize: 8, ..title };
-        assert!(create_file2_params(GENERIC_READ, std::ptr::from_ref(&short).cast(), true).is_none());
     }
 }

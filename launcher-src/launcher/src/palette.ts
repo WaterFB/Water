@@ -1,4 +1,4 @@
-import type { BackendPresetId, PresetId, Theme, Values } from './types'
+import type { BackendPresetId, PresetId, Theme } from './types'
 
 export interface ThemeTokenMeta {
   key: string
@@ -106,6 +106,98 @@ export const PALETTE_PRESETS: PalettePreset[] = [
       danger: '#fb7185',
     },
   },
+  {
+    id: 'paper',
+    backendPreset: 'paper',
+    name: 'Paper',
+    tagline: 'Warm editorial white',
+    scheme: 'light',
+    tokens: {
+      bg: '#f7f6f3',
+      'bg-elevated': '#fdfdfc',
+      surface: '#efede8',
+      'surface-hover': '#e5e2db',
+      border: '#dedbd4',
+      'border-strong': '#b5b0a6',
+      fg: '#141413',
+      'fg-muted': '#52504c',
+      'fg-subtle': '#827f78',
+      accent: '#141413',
+      'accent-fg': '#fdfdfc',
+      ok: '#3f6b4b',
+      warn: '#7e5b20',
+      danger: '#943d3d',
+    },
+  },
+  {
+    id: 'vice',
+    backendPreset: 'vice',
+    name: 'Vice',
+    tagline: 'Midnight plum & sunset pink',
+    scheme: 'dark',
+    tokens: {
+      bg: '#0b0714',
+      'bg-elevated': '#140d21',
+      surface: '#1d132e',
+      'surface-hover': '#291c40',
+      border: '#32224c',
+      'border-strong': '#5a3880',
+      fg: '#fff6fb',
+      'fg-muted': '#c4b1d8',
+      'fg-subtle': '#8771a1',
+      accent: '#ff4d8d',
+      'accent-fg': '#160510',
+      ok: '#2ee6c5',
+      warn: '#ffb454',
+      danger: '#ff5c6c',
+    },
+  },
+  {
+    id: 'ocean',
+    backendPreset: 'ocean',
+    name: 'Ocean',
+    tagline: 'Deep navy & neon aqua',
+    scheme: 'dark',
+    tokens: {
+      bg: '#06111a',
+      'bg-elevated': '#0b1b29',
+      surface: '#112638',
+      'surface-hover': '#19354d',
+      border: '#1f3f59',
+      'border-strong': '#32688f',
+      fg: '#eef9ff',
+      'fg-muted': '#9dc3d8',
+      'fg-subtle': '#6289a1',
+      accent: '#18e0d0',
+      'accent-fg': '#04151a',
+      ok: '#3ef0a8',
+      warn: '#ffc266',
+      danger: '#ff667a',
+    },
+  },
+  {
+    id: 'leonida',
+    backendPreset: 'leonida',
+    name: 'Leonida',
+    tagline: 'Tropical dusk & amber gold',
+    scheme: 'dark',
+    tokens: {
+      bg: '#120a0d',
+      'bg-elevated': '#1c1015',
+      surface: '#28171e',
+      'surface-hover': '#362029',
+      border: '#472a36',
+      'border-strong': '#754356',
+      fg: '#fff5ee',
+      'fg-muted': '#d1aeb9',
+      'fg-subtle': '#966e7b',
+      accent: '#ff9442',
+      'accent-fg': '#1a0a04',
+      ok: '#34e0b8',
+      warn: '#ffd166',
+      danger: '#ff4f79',
+    },
+  },
 ]
 
 const HEX_RE = /^#[\da-f]{6}$/i
@@ -122,18 +214,9 @@ export function getPreset(id: PresetId): PalettePreset {
   return PALETTE_PRESETS.find(preset => preset.id === id) ?? PALETTE_PRESETS[0]
 }
 
-function matchesPresetColors(colors: Values, preset: PalettePreset): boolean {
-  return THEME_TOKENS.every(({ key }) => {
-    const actual = colors[key]
-    return typeof actual === 'string' && actual.toLowerCase() === preset.tokens[key].toLowerCase()
-  })
-}
-
+// Saved themes name the engine's palette, whose ids predate Water's.
 export function detectActivePreset(theme: Theme): PresetId {
-  const byColors = PALETTE_PRESETS.find(preset => matchesPresetColors(theme.colors, preset))
-  if (byColors) return byColors.id
-  const byBackend = PALETTE_PRESETS.find(preset => preset.backendPreset === theme.preset)
-  return byBackend ? byBackend.id : 'abyss'
+  return PALETTE_PRESETS.find(preset => preset.backendPreset === theme.preset)?.id ?? 'abyss'
 }
 
 export function hasCustomTokenOverrides(theme: Theme): boolean {
