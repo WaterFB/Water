@@ -142,6 +142,32 @@ fn calm() -> f32 {
     })
 }
 
+/// How many pictures the reflections of solid things are gathered over, at the most (`shaders/raw_history.hlsl`; 0: none, every picture's rays go on
+/// alone), and whether they show it. The settings `raw_history` and `raw_history_colors`; they count at once. Water's.
+static GATHERS: AtomicU32 = AtomicU32::new(16);
+static SHOWS: AtomicBool = AtomicBool::new(false);
+/// How much of the grain that this leaves is evened out, in hundredths (`raw_history_smoothing`).
+static SMOOTHS: AtomicU32 = AtomicU32::new(100);
+
+pub(crate) fn ask_history(pictures: u32) {
+    GATHERS.store(pictures.min(64), Relaxed);
+}
+
+pub(crate) fn ask_smoothing(part: f64) {
+    SMOOTHS.store((part.clamp(0.0, 1.0) * 100.0).round() as u32, Relaxed);
+}
+
+/// For looking into it: what is gathered is green, what has only this picture's rays is red.
+pub(crate) fn ask_show(on: bool) {
+    SHOWS.store(on, Relaxed);
+}
+
+/// [`GATHERS`], if there is a program for it.
+fn gathers() -> u32 {
+    let there = held(&PASSES).as_ref().is_some_and(|p| p.history.is_some());
+    if there { GATHERS.load(Relaxed) } else { 0 }
+}
+
 /// What [`alike_from`] comes to in this run.
 fn alike() -> u32 {
     static ALIKE_NOW: OnceLock<u32> = OnceLock::new();
@@ -541,6 +567,8 @@ struct Passes {
     energy: Pass,
     layers: Pass,
     distance: Pass,
+    /// None: it could not be made, and nothing is gathered.
+    history: Option<Pass>,
 }
 
 static PASSES: Mutex<Option<Passes>> = Mutex::new(None);
@@ -552,6 +580,9 @@ fn make_passes(device: &ID3D12Device) -> Result<(), String> {
             energy: Pass::with_buffers(device, include_bytes!("../../shaders/raw_energy.dxil"), 9, 4, 2, 3)?,
             layers: Pass::with_buffers(device, include_bytes!("../../shaders/raw_layers.dxil"), 4, 2, 2, 1)?,
             distance: Pass::shared(device, include_bytes!("../../shaders/raw_distance.dxil"), 18, 4, 1)?,
+            history: Pass::with_buffers(device, include_bytes!("../../shaders/raw_history.dxil"), 32, 6, 3, 2)
+                .inspect_err(|why| fails(None, &format!("reflections cannot be gathered: {why}")))
+                .ok(),
         });
     }
     Ok(())
@@ -612,6 +643,126 @@ fn energy(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, e: &Energy) 
     let [samples, rays, surfaces] = e.reads;
     let reads = [Some(samples), Some(rays), Some(surfaces), e.exposure];
     written(list, [first.0, second.0], || pass.run_with(device, &Batch::new(list), &words, &reads, &e.writes, &buffers, e.size.map(|n| n.div_ceil(16))));
+    Ok(())
+}
+
+/// Light of the pictures before, and whose it is.
+const GATHERED: DXGI_FORMAT = DXGI_FORMAT_R32G32B32A32_UINT;
+
+/// What is gathered: two textures that take turns, at home.
+struct Past {
+    textures: [ID3D12Resource; 2],
+    size: [u32; 2],
+    /// The one written last, in which frame and with which camera.
+    last: usize,
+    frame: u64,
+    view: View,
+}
+
+// SAFETY: D3D12's objects are free-threaded.
+unsafe impl Send for Past {}
+
+static PAST: Mutex<Option<Past>> = Mutex::new(None);
+
+/// What was gathered is lost: said the first times, and then now and then.
+fn begins_anew(why: &str) {
+    static TIMES: AtomicU32 = AtomicU32::new(0);
+    let n = TIMES.fetch_add(1, Relaxed) + 1;
+    if n <= 20 || n.is_multiple_of(500) {
+        tracing::info!(n, "Max Ray Tracing: the gathering of reflections begins anew: {why}");
+    }
+}
+
+/// Which textures a picture reads and writes.
+struct Turn {
+    from: ID3D12Resource,
+    to: ID3D12Resource,
+    /// The camera of `from`, if that is of the frame before.
+    old: Option<View>,
+}
+
+impl Past {
+    /// The turn of frame `now`. None: that frame has had it.
+    fn turn(past: &mut Option<Past>, device: &ID3D12Device, size: [u32; 2], view: View, now: u64) -> Result<Option<Turn>, String> {
+        if let Some(p) = past.as_mut().filter(|p| p.size == size) {
+            if p.frame == now {
+                return Ok(None);
+            }
+            let old = (p.frame.checked_add(1) == Some(now)).then_some(p.view);
+            if old.is_none() {
+                begins_anew(&format!("the last picture was in frame {}, this is frame {now}", p.frame));
+            }
+            let from = p.textures[p.last].clone();
+            (p.last, p.frame, p.view) = (1 - p.last, now, view);
+            return Ok(Some(Turn { from, to: p.textures[p.last].clone(), old }));
+        }
+        let [a, b] = [(); 2].map(|_| texture(device, size, GATHERED));
+        let textures = [a?, b?];
+        let turn = Turn { from: textures[1].clone(), to: textures[0].clone(), old: None };
+        if let Some(p) = past.as_ref() {
+            begins_anew(&format!("pictures are {size:?} now, and were {:?}", p.size));
+        }
+        if let Some(left) = past.replace(Past { textures, size, last: 0, frame: now, view }) {
+            held(&FRAMES).leave(left.textures);
+        }
+        Ok(Some(turn))
+    }
+}
+
+/// What [`gather`] is made of besides what [`energy`] has: depth, how far the rays went, and the camera.
+struct Gather<'a> {
+    depth: Seen<'a>,
+    far: Option<&'a ID3D12Resource>,
+    view: View,
+    turn: Turn,
+    most: u32,
+    /// 0 to 1.
+    smooth: f32,
+    show: bool,
+}
+
+/// Behind [`energy`]: its light is gathered with that of the pictures before, and takes its place.
+fn gather(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, e: &Energy, g: &Gather) -> Result<(), String> {
+    // (As in the program.)
+    const HALF: u32 = 1;
+    const TWO: u32 = 2;
+    const COUNTED: u32 = 4;
+    const BEFORE: u32 = 8;
+    const DISTANCES: u32 = 16;
+    const LAY: u32 = 32;
+    const SHOW: u32 = 64;
+    let mut passes = held(&PASSES);
+    let pass = passes.as_mut().and_then(|p| p.history.as_mut()).ok_or("no program that gathers")?;
+    let [first, second] = e.writes;
+    let mut flags = 0;
+    for (on, bit) in [(e.half, HALF), (first.0 != second.0, TWO), (e.counted.is_some(), COUNTED), (g.turn.old.is_some(), BEFORE), (g.far.is_some(), DISTANCES), (g.show, SHOW)] {
+        flags |= if on { bit } else { 0 };
+    }
+    let mut words = [0u32; 32];
+    words[..4].copy_from_slice(&[e.size[0], e.size[1], flags, g.most]);
+    let lens = g.view.lens();
+    words[4..15].copy_from_slice(&std::array::from_fn::<_, 11, _>(|i| lens[i].to_bits()));
+    words[15] = lens[12].to_bits();
+    let old = g.turn.old.unwrap_or(g.view);
+    for (row, to) in g.view.relative(&old).iter().zip(words[16..28].chunks_exact_mut(4)) {
+        to.copy_from_slice(&row.map(f32::to_bits));
+    }
+    words[28..31].copy_from_slice(&[old.projection[0][0], old.projection[1][1], lens[11]].map(f32::to_bits));
+    words[31] = g.smooth.to_bits();
+    let [_, rays, surfaces] = e.reads;
+    let buffers = [e.scales, e.counted.unwrap_or(e.scales)];
+    let groups = e.size.map(|n| n.div_ceil(8));
+    let (from, to) = (&g.turn.from, &g.turn.to);
+    let mut reads = [Some(surfaces), Some(g.depth), Some(rays), g.far.map(|f| (f, TRACED[0])), Some((from, GATHERED)), None];
+    let batch = Batch::new(list);
+    written(list, [first.0, second.0], || {
+        turn_pair(list, [Some(to), None], Is::Home, Is::Written);
+        pass.run_with(device, &batch, &words, &reads, &[first, second, (to, GATHERED)], &buffers, groups);
+        turn_pair(list, [Some(to), None], Is::Written, Is::Home);
+    });
+    words[2] |= LAY;
+    (reads[4], reads[5]) = (None, Some((to, GATHERED)));
+    written(list, [first.0, second.0], || pass.run_with(device, &batch, &words, &reads, &[first, second, first], &buffers, groups));
     Ok(())
 }
 
@@ -1031,7 +1182,7 @@ impl Recorder {
             }
             let counted = self.groups_at(counted);
             let target = match &exposure { Exposure::Target(t) => Some(t.tex.clone()), _ => None };
-            let read: Vec<_> = [samples.tex.clone(), surfaces.tex.clone()].into_iter().chain(target).chain(theirs).collect();
+            let mut read: Vec<_> = [samples.tex.clone(), surfaces.tex.clone()].into_iter().chain(target).chain(theirs).collect();
             let written = outputs.each_ref().map(|t| t.tex.clone());
             let what = Energy {
                 reads: [samples.seen(), (&rays, WORDS), surfaces.seen()],
@@ -1047,9 +1198,42 @@ impl Recorder {
                 alike: alike(),
                 calm: calm(),
             };
+            // (Without it the light of this picture goes on alone.)
+            let most = gathers();
+            if most == 0 {
+                // (Turned off: what it kept goes once the card is done with it.)
+                let left = held(&PAST).take();
+                if let Some(left) = left {
+                    held(&FRAMES).leave(left.textures);
+                }
+            }
+            let behind = if most > 0 { self.behind(pipe, size, now) } else { Ok(None) };
+            let behind = behind.unwrap_or_else(|why| {
+                fails(None, &why);
+                None
+            });
+            read.extend(behind.iter().map(|(depth, ..)| depth.tex.clone()));
+            let past = behind.as_ref().map(|(depth, far, view)| {
+                let turn = Past::turn(&mut held(&PAST), &r.device, size, *view, now)?;
+                Ok::<_, String>(turn.map(|turn| Gather { depth: depth.seen(), far: far.as_ref(), view: *view, turn, most, smooth: SMOOTHS.load(Relaxed) as f32 / 100.0, show: SHOWS.load(Relaxed) }))
+            });
+            let past = past.transpose().unwrap_or_else(|why| {
+                fails(None, &why);
+                None
+            });
+            let past = past.flatten();
             let mut done = Err("no list to be had".to_owned());
             let buffers = [(scales, 8), (frame, u64::from(FRAME_BYTES)), (counted.unwrap_or(0), 12)];
-            self.aside_reading(&read, &written, &buffers[..2 + usize::from(counted.is_some())], |list| done = energy(&r.device, list, &what));
+            self.aside_reading(&read, &written, &buffers[..2 + usize::from(counted.is_some())], |list| {
+                done = energy(&r.device, list, &what);
+                if let (Ok(()), Some(past)) = (&done, &past) {
+                    done = gather(&r.device, list, &what, past);
+                    static SAID: AtomicBool = AtomicBool::new(false);
+                    if done.is_ok() && past.turn.old.is_some() && !SAID.swap(true, Relaxed) {
+                        tracing::info!(most, distances = past.far.is_some(), ?size, "Max Ray Tracing: reflections are gathered now");
+                    }
+                }
+            });
             done.inspect(|()| {
                 if BACKOFF.reset(rr::recover().then_some(now)) {
                     tracing::info!("Max Ray Tracing: active again");
@@ -1057,6 +1241,24 @@ impl Recorder {
                 }
             })
         }
+    }
+
+    /// What [`gather`] needs of a picture of this size: depth, how far its rays went if that was kept in this frame, and the camera.
+    ///
+    /// # Safety
+    /// As [`Self::says`].
+    unsafe fn behind(&mut self, pipe: Pipe, size: [u32; 2], now: u64) -> Result<Option<(Shown, Option<ID3D12Resource>, View)>, String> {
+        // SAFETY: the caller's.
+        let depth = unsafe { self.shown(pipe, DEPTH, "depth") }?;
+        if depth.size() != size {
+            return Err(format!("depth is {:?} for a picture of {size:?}: nothing is gathered", depth.size()));
+        }
+        let view = rr::camera_now(depth.tex.id, size, now).ok_or("the camera of this frame is not known: nothing is gathered")?;
+        let far = held(&FRAMES).traces.iter().find(|t| t.depth == depth.tex.id && t.frame == now && t.size == size).map(|t| t.textures[0].clone());
+        if far.is_none() {
+            fails(None, "how far the rays went is not known in time: reflections are gathered as if they lay on the surface");
+        }
+        Ok(Some((depth, far, view)))
     }
 
     unsafe fn raw_layer(&mut self, pipe: Pipe, counted: Option<u64>) -> Result<(), String> {

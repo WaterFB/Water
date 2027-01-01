@@ -528,6 +528,14 @@ impl View {
         all
     }
 
+    /// From this camera's space to that of an older one. The eyes are subtracted before: the world coordinates can be kilometres apart from the origin.
+    pub(super) fn relative(&self, old: &View) -> [[f32; 4]; 3] {
+        std::array::from_fn(|i| std::array::from_fn(|j| (0..3).map(|k| {
+            let x = if j == 3 { self.eye[k] - old.eye[k] } else { self.back[j][k] };
+            old.back[i][k] * x
+        }).sum()))
+    }
+
     /// Whether a picture drawn with it is moved by so many pixels.
     pub(super) fn moved(&self, jitter: [f32; 2], render: [u32; 2]) -> bool {
         (0..2).all(|a| (self.jitter[a] * render[a] as f32 * [-0.5, 0.5][a] - jitter[a]).abs() < 0.015)
@@ -754,6 +762,11 @@ fn camera(told: &Told, w: &Wanted, now: u64) -> Option<View> {
     let moved = |c: &&Camera| c.view.moved(w.jitter, w.render);
     // (One of the frame before is a frame off, and is better than a picture made another way in between.)
     of(&|c| c.drawn && moved(c)).or_else(|| of(&moved)).or_else(|| of(&|c| c.drawn)).or_else(|| of(&|_| true))
+}
+
+/// The camera of the picture with this depth, if it was told in this very frame.
+pub(super) fn camera_now(depth: u32, size: [u32; 2], now: u64) -> Option<View> {
+    held(&TOLD).cameras.iter().rev().filter(|c| c.frame == now && c.depth == depth && c.size == size).max_by_key(|c| c.drawn).map(|c| c.view)
 }
 
 /// What there is for the picture at frame `now`; an error says what is missing.

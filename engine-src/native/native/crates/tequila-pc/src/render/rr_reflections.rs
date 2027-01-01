@@ -312,14 +312,6 @@ impl Snapshots {
     }
 }
 
-// Subtract the eyes before projection. The world coordinates can be kilometres apart from the origin.
-fn relative(current: &View, old: &View) -> [[f32; 4]; 3] {
-    std::array::from_fn(|i| std::array::from_fn(|j| (0..3).map(|k| {
-        let x = if j == 3 { current.eye[k] - old.eye[k] } else { current.back[j][k] };
-        old.back[i][k] * x
-    }).sum()))
-}
-
 pub(super) fn record_motion<'a>(device: &ID3D12Device, batch: &Batch, found: &'a Found, mut constants: [u32; WORDS],
     mut reads: [Option<Seen<'a>>; READS as usize], guides: &'a Made5) -> Option<Arc<ID3D12Resource>> {
     let render = [constants[0], constants[1]];
@@ -351,7 +343,7 @@ pub(super) fn record_motion<'a>(device: &ID3D12Device, batch: &Batch, found: &'a
     }
     constants[22..24].copy_from_slice(&scale.map(f32::to_bits));
     constants[24..28].copy_from_slice(&[old.projection[0][0], old.projection[1][1], current.projection[2][2], current.projection[3][2]].map(f32::to_bits));
-    for (row, dst) in relative(current, &old).iter().zip(constants[28..].chunks_exact_mut(4)) {
+    for (row, dst) in current.relative(&old).iter().zip(constants[28..].chunks_exact_mut(4)) {
         dst.copy_from_slice(&row.map(f32::to_bits));
     }
     reads[0] = Some((&found.vectors.resource, format));

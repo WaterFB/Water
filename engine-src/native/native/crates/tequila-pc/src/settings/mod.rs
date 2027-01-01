@@ -234,6 +234,9 @@ fn meant(of: &Setting, text: &str) -> Option<f64> {
             text.parse().ok().filter(|n| (0.0..=16.0).contains(n))
         }
         Target::Ours(Ours::SpeakerVolume) => part(text, 0.0, 8.0),
+        Target::Ours(Ours::RawSmooth) => part(text, 0.0, 1.0),
+        // (Any number of pictures.)
+        Target::Ours(Ours::RawHistory) if word != "off" => text.parse::<u32>().ok().filter(|&n| n <= 64).map(f64::from),
         Target::Ours(Ours::HdrBrightness) if text.parse::<f64>().is_ok_and(f64::is_finite) => text.parse().ok().map(|n: f64| n.clamp(0.25, 4.0)),
         // (The least the title is told of is 100.)
         Target::Ours(Ours::HdrPeak) if text.parse::<f64>().is_ok_and(f64::is_finite) => text.parse().ok().map(|n: f64| if n > 0.0 { n.clamp(100.0, 10_000.0) } else { 0.0 }),
@@ -777,6 +780,9 @@ fn tell_ours(what: Ours, value: Option<f64>) {
             crate::engine::cutscene_bars::show(value != Some(0.0));
         }
         Ours::HdrBrightness => crate::render::hdr::set_brightness(value.unwrap_or(1.0) as f32),
+        Ours::RawHistory => crate::render::raw::ask_history(value.unwrap_or(16.0) as u32),
+        Ours::RawSmooth => crate::render::raw::ask_smoothing(value.unwrap_or(1.0)),
+        Ours::RawShow => crate::render::raw::ask_show(value == Some(1.0)),
         Ours::DolbyVision => crate::render::hdr::dolby::set(crate::render::hdr::dolby::Mode::of(value)),
         Ours::HdrPeak => crate::render::hdr::set_peak(value.unwrap_or(0.0) as f32),
         Ours::CameraNotice | Ours::ScreenshotFolder | Ours::AspectRatio | Ours::Supersampling | Ours::AudioCores | Ours::SteadyLight => {}
@@ -2092,6 +2098,17 @@ mod tests {
         ];
         for (key, text, want) in all {
             assert_eq!(meant(setting(key), text), want, "{key}={text}");
+        }
+    }
+
+    #[test]
+    fn how_many_pictures_reflections_are_gathered_over() {
+        let of = setting("raw_history");
+        assert_eq!(["OFF", "0", " 5 ", "16", "64", "65", "-1", "many", ""].map(|text| meant(of, text)), [Some(0.0), Some(0.0), Some(5.0), Some(16.0), Some(64.0), None, None, None, None]);
+        assert_eq!(["0", "0.5", "35%", "2"].map(|text| meant(setting("raw_history_smoothing"), text)), [Some(0.0), Some(0.5), Some(0.35), None]);
+        assert_eq!(["0", "1"].map(|text| meant(setting("raw_history_colors"), text)), [Some(0.0), Some(1.0)]);
+        for (text, value) in [("", None), ("raw_history = off", Some(0.0)), ("raw_history = 16", Some(16.0)), ("raw_history = 17", None)] {
+            assert_eq!(opts(text).iter().find(|o| o.def.key == "raw_history").unwrap().value(), value, "{text}");
         }
     }
 

@@ -628,3 +628,282 @@ fn ray_tracing_off_keeps_raw_and_ray_reconstruction_inactive() {
     assert!(rr::usable(true, true, false, || true));
     assert!(!rr::usable(false, true, false, || panic!("not asked while it is not wanted")));
 }
+
+/// [`view`], from a place `x` to the right.
+fn view_from(x: f32) -> View {
+    let mut words = [0f32; 512];
+    for i in 0..4 {
+        (words[5 * i], words[32 + 5 * i]) = (1.0, 1.0);
+    }
+    (words[16], words[21], words[27], words[30], words[48]) = (1.0, 1.0, -1.0, 0.1, -x);
+    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    View::of(bytes[..super::rr::VIEW].try_into().unwrap()).unwrap()
+}
+
+/// A wall ten metres away. Each picture has other rays.
+#[test]
+fn light_is_gathered_over_pictures_and_let_go() {
+    let Some(gpu) = Gpu::get() else { return };
+    make_passes(&gpu.device).unwrap();
+    let size = [64, 48];
+    let count = (size[0] * size[1]) as usize;
+    let depth = all_of(&gpu, size, DXGI_FORMAT_R32_FLOAT, &0.01f32.to_le_bytes());
+    let rays = std::cell::RefCell::new(all_of(&gpu, size, WORDS, &RAY.to_le_bytes()));
+    let surfaces_of = |rough: u8| all_of(&gpu, size, DXGI_FORMAT_R8G8B8A8_UNORM, &[0xff, 0xf7, 0x7f, rough]);
+    let mirror = surfaces_of(5);
+    // What the wall shows is flat too, and 10 m from it: towards the edges of the picture rays go further.
+    let far: Vec<Vec<u8>> = (0..count as u32).map(|i| {
+        let [x, y] = [(i % size[0], size[0]), (i / size[0], size[1])].map(|(at, of)| (at as f32 + 0.5) / of as f32 * 2.0 - 1.0);
+        let metres = 10.0 * (1.0 + x * x + y * y).sqrt();
+        // (As FP16, from 8 to 32.)
+        let exponent = if metres < 16.0 { 3 } else { 4 };
+        let bits = ((exponent + 15) << 10) + ((metres / (1 << exponent) as f32 - 1.0) * 1024.0).round() as u16;
+        [bits, 0].map(u16::to_le_bytes).concat()
+    }).collect();
+    let far = tex(&gpu, size, TRACED[0], &far.iter().map(|t| &t[..]).collect::<Vec<_>>());
+    let chance = |i: u32, picture: u32| {
+        let mut x = (i ^ picture.wrapping_mul(0x85eb_ca6b)).wrapping_mul(0x9e37_79b9) ^ 0x5bd1_e995;
+        x = (x ^ (x >> 15)).wrapping_mul(0x2c1b_3c6d);
+        x = (x ^ (x >> 12)).wrapping_mul(0x297a_2d39);
+        x ^ (x >> 15)
+    };
+    let light_of = |w: u32| f64::from(w >> 9 & 511) * 2f64.powi((w >> 27) as i32 - 24);
+    let smooth = std::cell::Cell::new(0f32);
+    // One picture: its light, its frame, where the camera is, its scale. What is laid into the engine's targets comes back.
+    let step = |past: &mut Option<Past>, light: &dyn Fn(u32) -> u32, surfaces: &ID3D12Resource, now: u64, x: f32, scale: f32, far: Option<&ID3D12Resource>, show: bool| {
+        let texels: Vec<[u8; 4]> = (0..count as u32).map(|i| light(i).to_le_bytes()).collect();
+        let output = tex(&gpu, size, WORDS, &texels.iter().map(|t| &t[..]).collect::<Vec<_>>());
+        let scales = buffer(&gpu, &[1f32, scale].map(f32::to_le_bytes).concat());
+        let turn = Past::turn(past, &gpu.device, size, view_from(x), now).unwrap().unwrap();
+        let rays = rays.borrow();
+        let what = Energy {
+            reads: [(&output, WORDS), (&*rays, WORDS), (surfaces, DXGI_FORMAT_R8G8B8A8_UNORM)],
+            exposure: None,
+            writes: [(&output, WORDS); 2],
+            scales: va(&scales),
+            frame: va(&scales),
+            counted: None,
+            size,
+            half: false,
+            finite: true,
+            rough: ROUGH,
+            alike: ALIKE,
+            calm: 0.0,
+        };
+        let more = Gather { depth: (&depth, DXGI_FORMAT_R32_FLOAT), far, view: view_from(x), turn, most: 16, smooth: smooth.get(), show };
+        gpu.run(|list| gather(&gpu.device, list, &what, &more).unwrap());
+        words(&gpu, &output, size)
+    };
+    let inner = |i: usize| (8..size[0] - 8).contains(&(i as u32 % size[0])) && (8..size[1] - 8).contains(&(i as u32 / size[0]));
+    let of = |words: &[u32]| {
+        let light: Vec<f64> = words.iter().enumerate().filter(|(i, _)| inner(*i)).map(|(_, &w)| light_of(w)).collect();
+        let mean = light.iter().sum::<f64>() / light.len() as f64;
+        (mean, (light.iter().map(|l| (l - mean).powi(2)).sum::<f64>() / light.len() as f64).sqrt())
+    };
+
+    // Grain: half the rays meet a light of 4.0, or one of sixteen.
+    for one_of in [2, 16] {
+        let mut past = None;
+        let grain = |now: u32| move |i: u32| if chance(i, now).is_multiple_of(one_of) { FOUR } else { 0 };
+        let (mut before, mut after) = ((0.0, 0.0), (0.0, 0.0));
+        for now in 0..40u32 {
+            let got = step(&mut past, &grain(now), &mirror, now.into(), 0.0, 1.0, Some(&far), false);
+            let raw: Vec<u32> = (0..count as u32).map(grain(now)).collect();
+            if now == 0 {
+                assert_eq!(got, raw, "the first picture is as it came");
+            }
+            if now >= 24 {
+                let ([a, b], [c, d]) = ([of(&raw).0, of(&raw).1], [of(&got).0, of(&got).1]);
+                before = (before.0 + a / 16.0, before.1 + b / 16.0);
+                after = (after.0 + c / 16.0, after.1 + d / 16.0);
+            }
+        }
+        println!("gathered, one of {one_of}: before {before:?}, now {after:?}");
+        assert!((after.0 / before.0 - 1.0).abs() < 0.1, "as bright as it was: {before:?}, {after:?}");
+        assert!(after.1 < 0.35 * before.1, "far less grain: {before:?}, {after:?}");
+        // What is left is evened out, and as bright. The history does not change by it: without it the next picture is as before.
+        smooth.set(0.5);
+        let evened = of(&step(&mut past, &grain(40), &mirror, 40, 0.0, 1.0, Some(&far), false));
+        smooth.set(0.0);
+        let again = of(&step(&mut past, &grain(41), &mirror, 41, 0.0, 1.0, Some(&far), false));
+        println!("evened out, one of {one_of}: {evened:?}, and without it {again:?}");
+        assert!(evened.1 < 0.45 * after.1 && again.1 > 0.7 * after.1, "less grain: {after:?}, {evened:?}, {again:?}");
+        assert!((evened.0 / after.0 - 1.0).abs() < 0.15, "as bright: {after:?}, {evened:?}");
+    }
+
+    // With a single picture, as in motion, there is far less grain too, and it is hardly darker.
+    smooth.set(0.5);
+    for (one_of, most_left, least_light) in [(2, 0.2, 0.9), (16, 0.25, 0.65)] {
+        let (mut before, mut after) = ((0.0, 0.0), (0.0, 0.0));
+        for now in 0..8u32 {
+            let grain = |i: u32| if chance(i, now + 500).is_multiple_of(one_of) { FOUR } else { 0 };
+            let got = of(&step(&mut None, &grain, &mirror, now.into(), 0.0, 1.0, Some(&far), false));
+            let raw = of(&(0..count as u32).map(grain).collect::<Vec<_>>());
+            before = (before.0 + raw.0 / 8.0, before.1 + raw.1 / 8.0);
+            after = (after.0 + got.0 / 8.0, after.1 + got.1 / 8.0);
+        }
+        println!("one picture, one of {one_of}: before {before:?}, now {after:?}");
+        assert!(after.1 < most_left * before.1, "less grain: {before:?}, {after:?}");
+        assert!(after.0 > least_light * before.0 && after.0 < 1.1 * before.0, "as bright: {before:?}, {after:?}");
+    }
+    // A spark alone among even light is no brighter than what is around it, in any picture; without evening out it is as it came.
+    let spark = |i: u32| if i % 64 % 16 == 8 && i / 64 % 16 == 8 { 0xb402_0100 } else { ONE };
+    let mut past = None;
+    for now in 0..4 {
+        let got = step(&mut past, &spark, &mirror, now, 0.0, 1.0, Some(&far), false);
+        assert!(got.iter().all(|&w| (light_of(w) - 1.0).abs() < 0.05), "picture {now}: {:?}", got.iter().map(|&w| light_of(w)).fold(0.0, f64::max));
+    }
+    smooth.set(0.0);
+    assert!((light_of(step(&mut None, &spark, &mirror, 0, 0.0, 1.0, Some(&far), false)[8 * 64 + 8]) - 64.0).abs() < 0.1);
+
+    // Brushed metal: every pixel faces another way, up to 23 degrees off, and another one in each picture. Little of the pictures before counts there,
+    // but it is evened out as one surface.
+    for (part, moves, most_left) in [(0.5, 0u32, 0.4), (0.5, 4, 0.4)] {
+        smooth.set(part);
+        let mut past = None;
+        let (mut before, mut after) = ((0.0, 0.0), (0.0, 0.0));
+        for now in 0..40u32 {
+            let faces: Vec<[u8; 4]> = (0..count as u32).map(|i| {
+                let [x, y] = [77, 78].map(|n| 2047 - 614 + chance(i, now * 100 + n) % 1229);
+                let word = x | y << 12;
+                [word as u8, (word >> 8) as u8, (word >> 16) as u8, if moves > 0 { 200 } else { 30 } + (chance(i, now * 100 + 79) % 40) as u8]
+            }).collect();
+            let brushed = tex(&gpu, size, DXGI_FORMAT_R8G8B8A8_UNORM, &faces.iter().map(|t| &t[..]).collect::<Vec<_>>());
+            let grain = |i: u32| if chance(i, now).is_multiple_of(2) { FOUR } else { 0 };
+            let aside = (now * moves) as f32 * 10.0 * 2.0 / 64.0;
+            let long_there = |words: Vec<u32>| -> Vec<u32> {
+                if moves == 0 { words } else { (0..count).map(|i| words[i / 64 * 64 + 8 + i % 16]).collect() }
+            };
+            let got = of(&long_there(step(&mut past, &grain, &brushed, now.into(), aside, 1.0, Some(&far), false)));
+            let raw = of(&long_there((0..count as u32).map(grain).collect()));
+            if now >= 24 {
+                before = (before.0 + raw.0 / 16.0, before.1 + raw.1 / 16.0);
+                after = (after.0 + got.0 / 16.0, after.1 + got.1 / 16.0);
+            }
+        }
+        println!("brushed metal, evened out by {part}, moving by {moves}: before {before:?}, now {after:?}");
+        assert!((after.0 / before.0 - 1.0).abs() < 0.1, "as bright as it was: {before:?}, {after:?}");
+        assert!(after.1 < most_left * before.1, "far less grain: {before:?}, {after:?}");
+    }
+    smooth.set(0.0);
+
+    // More rays are wanted than are traced: a third of the pixels, others in each picture, have none and come black. None stays so.
+    for now in [0u32, 30] {
+        let mut past = None;
+        for now in now..now + 6 {
+            let gone = |i: u32| chance(i, now + 900).is_multiple_of(3);
+            let words: Vec<[u8; 4]> = (0..count as u32).map(|i| if gone(i) { FILLED } else { RAY }.to_le_bytes()).collect();
+            rays.replace(tex(&gpu, size, WORDS, &words.iter().map(|w| &w[..]).collect::<Vec<_>>()));
+            let got = step(&mut past, &|i| if gone(i) { 0 } else { FOUR }, &mirror, now.into(), 0.0, 1.0, Some(&far), false);
+            assert!(got.iter().all(|&w| (light_of(w) - 4.0).abs() < 0.05), "picture {now}: {:?}", got.iter().map(|&w| light_of(w)).fold(f64::MAX, f64::min));
+        }
+    }
+    // Where there are only probes nothing is touched, nor where nothing was traced for want of rays.
+    for word in [NONE, FILLED] {
+        rays.replace(all_of(&gpu, size, WORDS, &word.to_le_bytes()));
+        let mut past = None;
+        for now in 0..4u32 {
+            let light = |i: u32| if chance(i, now).is_multiple_of(2) { FOUR } else { ONE };
+            assert_eq!(step(&mut past, &light, &mirror, now.into(), 0.0, 1.0, Some(&far), false), (0..count as u32).map(light).collect::<Vec<_>>());
+        }
+    }
+    rays.replace(all_of(&gpu, size, WORDS, &RAY.to_le_bytes()));
+    smooth.set(0.0);
+
+    // The edge of a thing that is mirrored stays one, once a few pictures count. (In the first ones nobody can tell it from grain: it is softer.)
+    smooth.set(0.5);
+    let mut past = None;
+    let edge = |i: u32| if i % 64 < 32 { FOUR } else { ONE };
+    for now in 0..20 {
+        let got = step(&mut past, &edge, &mirror, now, 0.0, 1.0, Some(&far), false);
+        for (i, &word) in got.iter().enumerate().filter(|(i, _)| now >= 4 && inner(*i)) {
+            let there = light_of(edge(i as u32));
+            assert!((light_of(word) - there).abs() < 0.1 * there, "evened out, picture {now}, {}: {} is not {there}", i % 64, light_of(word));
+        }
+    }
+    smooth.set(0.0);
+
+    // Light that goes out leaves no trail, and one that is the same in another scale is there at once.
+    let mut past = None;
+    for now in 0..20 {
+        step(&mut past, &|_| FOUR, &mirror, now, 0.0, 1.0, Some(&far), false);
+    }
+    let got = of(&step(&mut past, &|_| 0x9c02_0100, &mirror, 20, 0.0, 2.0, Some(&far), false));
+    assert!((got.0 - 8.0).abs() < 0.05, "{got:?}");
+    let mut left = Vec::new();
+    for now in 21..33 {
+        left.push(of(&step(&mut past, &|_| 0, &mirror, now, 0.0, 2.0, Some(&far), false)).0);
+    }
+    println!("a light goes out: {left:?}");
+    assert!(left[7] < 0.1 * 8.0 && left[11] < 0.03 * 8.0, "{left:?}");
+
+    // A step aside. The wall is 10 m away: 10 * 2 / 64 m is a pixel on it. What a mirror shows from 10 m behind it moves half as far.
+    let pixel = 10.0 * 2.0 / 64.0;
+    for (rough, steps, moves) in [(5u8, 2.0f32, 1u32), (220, 1.0, 1)] {
+        let surfaces = surfaces_of(rough);
+        let mut past = None;
+        let edge = |at: u32| move |i: u32| if i % 64 < at { FOUR } else { ONE };
+        for now in 0..12u32 {
+            let at = 48 - now * moves;
+            let got = step(&mut past, &edge(at), &surfaces, now.into(), now as f32 * steps * pixel, 1.0, Some(&far), false);
+            for (i, &word) in got.iter().enumerate().filter(|(i, _)| inner(*i)) {
+                let there = light_of(edge(at)(i as u32));
+                assert!((light_of(word) - there).abs() < 0.1 * there, "{rough}, picture {now}, {}: {} is not {there}", i % 64, light_of(word));
+            }
+        }
+    }
+
+    // A frame that is left out, or another size, begins anew; one frame has one turn.
+    let mut past = None;
+    step(&mut past, &|_| FOUR, &mirror, 5, 0.0, 1.0, None, false);
+    assert!(Past::turn(&mut past, &gpu.device, size, view(), 5).unwrap().is_none());
+    assert!(Past::turn(&mut past, &gpu.device, size, view(), 6).unwrap().unwrap().old.is_some());
+    assert!(Past::turn(&mut past, &gpu.device, size, view(), 8).unwrap().unwrap().old.is_none());
+    assert!(Past::turn(&mut past, &gpu.device, [32, 32], view(), 9).unwrap().unwrap().old.is_none());
+
+    // The colours for looking into it: blue without a picture before, then green, and red where another thing was.
+    let mut past = None;
+    let left = count / 2 + 16;
+    let colours = |w: u32| [w & 511, w >> 9 & 511, w >> 18 & 511];
+    let first = step(&mut past, &|_| ONE, &mirror, 0, 0.0, 1.0, None, true)[left];
+    let mut last = 0;
+    for now in 1..20 {
+        last = step(&mut past, &|_| ONE, &mirror, now, 0.0, 1.0, None, true)[left];
+    }
+    let other = step(&mut past, &|_| ONE, &surfaces_of(220), 20, 0.0, 1.0, None, true)[left];
+    let which = [first, last, other].map(|w| colours(w).map(|c| c > 0));
+    assert_eq!(which, [[false, false, true], [false, true, false], [true, false, false]], "{first:x} {last:x} {other:x}");
+
+    // The right half of that picture has one even light, however grainy what is gathered.
+    let mut past = None;
+    let got = step(&mut past, &|i| if chance(i, 7).is_multiple_of(2) { FOUR } else { 0 }, &mirror, 0, 0.0, 1.0, None, true);
+    let right: Vec<u32> = got.iter().enumerate().filter(|(i, _)| i % 64 >= 32).map(|(_, &w)| w).collect();
+    assert!(light_of(right[0]) > 0.5 && right.iter().all(|&w| w == right[0]), "{:x}", right[0]);
+
+    // Where the camera turns, what was in the picture before is found again.
+    let turned = |angle: f32| {
+        let mut words = [0f32; 512];
+        let (s, c) = angle.sin_cos();
+        for (at, row) in [[c, s, 0.0], [-s, c, 0.0], [0.0, 0.0, 1.0]].iter().enumerate() {
+            for (k, v) in row.iter().enumerate() {
+                (words[4 * at + k], words[32 + 4 * k + at]) = (*v, *v);
+            }
+        }
+        (words[15], words[47]) = (1.0, 1.0);
+        (words[16], words[21], words[27], words[30]) = (1.0, 1.0, -1.0, 0.1);
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        View::of(bytes[..super::rr::VIEW].try_into().unwrap()).unwrap()
+    };
+    // (About the way it looks, so that the wall stays as far: 6 to 12 pixels where it is looked at, away from the middle.)
+    for angle in [0.4f32, -0.4] {
+        let mut past = None;
+        for now in 0..20 {
+            step(&mut past, &|_| ONE, &mirror, now, 0.0, 1.0, None, false);
+        }
+        past.as_mut().unwrap().view = turned(angle);
+        let got = step(&mut past, &|_| ONE, &mirror, 20, 0.0, 1.0, None, true);
+        let outside: Vec<_> = got.iter().enumerate().filter(|(i, _)| i / 64 == 24 && (12..16).contains(&(i % 64))).map(|(_, &w)| colours(w)).collect();
+        assert!(outside.iter().all(|c| c[1] > 0), "turned by {angle}: {outside:?}");
+    }
+    assert!(gpu.complaints().is_empty(), "{:?}", gpu.complaints());
+}

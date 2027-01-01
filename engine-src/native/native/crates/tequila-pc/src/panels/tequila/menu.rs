@@ -128,7 +128,7 @@ pub(super) fn page_of_key(key: &str) -> Option<usize> {
         | "nr_preset" | "nr_style" | "nr_intensity" | "nr_structure" | "nr_tone" | "nr_skin" | "nr_color_tone" | "nr_mask" => UPSCALING_PAGE,
 
         // 3. Ray Tracing
-        "ray_tracing" | "ray_reconstruction" | "rr_preset" | "beer_rr" | "path_tracing"
+        "ray_tracing" | "ray_reconstruction" | "rr_preset" | "beer_rr" | "raw_history" | "raw_history_smoothing" | "raw_history_colors" | "path_tracing"
         | "standalone_rtao" | "distant_rt_shadows" | "hw_rt_host" | "hw_rt_positions"
         | "hw_rt_compact" | "full_reflections" | "reflection_estimate" | "light_estimate"
         | "mirror_light" | "water_light" | "neutral_probe" | "fog_cap" | "shadow_lift"
@@ -213,7 +213,7 @@ const UPSCALING_ORDER: &[&str] = &[
     "nr_preset", "nr_style", "nr_intensity", "nr_structure", "nr_tone", "nr_skin", "nr_color_tone", "nr_mask",
 ];
 const RAY_TRACING_ORDER: &[&str] = &[
-    "ray_tracing", "ray_reconstruction", "rr_preset", "beer_rr", "path_tracing",
+    "ray_tracing", "ray_reconstruction", "rr_preset", "beer_rr", "raw_history", "raw_history_smoothing", "raw_history_colors", "path_tracing",
     "standalone_rtao", "distant_rt_shadows", "hw_rt_host", "hw_rt_positions",
     "hw_rt_compact", "full_reflections", "reflection_estimate", "light_estimate",
     "mirror_light", "water_light", "neutral_probe", "fog_cap", "shadow_lift",
@@ -389,7 +389,7 @@ fn text(o: &Shown, pick: Pick) -> String {
     }
     match pick {
         None if o.def.key == "aim_vignette" => "Follow dark edges".into(),
-        None if matches!(target, Target::Warmth | Target::Darkening | Target::NrColorTone | Target::NrPasses | Target::SharperTextures | Target::Ours(Ours::AudioVolume | Ours::AudioDevice)) => o.usual.clone(),
+        None if matches!(target, Target::Warmth | Target::Darkening | Target::NrColorTone | Target::NrPasses | Target::SharperTextures | Target::Ours(Ours::AudioVolume | Ours::AudioDevice | Ours::RawHistory | Ours::RawSmooth)) => o.usual.clone(),
         None if matches!(target, Target::FirstPersonFov | Target::ThirdPersonFov) => "Game default".into(),
         Some(i) if matches!(target, Target::FirstPersonFov | Target::ThirdPersonFov) => format!("{} deg", o.def.choices[i].text),
         Some(i) if target == Target::Upscaler && o.def.choices[i].text == "off" => "Game Default (TAAU)".into(),
@@ -408,7 +408,7 @@ fn text(o: &Shown, pick: Pick) -> String {
 }
 
 fn has_track(def: &Setting) -> bool {
-    matches!(def.target, Target::Reno4(1..=11 | 14..=33) | Target::HdrUiNits | Target::FirstPersonFov | Target::ThirdPersonFov | Target::Warmth | Target::Darkening | Target::NrColorTone | Target::NeuralRenderingScale | Target::Ours(Ours::AudioVolume))
+    matches!(def.target, Target::Reno4(1..=11 | 14..=33) | Target::HdrUiNits | Target::FirstPersonFov | Target::ThirdPersonFov | Target::Warmth | Target::Darkening | Target::NrColorTone | Target::NeuralRenderingScale | Target::Ours(Ours::AudioVolume | Ours::RawHistory | Ours::RawSmooth))
 }
 
 /// Slider positions use edit indices. FOV includes the game default on its track.
@@ -426,7 +426,7 @@ fn track_index(o: &Shown, edit: usize) -> usize {
     if edit == 0 && o.def.target == Target::Reno4(1) {
         return index(o.def.choices.iter().position(|c| c.text == "1000"));
     }
-    if edit == 0 && matches!(o.def.target, Target::Reno4(_) | Target::HdrUiNits | Target::Warmth | Target::NrColorTone | Target::NeuralRenderingScale | Target::NrPasses | Target::Ours(Ours::AudioVolume)) {
+    if edit == 0 && matches!(o.def.target, Target::Reno4(_) | Target::HdrUiNits | Target::Warmth | Target::NrColorTone | Target::NeuralRenderingScale | Target::NrPasses | Target::Ours(Ours::AudioVolume | Ours::RawHistory | Ours::RawSmooth)) {
         return index(o.def.choices.iter().position(|c| c.text == o.usual));
     }
     edit

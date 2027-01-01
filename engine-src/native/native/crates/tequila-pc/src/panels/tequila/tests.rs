@@ -586,6 +586,9 @@ fn native_visual_controls_preview_cancel_and_save_independently() {
         ("nr_color_tone", menu::LEFT, "95%"),
         ("nr_passes", menu::RIGHT, "2"),
         ("sharper_textures", menu::RIGHT, "on"),
+        ("raw_history", menu::RIGHT, "20"),
+        ("raw_history_smoothing", menu::LEFT, "90%"),
+        ("raw_history_colors", menu::RIGHT, "off"),
     ] {
         let page = menu::page_of_key(key).unwrap();
         m.page = page;
@@ -614,7 +617,7 @@ fn native_visual_controls_preview_cancel_and_save_independently() {
         (0..180).flat_map(|y| (0..320).map(move |x| [x as f32 / 320.0, y as f32 / 180.0]))
             .find(|&point| overlay::menu_hit((size[0], size[1]), point) == Some(target)).expect("visible slider")
     };
-    for (key, lo, hi) in [("darkening_strength", "0%", "100%"), ("nr_color_tone", "0%", "100%"), ("color_temperature", "-100%", "+100%")] {
+    for (key, lo, hi) in [("darkening_strength", "0%", "100%"), ("nr_color_tone", "0%", "100%"), ("raw_history", "off", "64"), ("raw_history_smoothing", "0%", "100%"), ("color_temperature", "-100%", "+100%")] {
         let page = menu::page_of_key(key).unwrap();
         m.page = page;
         let at = m.rows().iter().position(|&k| k == key).unwrap();
